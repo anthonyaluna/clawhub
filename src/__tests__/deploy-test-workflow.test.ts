@@ -58,7 +58,8 @@ describe("Test deploy workflow", () => {
       "cancel-in-progress": false,
     });
     expect(job?.if).toBe(
-      "github.ref == 'refs/heads/next' && (github.event_name == 'push' || " +
+      "github.repository == 'openclaw/clawhub' && github.ref == 'refs/heads/next' && " +
+        "(github.event_name == 'push' || " +
         "(github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''))",
     );
     expect(steps[0]?.with?.ref).toBe("${{ github.sha }}");

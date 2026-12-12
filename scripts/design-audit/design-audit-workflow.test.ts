@@ -15,6 +15,9 @@ type Step = {
   with?: Record<string, unknown>;
 };
 
+const upstream = "github.repository == 'openclaw/clawhub'";
+const openPr = `steps.finalize.outputs.open_pr == 'true' && ${upstream}`;
+
 describe("weekly design-system audit workflow", () => {
   it("runs Monday and manually, with one guarded draft PR branch", async () => {
     const source = await readFile(".github/workflows/design-system-audit.yml", "utf8");
@@ -40,6 +43,7 @@ describe("weekly design-system audit workflow", () => {
     );
 
     const createPr = steps.find((step) => step.name === "Open or update draft pull request");
+    expect(createPr?.if).toBe(openPr);
     expect(createPr?.run).toContain("--draft");
     expect(createPr?.run).toContain("gh pr edit");
     expect(createPr?.run).toContain('--head "$AUDIT_BRANCH"');
@@ -48,7 +52,7 @@ describe("weekly design-system audit workflow", () => {
     expect(primaryToken).toMatchObject({
       uses: "actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3",
       "continue-on-error": true,
-      if: "steps.finalize.outputs.open_pr == 'true'",
+      if: openPr,
       with: {
         "app-id": "2729701",
         "private-key": "${{ secrets.GH_APP_PRIVATE_KEY }}",
@@ -62,7 +66,7 @@ describe("weekly design-system audit workflow", () => {
     expect(fallbackToken).toMatchObject({
       uses: "actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3",
       "continue-on-error": true,
-      if: "steps.finalize.outputs.open_pr == 'true' && steps.app-token.outcome == 'failure'",
+      if: `${openPr} && steps.app-token.outcome == 'failure'`,
       with: {
         "app-id": "2971289",
         "private-key": "${{ secrets.GH_APP_PRIVATE_KEY_FALLBACK }}",
@@ -91,7 +95,9 @@ describe("weekly design-system audit workflow", () => {
     const closeClean = steps.find(
       (step) => step.name === "Close obsolete clean audit pull request",
     );
-    expect(closeClean?.if).toContain("steps.validation.outcome == 'success'");
+    expect(closeClean?.if).toBe(
+      `steps.validation.outcome == 'success' && steps.finalize.outputs.open_pr != 'true' && ${upstream}`,
+    );
     expect(closeClean?.run).toContain("gh pr close");
     expect(closeClean?.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
     expect(JSON.stringify(closeClean)).not.toContain("steps.app-token");
@@ -113,7 +119,7 @@ describe("weekly design-system audit workflow", () => {
     expect(vitestConfig).not.toContain('"**/artifacts/**"');
     expect(upload?.if).toBe("always()");
     expect(upload?.uses).toMatch(/^actions\/upload-artifact@[0-9a-f]{40}$/);
-    expect(commit?.if).toBe("steps.finalize.outputs.open_pr == 'true'");
+    expect(commit?.if).toBe(openPr);
     expect(failure?.if).toContain("steps.validation.outcome == 'failure'");
   });
 

@@ -60,6 +60,7 @@ describe("Staging deploy workflow", () => {
       "cancel-in-progress": false,
     });
     expect(workflow.permissions).toEqual({});
+    expect(deploy.if).toMatch(/^github\.repository == 'openclaw\/clawhub' && /);
     expect(deploy.if).toContain("github.event_name == 'push'");
     expect(deploy.if).toContain("github.event_name == 'workflow_dispatch'");
     expect(deploy.if).toContain("github.ref == 'refs/heads/staging'");

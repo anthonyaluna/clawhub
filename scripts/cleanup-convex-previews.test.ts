@@ -306,6 +306,7 @@ describe("preview cleanup workflow trust boundary", () => {
     expect(workflow.on.pull_request_target.types).toEqual(["closed"]);
     expect(workflow.permissions).toEqual({ contents: "read", "pull-requests": "read" });
     const job = workflow.jobs.cleanup;
+    expect(job.if).toMatch(/^github\.repository == 'openclaw\/clawhub' && \(/);
     const checkout = job.steps.find((step: { uses?: string }) =>
       step.uses?.startsWith("actions/checkout@"),
     );
