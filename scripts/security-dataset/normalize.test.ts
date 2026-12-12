@@ -1,8 +1,10 @@
+/* @vitest-environment node */
 import { describe, expect, it } from "vitest";
 import {
   assignSplit,
   hashString,
   normalizeArtifactExport,
+  redactSkillContent,
   redactText,
   type ArtifactExportInput,
 } from "./normalize";
@@ -34,10 +36,8 @@ const baseArtifact: ArtifactExportInput = {
       contentType: "text/x-shellscript",
     },
   ],
-  capabilityTags: ["shell", "automation"],
   packageFamily: null,
   packageChannel: null,
-  packageExecutesCode: null,
   sourceRepoHost: null,
   vtAnalysis: {
     status: "completed",
@@ -156,12 +156,11 @@ describe("security dataset normalizer", () => {
       public_slug: "suspicious-demo",
       public_qualified_slug: "openclaw/suspicious-demo",
       skill_md_content_redacted:
-        "# Suspicious Demo Use this skill to inspect shell scripts. Contact [REDACTED_SECRET] with [REDACTED_SECRET]",
+        "# Suspicious Demo\nUse this skill to inspect shell scripts.\nContact [REDACTED_SECRET] with [REDACTED_SECRET]",
       created_month: "2026-04",
       file_count: 2,
       total_bytes: 300,
       file_ext_counts: { ".md": 1, ".sh": 1 },
-      capability_tags: ["automation", "shell"],
       has_vt_scan: true,
       has_skillspector_scan: true,
       has_static_scan: true,
@@ -232,6 +231,16 @@ describe("security dataset normalizer", () => {
     expect(redacted?.length).toBeLessThanOrEqual(82);
   });
 
+  it("keeps metadata and Markdown whitespace and length policies separate", () => {
+    expect(redactText(" \tline\r\nnext\0\u007f ")).toBe("line next");
+    expect(redactSkillContent(" \tline\r\nnext\0\u007f ")).toBe(" \tline\r\nnext \u007f ");
+    expect(redactSkillContent(null)).toBeNull();
+    expect(redactSkillContent(undefined)).toBeNull();
+    expect(redactSkillContent("")).toBeNull();
+    expect(redactSkillContent("x".repeat(120_000))).toHaveLength(120_000);
+    expect(redactSkillContent("x".repeat(120_001))).toBe(`${"x".repeat(119_999)}...`);
+  });
+
   it("preserves useful skill text while redacting sensitive content", () => {
     const rows = normalizeArtifactExport([
       {
@@ -242,6 +251,7 @@ describe("security dataset normalizer", () => {
     ]);
 
     expect(rows.artifacts[0]?.skill_md_content_redacted).toContain("Run static analysis");
+    expect(rows.artifacts[0]?.skill_md_content_redacted).toContain("\n");
     expect(rows.artifacts[0]?.skill_md_content_redacted).toContain("[REDACTED_SECRET]");
     expect(rows.artifacts[0]?.skill_md_content_redacted).not.toContain(
       "abcdefghijklmnopqrstuvwxyz123456",
@@ -270,6 +280,32 @@ describe("security dataset normalizer", () => {
         size_bytes: Buffer.byteLength("import json\n[REDACTED_SECRET]\n", "utf8"),
       },
     ]);
+  });
+
+  it("redacts secret-like public metadata and bundle paths", () => {
+    const rows = normalizeArtifactExport([
+      {
+        ...baseArtifact,
+        publicName: "Demo token=supersecretvalue123",
+        publicOwnerHandle: "ghp_abcdefghijklmnopqrstuvwxyz1234567890",
+        publicSlug: "sk-abcdefghijklmnopqrstuvwxyz",
+        bundleFilesRedacted: [
+          {
+            path: "config/sk-abcdefghijklmnopqrstuvwxyz/settings.json",
+            content: "echo safe\n",
+          },
+        ],
+      },
+    ]);
+
+    const artifact = rows.artifacts[0];
+    expect(artifact?.public_name).toBe("Demo [REDACTED_SECRET]");
+    expect(artifact?.public_owner_handle).toBe("[REDACTED_SECRET]");
+    expect(artifact?.public_slug).toBe("[REDACTED_SECRET]");
+    expect(artifact?.public_qualified_slug).toBe("[REDACTED_SECRET]/[REDACTED_SECRET]");
+    expect(artifact?.bundle_files_redacted?.[0]?.path).toBe(
+      "config/[REDACTED_SECRET]/settings.json",
+    );
   });
 
   it("omits oversized redacted bundle files", () => {

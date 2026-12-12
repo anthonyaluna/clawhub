@@ -1,9 +1,11 @@
 import { apiRequest } from "../../http.js";
-import { ApiRoutes, ApiV1DeleteResponseSchema, parseArk } from "../../schema/index.js";
+import { ApiRoutes, ApiV1DeleteResponseSchema } from "../../schema/index.js";
 import { requireAuthToken } from "../authToken.js";
+import { withLoaderErrorHandling } from "../loader.js";
 import { getRegistry } from "../registry.js";
+import { normalizeOwnerHandle } from "../slug.js";
 import type { GlobalOpts } from "../types.js";
-import { createSpinner, fail, formatError, isInteractive, promptConfirm } from "../ui.js";
+import { createCrabLoader, fail, isInteractive, promptConfirm } from "../ui.js";
 
 type SkillActionLabels = {
   verb: string;
@@ -12,10 +14,19 @@ type SkillActionLabels = {
   promptSuffix?: string;
 };
 
-type SkillDeleteOptions = {
+type SkillActionOptions = {
   yes?: boolean;
   reason?: string;
   note?: string;
+};
+
+type SkillRef = {
+  slug: string;
+  ownerHandle?: string;
+};
+
+type SkillDeleteOptions = SkillActionOptions & {
+  version?: string;
 };
 
 const deleteLabels: SkillActionLabels = {
@@ -53,38 +64,41 @@ export async function cmdDeleteSkill(
   inputAllowed: boolean,
   labels: SkillActionLabels = deleteLabels,
 ) {
-  const slug = slugArg.trim().toLowerCase();
-  if (!slug) fail("Slug required");
+  const ref = parseSkillRef(slugArg);
+  const slug = ref.slug;
   const reason = normalizeReason(options);
+  const version = normalizeVersion(options.version);
+  if (version && reason) fail("--reason/--note apply only to whole-skill deletion");
   const allowPrompt = isInteractive() && inputAllowed !== false;
 
   if (!options.yes) {
     if (!allowPrompt) fail("Pass --yes (no input)");
-    const ok = await promptConfirm(formatPrompt(labels, slug));
+    const ok = await promptConfirm(formatPrompt(labels, formatSkillRef(ref), version));
     if (!ok) return undefined;
   }
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner(`${labels.progress} ${slug}`);
-  try {
-    const result = await apiRequest(
+  const token = await requireAuthToken(registry);
+  const target = version ? `${formatSkillRef(ref)} version ${version}` : formatSkillRef(ref);
+  const spinner = createCrabLoader(`${labels.progress} ${target}`);
+  return await withLoaderErrorHandling(spinner, async () => {
+    const body = buildBody(reason, ref.ownerHandle, version);
+    const parsed = await apiRequest(
       registry,
       {
         method: "DELETE",
-        path: `${ApiRoutes.skills}/${encodeURIComponent(slug)}`,
+        path: `${ApiRoutes.skills}/${encodeURIComponent(slug)}${
+          version ? `/versions/${encodeURIComponent(version)}` : ""
+        }`,
         token,
-        body: reason ? { reason } : undefined,
+        body,
+        ...(version ? { retryCount: 0 } : {}),
       },
       ApiV1DeleteResponseSchema,
     );
-    const parsed = parseArk(ApiV1DeleteResponseSchema, result, "Delete response");
-    spinner.succeed(`OK. ${labels.past} ${slug}${formatSlugReservation(parsed)}`);
+    spinner.succeed(`OK. ${labels.past} ${target}${version ? "" : formatSlugReservation(parsed)}`);
     return parsed;
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdUndeleteSkill(
@@ -94,43 +108,51 @@ export async function cmdUndeleteSkill(
   inputAllowed: boolean,
   labels: SkillActionLabels = undeleteLabels,
 ) {
-  const slug = slugArg.trim().toLowerCase();
-  if (!slug) fail("Slug required");
+  const ref = parseSkillRef(slugArg);
+  const slug = ref.slug;
   const reason = normalizeReason(options);
+  const version = normalizeVersion(options.version);
+  if (version && reason) fail("--reason/--note apply only to whole-skill restoration");
   const allowPrompt = isInteractive() && inputAllowed !== false;
 
   if (!options.yes) {
     if (!allowPrompt) fail("Pass --yes (no input)");
-    const ok = await promptConfirm(formatPrompt(labels, slug));
+    const ok = await promptConfirm(
+      version
+        ? `Restore ${formatSkillRef(ref)} version ${version}? (restores the exact retained artifact; does not make it latest or restore tags)`
+        : formatPrompt(labels, formatSkillRef(ref)),
+    );
     if (!ok) return undefined;
   }
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner(`${labels.progress} ${slug}`);
-  try {
+  const token = await requireAuthToken(registry);
+  const target = version ? `${formatSkillRef(ref)} version ${version}` : formatSkillRef(ref);
+  const spinner = createCrabLoader(`${labels.progress} ${target}`);
+  return await withLoaderErrorHandling(spinner, async () => {
+    const body = buildBody(reason, ref.ownerHandle, version);
     const result = await apiRequest(
       registry,
       {
         method: "POST",
-        path: `${ApiRoutes.skills}/${encodeURIComponent(slug)}/undelete`,
+        path: version
+          ? `${ApiRoutes.skills}/${encodeURIComponent(slug)}/versions/${encodeURIComponent(version)}/restore`
+          : `${ApiRoutes.skills}/${encodeURIComponent(slug)}/undelete`,
         token,
-        body: reason ? { reason } : undefined,
+        body,
+        ...(version ? { retryCount: 0 } : {}),
       },
       ApiV1DeleteResponseSchema,
     );
-    spinner.succeed(`OK. ${labels.past} ${slug}`);
-    return parseArk(ApiV1DeleteResponseSchema, result, "Undelete response");
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+    spinner.succeed(`OK. ${labels.past} ${target}`);
+    return result;
+  });
 }
 
 export async function cmdHideSkill(
   opts: GlobalOpts,
   slugArg: string,
-  options: SkillDeleteOptions,
+  options: SkillActionOptions,
   inputAllowed: boolean,
 ) {
   return cmdDeleteSkill(opts, slugArg, options, inputAllowed, hideLabels);
@@ -139,10 +161,44 @@ export async function cmdHideSkill(
 export async function cmdUnhideSkill(
   opts: GlobalOpts,
   slugArg: string,
-  options: SkillDeleteOptions,
+  options: SkillActionOptions,
   inputAllowed: boolean,
 ) {
   return cmdUndeleteSkill(opts, slugArg, options, inputAllowed, unhideLabels);
+}
+
+function normalizeSlug(slugArg: string) {
+  const slug = slugArg.trim().toLowerCase();
+  if (!slug) fail("Slug required");
+  if (slug.includes("/") || slug.includes("\\") || slug.includes("..")) {
+    fail(`Invalid slug: ${slugArg}`);
+  }
+  return slug;
+}
+
+function parseSkillRef(raw: string): SkillRef {
+  const ref = raw.trim();
+  if (!ref) fail("Slug required");
+  const slashIndex = ref.indexOf("/");
+  if (slashIndex < 0) return { slug: normalizeSlug(ref) };
+  if (ref.indexOf("/", slashIndex + 1) >= 0) fail(`Invalid skill ref: ${ref}`);
+  const ownerHandle = normalizeOwnerHandle(ref.slice(0, slashIndex));
+  const slug = normalizeSlug(ref.slice(slashIndex + 1));
+  if (!ownerHandle) fail(`Invalid skill ref: ${ref}`);
+  return { slug, ownerHandle };
+}
+
+function formatSkillRef(ref: SkillRef) {
+  return ref.ownerHandle ? `@${ref.ownerHandle}/${ref.slug}` : ref.slug;
+}
+
+function buildBody(reason: string | undefined, ownerHandle: string | undefined, version?: string) {
+  const body = {
+    ...(version ? { version } : {}),
+    ...(reason ? { reason } : {}),
+    ...(ownerHandle ? { ownerHandle } : {}),
+  };
+  return Object.keys(body).length > 0 ? body : undefined;
 }
 
 function normalizeReason(options: SkillDeleteOptions) {
@@ -156,7 +212,17 @@ function normalizeReason(options: SkillDeleteOptions) {
   return value;
 }
 
-function formatPrompt(labels: SkillActionLabels, slug: string) {
+function normalizeVersion(value: string | undefined) {
+  if (value === undefined) return undefined;
+  const version = value.trim();
+  if (!version) fail("--version cannot be empty");
+  return version;
+}
+
+function formatPrompt(labels: SkillActionLabels, slug: string, version?: string) {
+  if (version) {
+    return `${labels.verb} ${slug} version ${version}? (withdraws public access; the exact retained artifact can be restored, but the version number remains reserved; publish a replacement first if deleting the current latest version)`;
+  }
   const suffix = labels.promptSuffix ? ` (${labels.promptSuffix})` : "";
   return `${labels.verb} ${slug}?${suffix}`;
 }

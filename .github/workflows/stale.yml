@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Mark stale unassigned issues and pull requests
-        uses: actions/stale@v10
+        uses: actions/stale@v11
         with:
           repo-token: ${{ github.token }}
           days-before-issue-stale: 14
@@ -48,7 +48,7 @@ jobs:
             If this PR should be revived, reopen it with current context and a fresh validation plan.
 
       - name: Mark stale assigned issues
-        uses: actions/stale@v10
+        uses: actions/stale@v11
         with:
           repo-token: ${{ github.token }}
           days-before-issue-stale: 30
@@ -70,7 +70,7 @@ jobs:
           close-issue-reason: not_planned
 
       - name: Mark stale assigned pull requests
-        uses: actions/stale@v10
+        uses: actions/stale@v11
         with:
           repo-token: ${{ github.token }}
           days-before-issue-stale: -1
@@ -107,8 +107,10 @@ jobs:
             const { owner, repo } = context.repo;
 
             let locked = 0;
+            let failedLocks = 0;
             let inspected = 0;
             let page = 1;
+            const closedIssues = [];
 
             while (true) {
               const { data: issues } = await github.rest.issues.listForRepo({
@@ -125,37 +127,42 @@ jobs:
                 break;
               }
 
-              for (const issue of issues) {
-                if (issue.pull_request || issue.locked || !issue.closed_at) {
-                  continue;
-                }
+              closedIssues.push(...issues);
+              page += 1;
+            }
 
-                inspected += 1;
-                const closedAtMs = Date.parse(issue.closed_at);
-                if (!Number.isFinite(closedAtMs) || closedAtMs > cutoffMs) {
-                  continue;
-                }
+            for (const issue of closedIssues) {
+              if (issue.pull_request || issue.locked || !issue.closed_at) {
+                continue;
+              }
 
-                let lastCommentMs = 0;
-                if (issue.comments > 0) {
-                  const { data: comments } = await github.rest.issues.listComments({
-                    owner,
-                    repo,
-                    issue_number: issue.number,
-                    per_page: 1,
-                    page: 1,
-                    sort: "created",
-                    direction: "desc",
-                  });
-                  if (comments.length > 0) {
-                    lastCommentMs = Date.parse(comments[0].created_at);
-                  }
-                }
+              inspected += 1;
+              const closedAtMs = Date.parse(issue.closed_at);
+              if (!Number.isFinite(closedAtMs) || closedAtMs > cutoffMs) {
+                continue;
+              }
 
-                if (Math.max(closedAtMs, lastCommentMs || 0) > cutoffMs) {
-                  continue;
+              let lastCommentMs = 0;
+              if (issue.comments > 0) {
+                const { data: comments } = await github.rest.issues.listComments({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 1,
+                  page: 1,
+                  sort: "created",
+                  direction: "desc",
+                });
+                if (comments.length > 0) {
+                  lastCommentMs = Date.parse(comments[0].created_at);
                 }
+              }
 
+              if (Math.max(closedAtMs, lastCommentMs || 0) > cutoffMs) {
+                continue;
+              }
+
+              try {
                 await github.rest.issues.lock({
                   owner,
                   repo,
@@ -163,9 +170,13 @@ jobs:
                   lock_reason: "resolved",
                 });
                 locked += 1;
+              } catch (error) {
+                failedLocks += 1;
+                const message = error instanceof Error ? error.message : String(error);
+                core.warning(`Failed to lock closed issue #${issue.number}: ${message}`);
               }
-
-              page += 1;
             }
 
-            core.info(`Inspected ${inspected} closed issues; locked ${locked}.`);
+            core.info(
+              `Inspected ${inspected} closed issues; locked ${locked}; failed to lock ${failedLocks}.`,
+            );

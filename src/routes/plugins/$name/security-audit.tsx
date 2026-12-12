@@ -1,4 +1,4 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "../../../../convex/_generated/api";
 import { SecurityAuditPage } from "../../../components/SecurityAuditPage";
@@ -10,11 +10,7 @@ import {
   type PackageDetailResponse,
   type PackageVersionDetail,
 } from "../../../lib/packageApi";
-import {
-  buildPluginDetailHref,
-  buildPluginSecurityAuditHref,
-  parseScopedPackageName,
-} from "../../../lib/pluginRoutes";
+import { buildPluginDetailHref } from "../../../lib/pluginRoutes";
 
 export type PluginSecurityAuditLoaderData = {
   detail: PackageDetailResponse;
@@ -23,11 +19,16 @@ export type PluginSecurityAuditLoaderData = {
   rateLimited: boolean;
 };
 
+export function parsePluginSecurityAuditSearch(search: Record<string, unknown>) {
+  const version = typeof search.version === "string" ? search.version.trim() : "";
+  return version ? { version } : {};
+}
+
 export async function loadPluginSecurityAudit(
   requestedName: string,
+  requestedVersion?: string,
+  candidateNames = getOpenClawPackageCandidateNames(requestedName),
 ): Promise<PluginSecurityAuditLoaderData> {
-  const candidateNames = getOpenClawPackageCandidateNames(requestedName);
-
   let resolvedName = requestedName;
   let detail: PackageDetailResponse = { package: null, owner: null };
 
@@ -48,12 +49,13 @@ export async function loadPluginSecurityAudit(
     }
   }
 
-  if (!detail.package?.latestVersion) {
+  const versionToLoad = requestedVersion ?? detail.package?.latestVersion;
+  if (!versionToLoad) {
     return { detail, version: null, resolvedName, rateLimited: false };
   }
 
   try {
-    const version = await fetchPackageVersion(resolvedName, detail.package.latestVersion);
+    const version = await fetchPackageVersion(resolvedName, versionToLoad);
     return { detail, version, resolvedName, rateLimited: false };
   } catch (error) {
     if (isRateLimitedPackageApiError(error)) {
@@ -77,29 +79,8 @@ export function pluginSecurityAuditHead(name: string, loaderData?: PluginSecurit
   };
 }
 
-export const Route = createFileRoute("/plugins/$name/security-audit")({
-  beforeLoad: ({ params }) => {
-    if (parseScopedPackageName(params.name)) {
-      throw redirect({
-        href: buildPluginSecurityAuditHref(params.name),
-        statusCode: 308,
-      });
-    }
-  },
-  loader: async ({ params }) => loadPluginSecurityAudit(params.name),
-  head: ({ params, loaderData }) => pluginSecurityAuditHead(params.name, loaderData),
-  component: PluginSecurityAuditRoute,
-});
-
-function PluginSecurityAuditRoute() {
-  const { name } = Route.useParams();
-  return (
-    <PluginSecurityAuditPage
-      name={name}
-      loaderData={Route.useLoaderData() as PluginSecurityAuditLoaderData}
-    />
-  );
-}
+// The compatibility parent resolves or returns 404 before any package loader runs.
+export const Route = createFileRoute("/plugins/$name/security-audit")({});
 
 export function PluginSecurityAuditPage({
   name,
@@ -143,13 +124,18 @@ export function PluginSecurityAuditPage({
         owner: detail.owner ?? null,
         ownerUserId: null,
         ownerPublisherId: null,
-        detailPath: buildPluginDetailHref(name),
+        detailPath: buildPluginDetailHref(name, { ownerHandle: detail.owner?.handle }),
       }}
-      sha256hash={release.sha256hash ?? null}
-      vtAnalysis={release.vtAnalysis ?? null}
+      sha256hash={release.artifact?.sha256 ?? null}
+      aigAnalysis={release.aigAnalysis ?? null}
       llmAnalysis={release.llmAnalysis ?? null}
       skillSpectorAnalysis={release.skillSpectorAnalysis ?? null}
-      staticScan={release.staticScan ?? null}
+      endorAnalysis={release.endorAnalysis ?? null}
+      skillSpectorApplicable={
+        release.pluginManifestSummary
+          ? release.pluginManifestSummary.bundledSkills.length > 0
+          : true
+      }
       canManageArtifact={Boolean(manageContext)}
       onRequestRescan={
         manageContext

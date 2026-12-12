@@ -1,6 +1,17 @@
+import { readCanonicalStat, type SkillStatReadable } from "../../convex/lib/skillStats";
+import { withOgFetchTimeout } from "./ogFetchTimeout";
+import { resolveRegistryIconUrl } from "./ogRequest";
+
+type SkillApiPayload = SkillStatReadable & {
+  displayName?: string;
+  summary?: string | null;
+  icon?: string | null;
+};
+
 export type SkillOgMeta = {
   displayName: string | null;
   summary: string | null;
+  icon: string | null;
   owner: string | null;
   ownerImage: string | null;
   version: string | null;
@@ -14,30 +25,42 @@ export type SkillOgMeta = {
   } | null;
 };
 
-export async function fetchSkillOgMeta(slug: string, apiBase: string): Promise<SkillOgMeta | null> {
+export async function fetchSkillOgMeta(
+  slug: string,
+  apiBase: string,
+  ownerHandle?: string | null,
+): Promise<SkillOgMeta | null> {
   try {
     const url = new URL(`/api/v1/skills/${encodeURIComponent(slug)}`, apiBase);
-    const response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
-    if (!response.ok) return null;
-    const payload = (await response.json()) as {
-      skill?: { displayName?: string; summary?: string | null; stats?: unknown } | null;
-      owner?: { handle?: string | null; image?: string | null } | null;
-      latestVersion?: { version?: string | null } | null;
-      moderation?: {
-        verdict?: "clean" | "suspicious" | "malicious";
-        isSuspicious?: boolean;
-        isMalwareBlocked?: boolean;
-      } | null;
-    };
-    const stats = readStats(payload.skill?.stats);
+    const owner = ownerHandle?.trim().replace(/^@+/, "");
+    if (owner) url.searchParams.set("ownerHandle", owner);
+    const payload = await withOgFetchTimeout(async (signal) => {
+      const response = await fetch(url.toString(), {
+        headers: { Accept: "application/json" },
+        signal,
+      });
+      if (!response.ok) return null;
+      return (await response.json()) as {
+        skill?: SkillApiPayload | null;
+        owner?: { handle?: string | null; image?: string | null } | null;
+        latestVersion?: { version?: string | null } | null;
+        moderation?: {
+          verdict?: "clean" | "suspicious" | "malicious";
+          isSuspicious?: boolean;
+          isMalwareBlocked?: boolean;
+        } | null;
+      };
+    });
+    if (!payload) return null;
     return {
       displayName: payload.skill?.displayName ?? null,
       summary: payload.skill?.summary ?? null,
+      icon: resolveRegistryIconUrl(payload.skill?.icon, apiBase),
       owner: payload.owner?.handle ?? null,
       ownerImage: payload.owner?.image ?? null,
       version: payload.latestVersion?.version ?? null,
       stats: {
-        downloads: readNumber(stats.downloads),
+        downloads: payload.skill ? readCanonicalStat(payload.skill, "downloads") : 0,
       },
       moderation: payload.moderation
         ? {
@@ -50,12 +73,4 @@ export async function fetchSkillOgMeta(slug: string, apiBase: string): Promise<S
   } catch {
     return null;
   }
-}
-
-function readStats(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-}
-
-function readNumber(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }

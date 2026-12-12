@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ACCESS_DENIED_SIGN_IN_MESSAGE,
   AUTH_CODE_NO_SESSION_MESSAGE,
-  BANNED_SIGN_IN_MESSAGE,
+  BANNED_ACCOUNT_PATH,
   DELETED_SIGN_IN_MESSAGE,
 } from "../lib/authErrorMessage";
 import { getAuthErrorSnapshot, clearAuthError, setAuthError } from "../lib/useAuthError";
@@ -70,12 +70,38 @@ describe("AuthCodeHandler", () => {
     expect(getAuthErrorSnapshot()).toBeNull();
   });
 
+  it("leaves CLI device user codes for the device route", async () => {
+    window.history.replaceState(null, "", "/cli/device?code=ABCD-2345");
+
+    render(<AuthCodeHandler />);
+
+    await waitFor(() => {
+      expect(signInMock).not.toHaveBeenCalled();
+    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe(
+      "/cli/device?code=ABCD-2345",
+    );
+  });
+
+  it("still consumes long OAuth completion codes", async () => {
+    const code = "long-random-oauth-completion-code-1234567890";
+    signInMock.mockResolvedValue({ signingIn: true });
+    window.history.replaceState(null, "", `/sign-in?code=${code}`);
+
+    render(<AuthCodeHandler />);
+
+    await waitFor(() => {
+      expect(signInMock).toHaveBeenCalledWith(undefined, { code });
+    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe("/sign-in");
+  });
+
   it("strips the auth code before waiting for code verification", async () => {
     signInMock.mockReturnValue(new Promise(() => {}));
     window.history.replaceState(
       null,
       "",
-      "/docs/auth?code=abc123&return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask#molty",
+      "/auth/docs?code=abc123&return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask#molty",
     );
 
     render(<AuthCodeHandler />);
@@ -84,11 +110,11 @@ describe("AuthCodeHandler", () => {
       expect(signInMock).toHaveBeenCalledWith(undefined, { code: "abc123" });
     });
     expect(`${window.location.pathname}${window.location.search}${window.location.hash}`).toBe(
-      "/docs/auth?return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask&auth_retry=1#molty",
+      "/auth/docs?return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask&auth_retry=1#molty",
     );
   });
 
-  it("surfaces user-facing sign-in errors from code verification", async () => {
+  it("routes banned-account errors from code verification to the account-banned page", async () => {
     signInMock.mockRejectedValue(
       new Error("[CONVEX A] Server Error Called by client ConvexError: Account banned"),
     );
@@ -97,8 +123,9 @@ describe("AuthCodeHandler", () => {
     render(<AuthCodeHandler />);
 
     await waitFor(() => {
-      expect(getAuthErrorSnapshot()).toBe(BANNED_SIGN_IN_MESSAGE);
+      expect(window.location.pathname).toBe(BANNED_ACCOUNT_PATH);
     });
+    expect(getAuthErrorSnapshot()).toBeNull();
   });
 
   it("restarts GitHub sign-in once when code verification finishes without a session", async () => {
@@ -109,7 +136,7 @@ describe("AuthCodeHandler", () => {
     window.history.replaceState(
       null,
       "",
-      "/docs/auth?code=abc123&return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask#molty",
+      "/auth/docs?code=abc123&return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask#molty",
     );
 
     render(<AuthCodeHandler />);
@@ -117,14 +144,14 @@ describe("AuthCodeHandler", () => {
     await waitFor(() => {
       expect(signInMock).toHaveBeenNthCalledWith(1, undefined, { code: "abc123" });
       expect(signInMock).toHaveBeenNthCalledWith(2, "github", {
-        redirectTo: "/docs/auth?return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask&auth_retry=1#molty",
+        redirectTo: "/auth/docs?return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask&auth_retry=1#molty",
       });
     });
 
     expect(consoleLogMock).toHaveBeenCalledWith(
       "[ClawHub auth] GitHub code sign-in did not create a session",
       {
-        path: "/docs/auth",
+        path: "/auth/docs",
         retrying: true,
         hadRetryMarker: false,
         hasReturnTo: true,
@@ -138,7 +165,7 @@ describe("AuthCodeHandler", () => {
     window.history.replaceState(
       null,
       "",
-      "/docs/auth?code=abc123&return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask&auth_retry=1#molty",
+      "/auth/docs?code=abc123&return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask&auth_retry=1#molty",
     );
 
     render(<AuthCodeHandler />);
@@ -149,7 +176,7 @@ describe("AuthCodeHandler", () => {
 
     expect(signInMock).toHaveBeenCalledTimes(1);
     expect(`${window.location.pathname}${window.location.search}${window.location.hash}`).toBe(
-      "/docs/auth?return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask#molty",
+      "/auth/docs?return_to=https%3A%2F%2Fdocs.openclaw.ai%2Fask#molty",
     );
   });
 
@@ -186,7 +213,7 @@ describe("AuthErrorHandler", () => {
     expect(getAuthErrorSnapshot()).toBeNull();
   });
 
-  it("surfaces provider errors from the URL and strips them", async () => {
+  it("routes banned-account provider errors to the account-banned page", async () => {
     window.history.replaceState(
       null,
       "",
@@ -196,12 +223,11 @@ describe("AuthErrorHandler", () => {
     render(<AuthErrorHandler />);
 
     await waitFor(() => {
-      expect(getAuthErrorSnapshot()).toBe(BANNED_SIGN_IN_MESSAGE);
+      expect(window.location.pathname).toBe(BANNED_ACCOUNT_PATH);
     });
-
-    expect(`${window.location.pathname}${window.location.search}${window.location.hash}`).toBe(
-      "/sign-in?next=%2Fdashboard#section",
-    );
+    expect(getAuthErrorSnapshot()).toBeNull();
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("");
   });
 
   it("falls back to the provider error when there is no description", async () => {

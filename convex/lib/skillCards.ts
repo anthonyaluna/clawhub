@@ -1,4 +1,5 @@
-import { hashSkillFiles } from "./skills";
+import { normalizeBundlePathForComparison } from "./bundlePaths";
+import { hashSkillFiles } from "./skills/fileHash";
 
 export const SKILL_CARD_FILE_PATH = "skill-card.md";
 export const MAX_SKILL_CARD_FILE_BYTES = 200 * 1024;
@@ -11,18 +12,8 @@ export type SkillCardFile = {
   contentType?: string;
 };
 
-function normalizeSkillCardPathForComparison(path: string) {
-  return path
-    .trim()
-    .replace(/^\/+/, "")
-    .split("/")
-    .filter((segment) => segment && segment !== ".")
-    .join("/")
-    .toLowerCase();
-}
-
 export function isSkillCardPath(path: string) {
-  return normalizeSkillCardPathForComparison(path) === SKILL_CARD_FILE_PATH;
+  return normalizeBundlePathForComparison(path) === SKILL_CARD_FILE_PATH;
 }
 
 export function sourceSkillVersionFiles<T extends { path: string }>(
@@ -81,12 +72,13 @@ export function normalizeSkillCardSecurityStatus(value: string | null | undefine
   return normalized;
 }
 
+// Skill Cards wait for a settled ClawScan verdict. They no longer wait for the
+// retired static publish scan, which new versions never carry.
 export function hasSettledSkillCardInputs(version: {
-  staticScan?: unknown;
   llmAnalysis?: { status?: string; verdict?: string };
 }) {
   const status = normalizeSkillCardSecurityStatus(
     version.llmAnalysis?.verdict ?? version.llmAnalysis?.status,
   );
-  return Boolean(version.staticScan && ["clean", "suspicious", "malicious"].includes(status));
+  return ["clean", "suspicious", "malicious"].includes(status);
 }

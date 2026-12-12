@@ -1,0 +1,305 @@
+import type {
+  ClawdbotConfigSpec,
+  ClawdisSkillMetadata,
+  NixPluginSpec,
+  SkillInstallSpec,
+} from "clawhub-schema";
+import { ClawdisSkillMetadataSchema, parseArk } from "clawhub-schema";
+import type { ParsedSkillFrontmatter } from "./frontmatterValue";
+import { getFrontmatterMetadata } from "./skillMarkdown";
+
+// Import pure skill helpers directly from their owners to avoid loading the metadata schema.
+export type { ClawdisSkillMetadata, SkillInstallSpec };
+
+export function parseClawdisMetadata(frontmatter: ParsedSkillFrontmatter) {
+  const metadata = getFrontmatterMetadata(frontmatter);
+  const metadataRecord =
+    metadata && typeof metadata === "object" && !Array.isArray(metadata)
+      ? (metadata as Record<string, unknown>)
+      : undefined;
+  const clawdbotMeta = metadataRecord?.clawdbot;
+  const clawdisMeta = metadataRecord?.clawdis;
+  const openclawMeta = metadataRecord?.openclaw;
+  const metadataSource =
+    clawdbotMeta && typeof clawdbotMeta === "object" && !Array.isArray(clawdbotMeta)
+      ? (clawdbotMeta as Record<string, unknown>)
+      : clawdisMeta && typeof clawdisMeta === "object" && !Array.isArray(clawdisMeta)
+        ? (clawdisMeta as Record<string, unknown>)
+        : openclawMeta && typeof openclawMeta === "object" && !Array.isArray(openclawMeta)
+          ? (openclawMeta as Record<string, unknown>)
+          : undefined;
+  const clawdisRaw = metadataSource ?? frontmatter.clawdis;
+
+  // Support top-level frontmatter env/dependencies/author/links as fallback
+  // even when no clawdis block exists (per #350)
+  if (!clawdisRaw || typeof clawdisRaw !== "object" || Array.isArray(clawdisRaw)) {
+    return parseFrontmatterLevelDeclarations(frontmatter);
+  }
+
+  try {
+    const clawdisObj = clawdisRaw as Record<string, unknown>;
+    const requiresRaw =
+      typeof clawdisObj.requires === "object" && clawdisObj.requires !== null
+        ? (clawdisObj.requires as Record<string, unknown>)
+        : undefined;
+    const installRaw = Array.isArray(clawdisObj.install) ? (clawdisObj.install as unknown[]) : [];
+    const install = installRaw
+      .map((entry) => parseInstallSpec(entry))
+      .filter((entry): entry is SkillInstallSpec => Boolean(entry));
+    const osRaw = normalizeStringList(clawdisObj.os);
+
+    const parsedMetadata: ClawdisSkillMetadata = {};
+    if (typeof clawdisObj.always === "boolean") parsedMetadata.always = clawdisObj.always;
+    if (typeof clawdisObj.emoji === "string") parsedMetadata.emoji = clawdisObj.emoji;
+    if (typeof clawdisObj.homepage === "string") parsedMetadata.homepage = clawdisObj.homepage;
+    if (typeof clawdisObj.skillKey === "string") parsedMetadata.skillKey = clawdisObj.skillKey;
+    if (typeof clawdisObj.primaryEnv === "string")
+      parsedMetadata.primaryEnv = clawdisObj.primaryEnv;
+    if (typeof clawdisObj.cliHelp === "string") parsedMetadata.cliHelp = clawdisObj.cliHelp;
+    if (osRaw.length > 0) parsedMetadata.os = osRaw;
+
+    if (requiresRaw) {
+      const bins = normalizeStringList(requiresRaw.bins);
+      const anyBins = normalizeStringList(requiresRaw.anyBins);
+      const env = normalizeStringList(requiresRaw.env);
+      const config = normalizeStringList(requiresRaw.config);
+      if (bins.length || anyBins.length || env.length || config.length) {
+        parsedMetadata.requires = {};
+        if (bins.length) parsedMetadata.requires.bins = bins;
+        if (anyBins.length) parsedMetadata.requires.anyBins = anyBins;
+        if (env.length) parsedMetadata.requires.env = env;
+        if (config.length) parsedMetadata.requires.config = config;
+      }
+    }
+
+    if (install.length > 0) parsedMetadata.install = install;
+    const nix = parseNixPluginSpec(clawdisObj.nix);
+    if (nix) parsedMetadata.nix = nix;
+    const config = parseClawdbotConfigSpec(clawdisObj.config);
+    if (config) parsedMetadata.config = config;
+
+    // Parse env var declarations (detailed env with descriptions)
+    const envVars = parseEnvVarDeclarations(clawdisObj.envVars ?? clawdisObj.env);
+    if (envVars.length > 0) parsedMetadata.envVars = envVars;
+
+    // Parse dependency declarations
+    const dependencies = parseDependencyDeclarations(clawdisObj.dependencies);
+    if (dependencies.length > 0) parsedMetadata.dependencies = dependencies;
+
+    // Parse author and links
+    if (typeof clawdisObj.author === "string") parsedMetadata.author = clawdisObj.author;
+    const links = parseSkillLinks(clawdisObj.links);
+    if (links) parsedMetadata.links = links;
+
+    return parseArk(ClawdisSkillMetadataSchema, parsedMetadata, "Clawdis metadata");
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeStringList(input: unknown): string[] {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.map((value) => String(value).trim()).filter(Boolean);
+  }
+  if (typeof input === "string") {
+    return input
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parseInstallSpec(input: unknown): SkillInstallSpec | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const raw = input as Record<string, unknown>;
+  const kindRaw =
+    typeof raw.kind === "string" ? raw.kind : typeof raw.type === "string" ? raw.type : "";
+  const kind = kindRaw.trim().toLowerCase();
+  if (kind !== "brew" && kind !== "node" && kind !== "go" && kind !== "uv") return undefined;
+
+  const spec: SkillInstallSpec = { kind: kind as SkillInstallSpec["kind"] };
+  if (typeof raw.id === "string") spec.id = raw.id;
+  if (typeof raw.label === "string") spec.label = raw.label;
+  const bins = normalizeStringList(raw.bins);
+  if (bins.length > 0) spec.bins = bins;
+  if (typeof raw.formula === "string") spec.formula = raw.formula;
+  if (typeof raw.tap === "string") spec.tap = raw.tap;
+  if (typeof raw.package === "string") spec.package = raw.package;
+  if (typeof raw.module === "string") spec.module = raw.module;
+  return spec;
+}
+
+function parseNixPluginSpec(input: unknown): NixPluginSpec | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const raw = input as Record<string, unknown>;
+  if (typeof raw.plugin !== "string") return undefined;
+  const plugin = raw.plugin.trim();
+  if (!plugin) return undefined;
+  const systems = normalizeStringList(raw.systems);
+  const spec: NixPluginSpec = { plugin };
+  if (systems.length > 0) spec.systems = systems;
+  return spec;
+}
+
+function parseClawdbotConfigSpec(input: unknown): ClawdbotConfigSpec | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const raw = input as Record<string, unknown>;
+  const requiredEnv = normalizeStringList(raw.requiredEnv);
+  const stateDirs = normalizeStringList(raw.stateDirs);
+  const example = typeof raw.example === "string" ? raw.example.trim() : "";
+  const spec: ClawdbotConfigSpec = {};
+  if (requiredEnv.length > 0) spec.requiredEnv = requiredEnv;
+  if (stateDirs.length > 0) spec.stateDirs = stateDirs;
+  if (example) spec.example = example;
+  return Object.keys(spec).length > 0 ? spec : undefined;
+}
+
+/**
+ * Parse env var declarations from frontmatter.
+ * Accepts either an array of {name, required?, description?} objects
+ * or a simple string array (converted to {name, required: true}).
+ */
+function parseEnvVarDeclarations(
+  input: unknown,
+): Array<{ name: string; required?: boolean; description?: string }> {
+  if (!input) return [];
+  if (!Array.isArray(input)) return [];
+  return input
+    .map((item) => {
+      if (typeof item === "string") {
+        return { name: item.trim(), required: true };
+      }
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as Record<string, unknown>).name === "string"
+      ) {
+        const obj = item as Record<string, unknown>;
+        const decl: { name: string; required?: boolean; description?: string } = {
+          name: String(obj.name).trim(),
+        };
+        if (typeof obj.required === "boolean") decl.required = obj.required;
+        if (typeof obj.description === "string") decl.description = obj.description.trim();
+        return decl;
+      }
+      return null;
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null && item.name.length > 0);
+}
+
+/**
+ * Parse dependency declarations from frontmatter.
+ * Accepts an array of {name, type, version?, url?, repository?} objects.
+ */
+function parseDependencyDeclarations(input: unknown): Array<{
+  name: string;
+  type: "pip" | "npm" | "brew" | "go" | "cargo" | "apt" | "other";
+  version?: string;
+  url?: string;
+  repository?: string;
+}> {
+  if (!input || !Array.isArray(input)) return [];
+  const validTypes = new Set(["pip", "npm", "brew", "go", "cargo", "apt", "other"]);
+  return input
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.name !== "string") return null;
+      const typeStr = typeof obj.type === "string" ? obj.type.trim().toLowerCase() : "other";
+      const depType = validTypes.has(typeStr)
+        ? (typeStr as "pip" | "npm" | "brew" | "go" | "cargo" | "apt" | "other")
+        : "other";
+      const decl: {
+        name: string;
+        type: typeof depType;
+        version?: string;
+        url?: string;
+        repository?: string;
+      } = { name: obj.name.trim(), type: depType };
+      if (typeof obj.version === "string") decl.version = obj.version.trim();
+      if (typeof obj.url === "string") decl.url = obj.url.trim();
+      if (typeof obj.repository === "string") decl.repository = obj.repository.trim();
+      return decl;
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null && item.name.length > 0);
+}
+
+/**
+ * Parse links object from frontmatter.
+ */
+function parseSkillLinks(
+  input: unknown,
+):
+  | { homepage?: string; repository?: string; documentation?: string; changelog?: string }
+  | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+  const obj = input as Record<string, unknown>;
+  const links: {
+    homepage?: string;
+    repository?: string;
+    documentation?: string;
+    changelog?: string;
+  } = {};
+  if (typeof obj.homepage === "string") links.homepage = obj.homepage.trim();
+  if (typeof obj.repository === "string") links.repository = obj.repository.trim();
+  if (typeof obj.documentation === "string") links.documentation = obj.documentation.trim();
+  if (typeof obj.changelog === "string") links.changelog = obj.changelog.trim();
+  return Object.keys(links).length > 0 ? links : undefined;
+}
+
+/**
+ * Parse top-level frontmatter env/dependencies/author/links
+ * when no clawdis block is present (fallback for #350).
+ */
+function parseFrontmatterLevelDeclarations(
+  frontmatter: ParsedSkillFrontmatter,
+): ClawdisSkillMetadata | undefined {
+  const metadata: ClawdisSkillMetadata = {};
+
+  // Parse requires block (env, bins, anyBins, config) from top-level frontmatter (#522)
+  const requiresRaw = frontmatter.requires;
+  if (requiresRaw && typeof requiresRaw === "object" && !Array.isArray(requiresRaw)) {
+    const req = requiresRaw as Record<string, unknown>;
+    const bins = normalizeStringList(req.bins);
+    const anyBins = normalizeStringList(req.anyBins);
+    const env = normalizeStringList(req.env);
+    const config = normalizeStringList(req.config);
+    if (bins.length || anyBins.length || env.length || config.length) {
+      metadata.requires = {};
+      if (bins.length) metadata.requires.bins = bins;
+      if (anyBins.length) metadata.requires.anyBins = anyBins;
+      if (env.length) metadata.requires.env = env;
+      if (config.length) metadata.requires.config = config;
+    }
+  }
+
+  // Parse primaryEnv from top-level frontmatter
+  if (typeof frontmatter.primaryEnv === "string") {
+    metadata.primaryEnv = frontmatter.primaryEnv.trim();
+  }
+
+  const env = frontmatter.env;
+  // Scalar shorthand declares one env name, never an assignment or a list.
+  const envVars = parseEnvVarDeclarations(
+    typeof env === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(env.trim()) ? [env] : env,
+  );
+  if (envVars.length > 0) metadata.envVars = envVars;
+
+  const dependencies = parseDependencyDeclarations(frontmatter.dependencies);
+  if (dependencies.length > 0) metadata.dependencies = dependencies;
+
+  if (typeof frontmatter.author === "string") metadata.author = frontmatter.author.trim();
+
+  const links = parseSkillLinks(frontmatter.links);
+  if (links) metadata.links = links;
+
+  if (typeof frontmatter.homepage === "string") {
+    metadata.homepage = frontmatter.homepage.trim();
+  }
+
+  return Object.keys(metadata).length > 0
+    ? parseArk(ClawdisSkillMetadataSchema, metadata, "Clawdis metadata")
+    : undefined;
+}

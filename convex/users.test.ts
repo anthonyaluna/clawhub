@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { chainEq, orderedTake } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
+  authTables: {},
 }));
 
 vi.mock("./lib/access", async () => {
@@ -9,26 +12,26 @@ vi.mock("./lib/access", async () => {
   return { ...actual, requireUser: vi.fn() };
 });
 
-vi.mock("./skillStatEvents", () => ({
-  insertStatEvent: vi.fn(),
-}));
-
 const { requireUser } = await import("./lib/access");
 const { getAuthUserId } = await import("@convex-dev/auth/server");
-const { insertStatEvent } = await import("./skillStatEvents");
 const {
   ensureHandler,
   getByHandle,
+  getHoverStats,
   getBanAppealContextByGitHubProviderAccountIdInternal,
   list,
   searchInternal,
   banUserInternal,
   autobanMalwareAuthorInternal,
+  autobanPublisherAbuseOwnerInternal,
+  recordMaliciousArtifactFindingInternal,
   unbanUserForBanAppealServiceInternal,
   reclassifyBanInternal,
   me,
   placeUserUnderModerationInternal,
   liftModerationHoldInternal,
+  purgeSelfDeletedAccountRecoveryBatchInternal,
+  ensurePublisherHandleInternal,
   reserveHandleInternal,
   syncGitHubProfileInternal,
   updateProfile,
@@ -36,26 +39,22 @@ const {
   upsertDevPersonaInternal,
 } = await import("./users");
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
-const meHandler = (me as unknown as WrappedHandler<Record<string, never>, unknown>)._handler;
-const getByHandleHandler = (getByHandle as unknown as WrappedHandler<{ handle: string }, unknown>)
-  ._handler;
-const updateProfileHandler = (
-  updateProfile as unknown as WrappedHandler<{ displayName: string; bio?: string }, void>
-)._handler;
-const deleteAccountHandler = (
-  deleteAccount as unknown as WrappedHandler<Record<string, never>, void>
-)._handler;
-const upsertDevPersonaInternalHandler = (
-  upsertDevPersonaInternal as unknown as WrappedHandler<
-    { persona: "owner" | "user" | "admin" | "officialOrgMember" },
-    unknown
-  >
-)._handler;
-
+const meHandler = getTestHandler<Record<string, never>>(me);
+const getByHandleHandler = getTestHandler<{ handle: string }>(getByHandle);
+const getHoverStatsHandler = getTestHandler<{ userId: string }>(getHoverStats);
+const updateProfileHandler = getTestHandler<{ displayName: string; bio?: string }, void>(
+  updateProfile,
+);
+const deleteAccountHandler = getTestHandler<Record<string, never>, void>(deleteAccount);
+const purgeSelfDeletedAccountRecoveryBatchInternalHandler = getTestHandler<{
+  cursor?: string;
+  limit?: number;
+  dryRun?: boolean;
+  mode?: "deactivated" | "legacyDeleted";
+}>(purgeSelfDeletedAccountRecoveryBatchInternal);
+const upsertDevPersonaInternalHandler = getTestHandler<{
+  persona: "owner" | "user" | "admin" | "officialOrgMember" | "abusePublisher";
+}>(upsertDevPersonaInternal);
 function makeCtx() {
   const patch = vi.fn();
   const publisherRows = new Map<string, Record<string, unknown>>();
@@ -139,11 +138,106 @@ function makeCtx() {
   };
 }
 
+function mockOrgHandleConflict(
+  query: ReturnType<typeof makeCtx>["query"],
+  fixture: {
+    orgHandle: string;
+    orgDisplayName: string;
+    personalHandle: string;
+    personalDisplayName: string;
+    userId: string;
+  },
+) {
+  query.mockImplementation(((table: string) => {
+    if (table === "reservedHandles") {
+      return {
+        withIndex: (name: string) => {
+          if (name !== "by_handle_active_updatedAt") {
+            throw new Error(`Unexpected reservedHandles index ${name}`);
+          }
+          return { order: () => ({ take: async () => [] }) };
+        },
+      };
+    }
+    if (table === "publishers") {
+      return {
+        withIndex: (
+          name: string,
+          builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
+        ) => {
+          let handle = "";
+          let linkedUserId = "";
+          const q = {
+            eq: (field: string, value: string) => {
+              if (field === "handle") handle = value;
+              if (field === "linkedUserId") linkedUserId = value;
+              return q;
+            },
+          };
+          builder?.(q);
+          if (name === "by_handle") {
+            return {
+              unique: vi.fn(async () =>
+                handle === fixture.orgHandle
+                  ? {
+                      _id: `publishers:${fixture.orgHandle}`,
+                      kind: "org",
+                      handle: fixture.orgHandle,
+                      displayName: fixture.orgDisplayName,
+                    }
+                  : null,
+              ),
+            };
+          }
+          if (name === "by_linked_user") {
+            return {
+              unique: vi.fn(async () =>
+                linkedUserId === fixture.userId
+                  ? {
+                      _id: `publishers:${fixture.personalHandle}`,
+                      kind: "user",
+                      handle: fixture.personalHandle,
+                      linkedUserId: fixture.userId,
+                      displayName: fixture.personalDisplayName,
+                    }
+                  : null,
+              ),
+            };
+          }
+          throw new Error(`Unexpected publishers index ${name}`);
+        },
+      };
+    }
+    if (table === "publisherMembers") {
+      return {
+        withIndex: (name: string) => {
+          if (name !== "by_publisher_user") {
+            throw new Error(`Unexpected publisherMembers index ${name}`);
+          }
+          return { unique: vi.fn(async () => null) };
+        },
+      };
+    }
+    if (table === "packages" || table === "skills") {
+      return {
+        withIndex: (name: string) => {
+          if (name !== "by_owner_publisher") {
+            throw new Error(`Unexpected ${table} index ${name}`);
+          }
+          return { collect: vi.fn(async () => []) };
+        },
+      };
+    }
+    throw new Error(`Unexpected table ${table}`);
+  }) as never);
+}
+
 function makeDevPersonaCtx() {
   const users = new Map<string, Record<string, unknown>>();
   const publishers = new Map<string, Record<string, unknown>>();
   const publisherMembers: Array<Record<string, unknown>> = [];
   const officialPublishers: Array<Record<string, unknown>> = [];
+  const auditLogs: Array<Record<string, unknown>> = [];
   const inserts: Array<{ table: string; value: Record<string, unknown> }> = [];
   const patches: Array<{ id: string; value: Record<string, unknown> }> = [];
 
@@ -284,6 +378,30 @@ function makeDevPersonaCtx() {
         }),
       };
     }
+    if (table === "auditLogs") {
+      return {
+        withIndex: vi.fn((name: string, builder?: (q: unknown) => unknown) => {
+          if (name !== "by_target") throw new Error(`Unexpected auditLogs index ${name}`);
+          let targetType = "";
+          let targetId = "";
+          const q = {
+            eq: (field: string, value: string) => {
+              if (field === "targetType") targetType = value;
+              if (field === "targetId") targetId = value;
+              return q;
+            },
+          };
+          builder?.(q);
+          return {
+            collect: vi.fn(async () =>
+              auditLogs.filter(
+                (entry) => entry.targetType === targetType && entry.targetId === targetId,
+              ),
+            ),
+          };
+        }),
+      };
+    }
     if (table === "packages" || table === "skills") {
       return {
         withIndex: vi.fn((name: string) => {
@@ -299,13 +417,25 @@ function makeDevPersonaCtx() {
         }),
       };
     }
+    if (table === "githubOrgMemberships") {
+      return {
+        withIndex: vi.fn((name: string) => {
+          if (name !== "by_user") {
+            throw new Error(`Unexpected githubOrgMemberships index ${name}`);
+          }
+          return { collect: vi.fn(async () => []) };
+        }),
+      };
+    }
     throw new Error(`Unexpected table ${table}`);
   });
 
   return {
-    ctx: { db: { patch, get, insert, query, normalizeId: vi.fn() } } as never,
+    ctx: { db: { patch, get, insert, query, delete: vi.fn(), normalizeId: vi.fn() } } as never,
+    auditLogs,
     inserts,
     patches,
+    users,
   };
 }
 
@@ -376,50 +506,85 @@ function makeListCtx(
   };
 }
 
-function makeBanCtx(options: { auditLogs?: Array<Record<string, unknown>> } = {}) {
+function makeBanCtx(
+  options: {
+    auditLogs?: Array<Record<string, unknown>>;
+    officialPublisherIds?: string[];
+    publisherMembers?: Array<Record<string, unknown>>;
+  } = {},
+) {
   const patch = vi.fn();
-  const insert = vi.fn();
+  const auditLogs = options.auditLogs ?? [];
+  const officialPublisherIds = new Set(options.officialPublisherIds ?? []);
+  const publisherMembers = options.publisherMembers ?? [];
+  const insert = vi.fn(async (table: string, value: Record<string, unknown>) => {
+    if (table === "auditLogs") auditLogs.unshift(value);
+    return `${table}:inserted`;
+  });
   const get = vi.fn();
   const runMutation = vi.fn();
-  const auditLogs = options.auditLogs ?? [];
+  const runAfter = vi.fn();
   const apiTokens = [{ _id: "apiTokens:1", revokedAt: undefined }];
-  const userComments = [
-    {
-      _id: "comments:active",
-      userId: "users:target",
-      skillId: "skills:1",
-      softDeletedAt: undefined,
-    },
-    {
-      _id: "comments:already-deleted",
-      userId: "users:target",
-      skillId: "skills:1",
-      softDeletedAt: 123,
-    },
-  ];
-  const soulComments = [
-    {
-      _id: "soulComments:active",
-      userId: "users:target",
-      soulId: "souls:1",
-      softDeletedAt: undefined,
-    },
-  ];
-
   const query = vi.fn((table: string) => ({
-    withIndex: (_index: string, _cb: unknown) => {
+    withIndex: (
+      _index: string,
+      build?: (q: { eq: (field: string, value: unknown) => unknown }) => unknown,
+    ) => {
       if (table === "auditLogs") {
-        return { order: vi.fn(() => ({ take: vi.fn().mockResolvedValue(auditLogs) })) };
+        return orderedTake(() => auditLogs);
       }
       if (table === "apiTokens") return { collect: vi.fn().mockResolvedValue(apiTokens) };
-      if (table === "comments") return { collect: vi.fn().mockResolvedValue(userComments) };
-      if (table === "soulComments") return { collect: vi.fn().mockResolvedValue(soulComments) };
+      if (table === "officialPublishers") {
+        const constraints: Record<string, unknown> = {};
+        const q = chainEq(constraints);
+        build?.(q);
+        const publisherId =
+          typeof constraints.publisherId === "string" ? constraints.publisherId : "";
+        return {
+          unique: vi
+            .fn()
+            .mockResolvedValue(
+              officialPublisherIds.has(publisherId)
+                ? { _id: `officialPublishers:${publisherId}`, publisherId }
+                : null,
+            ),
+        };
+      }
+      if (table === "publisherMembers") {
+        const constraints: Record<string, unknown> = {};
+        const q = chainEq(constraints);
+        build?.(q);
+        const publisherId =
+          typeof constraints.publisherId === "string" ? constraints.publisherId : "";
+        const role = typeof constraints.role === "string" ? constraints.role : "";
+        return {
+          paginate: vi.fn(
+            async ({ cursor, numItems }: { cursor: string | null; numItems: number }) => {
+              const members = publisherMembers.filter(
+                (member) => member.publisherId === publisherId && member.role === role,
+              );
+              const offset = cursor ? Number(cursor) : 0;
+              const page = members.slice(offset, offset + numItems);
+              const nextOffset = offset + page.length;
+              return {
+                page,
+                isDone: nextOffset >= members.length,
+                continueCursor: String(nextOffset),
+              };
+            },
+          ),
+        };
+      }
       throw new Error(`Unexpected table ${table}`);
     },
   }));
 
-  const ctx = { db: { patch, insert, get, query, normalizeId: vi.fn() }, runMutation } as never;
-  return { ctx, patch, insert, get, runMutation };
+  const ctx = {
+    db: { patch, insert, get, query, normalizeId: vi.fn() },
+    runMutation,
+    scheduler: { runAfter },
+  } as never;
+  return { ctx, patch, insert, get, query, runMutation, runAfter };
 }
 
 function makeBanAppealContextCtx(options: {
@@ -434,9 +599,7 @@ function makeBanAppealContextCtx(options: {
         return { take: vi.fn().mockResolvedValue(options.accounts) };
       }
       if (table === "auditLogs") {
-        return {
-          order: vi.fn(() => ({ take: vi.fn().mockResolvedValue(options.auditLogs ?? []) })),
-        };
+        return orderedTake(() => options.auditLogs ?? []);
       }
       throw new Error(`Unexpected table ${table}`);
     },
@@ -481,12 +644,9 @@ describe("users.getBanAppealContextByGitHubProviderAccountIdInternal", () => {
       ],
     });
 
-    const handler = (
-      getBanAppealContextByGitHubProviderAccountIdInternal as unknown as WrappedHandler<
-        { providerAccountId: string },
-        unknown
-      >
-    )._handler;
+    const handler = getTestHandler<{ providerAccountId: string }>(
+      getBanAppealContextByGitHubProviderAccountIdInternal,
+    );
 
     const result = (await handler(ctx, { providerAccountId: "123456" })) as Record<string, unknown>;
 
@@ -665,16 +825,44 @@ describe("ensureHandler", () => {
     });
   });
 
-  it("skips public route owner handles when deriving a handle", async () => {
-    const { ctx, patch } = makeCtx();
+  it.each(["docs", "skills"])(
+    "skips public route owner handle %s when deriving a handle",
+    async (handle) => {
+      const { ctx, patch } = makeCtx();
+      vi.mocked(requireUser).mockResolvedValue({
+        userId: `users:${handle}`,
+        user: {
+          _creationTime: 1,
+          handle: undefined,
+          displayName: undefined,
+          name: handle,
+          email: undefined,
+          role: "user",
+          createdAt: 1,
+        },
+      } as never);
+
+      await ensureHandler(ctx);
+
+      expect(patch).toHaveBeenCalledWith(`users:${handle}`, {
+        handle: `${handle}-2`,
+        displayName: `${handle}-2`,
+        updatedAt: expect.any(Number),
+      });
+    },
+  );
+
+  it("falls back when a derived handle and email local part contain openclaw", async () => {
+    const { ctx, insert, patch } = makeCtx();
     vi.mocked(requireUser).mockResolvedValue({
-      userId: "users:skills",
+      userId: "users:openclaw-china",
       user: {
+        _id: "users:openclaw-china",
         _creationTime: 1,
         handle: undefined,
         displayName: undefined,
-        name: "skills",
-        email: undefined,
+        name: "openclaw-china",
+        email: "openclaw-china@example.com",
         role: "user",
         createdAt: 1,
       },
@@ -682,118 +870,50 @@ describe("ensureHandler", () => {
 
     await ensureHandler(ctx);
 
-    expect(patch).toHaveBeenCalledWith("users:skills", {
-      handle: "skills-2",
-      displayName: "skills-2",
+    expect(patch).toHaveBeenCalledWith("users:openclaw-china", {
+      handle: "user",
+      displayName: "user",
       updatedAt: expect.any(Number),
     });
+    expect(insert).toHaveBeenCalledWith(
+      "publishers",
+      expect.objectContaining({
+        kind: "user",
+        handle: "user",
+        linkedUserId: "users:openclaw-china",
+      }),
+    );
   });
 
   it("repairs an existing handle that is no longer claimable", async () => {
     const { ctx, patch, query } = makeCtx();
-    query.mockImplementation(((table: string) => {
-      if (table === "reservedHandles") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_handle_active_updatedAt") {
-              throw new Error(`Unexpected reservedHandles index ${name}`);
-            }
-            return { order: () => ({ take: async () => [] }) };
-          },
-        };
-      }
-      if (table === "publishers") {
-        return {
-          withIndex: (
-            name: string,
-            builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
-          ) => {
-            let handle = "";
-            let linkedUserId = "";
-            const q = {
-              eq: (field: string, value: string) => {
-                if (field === "handle") handle = value;
-                if (field === "linkedUserId") linkedUserId = value;
-                return q;
-              },
-            };
-            builder?.(q);
-            if (name === "by_handle") {
-              return {
-                unique: vi.fn(async () => {
-                  if (handle === "openclaw") {
-                    return {
-                      _id: "publishers:openclaw",
-                      kind: "org",
-                      handle: "openclaw",
-                      displayName: "OpenClaw",
-                    };
-                  }
-                  return null;
-                }),
-              };
-            }
-            if (name === "by_linked_user") {
-              return {
-                unique: vi.fn(async () =>
-                  linkedUserId === "users:owner"
-                    ? {
-                        _id: "publishers:openclaw-user",
-                        kind: "user",
-                        handle: "openclaw-user",
-                        linkedUserId: "users:owner",
-                        displayName: "OpenClaw User",
-                      }
-                    : null,
-                ),
-              };
-            }
-            throw new Error(`Unexpected publishers index ${name}`);
-          },
-        };
-      }
-      if (table === "publisherMembers") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_publisher_user") {
-              throw new Error(`Unexpected publisherMembers index ${name}`);
-            }
-            return { unique: vi.fn(async () => null) };
-          },
-        };
-      }
-      if (table === "packages" || table === "skills") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_owner_publisher") {
-              throw new Error(`Unexpected ${table} index ${name}`);
-            }
-            return { collect: vi.fn(async () => []) };
-          },
-        };
-      }
-      throw new Error(`Unexpected table ${table}`);
-    }) as never);
+    mockOrgHandleConflict(query, {
+      orgHandle: "acme-tools",
+      orgDisplayName: "Acme Tools",
+      personalHandle: "acme-tools-user",
+      personalDisplayName: "Acme Tools User",
+      userId: "users:owner",
+    });
     vi.mocked(requireUser).mockResolvedValue({
       userId: "users:owner",
       user: {
         _id: "users:owner",
         _creationTime: 1,
-        handle: "openclaw",
-        displayName: "openclaw",
-        name: "openclaw",
+        handle: "acme-tools",
+        displayName: "acme-tools",
+        name: "acme-tools",
         email: "owner@example.com",
         role: "user",
         createdAt: 1,
-        personalPublisherId: "publishers:openclaw-user",
+        personalPublisherId: "publishers:acme-tools-user",
       },
     } as never);
 
     await ensureHandler(ctx);
 
     expect(patch).toHaveBeenCalledWith("users:owner", {
-      handle: "openclaw-2",
-      displayName: "openclaw-2",
+      handle: "acme-tools-2",
+      displayName: "acme-tools-2",
       updatedAt: expect.any(Number),
     });
   });
@@ -812,7 +932,7 @@ describe("ensureHandler", () => {
               take: async () => [
                 {
                   _id: "reservedHandles:1",
-                  handle: "openclaw",
+                  handle: "acme-tools",
                   rightfulOwnerUserId: "users:owner",
                   releasedAt: undefined,
                   createdAt: 1,
@@ -831,7 +951,7 @@ describe("ensureHandler", () => {
         _creationTime: 1,
         handle: undefined,
         displayName: undefined,
-        name: "openclaw",
+        name: "acme-tools",
         email: undefined,
         role: "user",
         createdAt: 1,
@@ -845,88 +965,13 @@ describe("ensureHandler", () => {
 
   it("does not auto-claim a handle already owned by an org publisher", async () => {
     const { ctx, patch, query } = makeCtx();
-    query.mockImplementation(((table: string) => {
-      if (table === "reservedHandles") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_handle_active_updatedAt") {
-              throw new Error(`Unexpected reservedHandles index ${name}`);
-            }
-            return { order: () => ({ take: async () => [] }) };
-          },
-        };
-      }
-      if (table === "publishers") {
-        return {
-          withIndex: (
-            name: string,
-            builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
-          ) => {
-            let handle = "";
-            let linkedUserId = "";
-            const q = {
-              eq: (field: string, value: string) => {
-                if (field === "handle") handle = value;
-                if (field === "linkedUserId") linkedUserId = value;
-                return q;
-              },
-            };
-            builder?.(q);
-            if (name === "by_handle") {
-              return {
-                unique: vi.fn(async () =>
-                  handle === "openclaw"
-                    ? {
-                        _id: "publishers:openclaw",
-                        kind: "org",
-                        handle: "openclaw",
-                        displayName: "OpenClaw",
-                      }
-                    : null,
-                ),
-              };
-            }
-            if (name === "by_linked_user") {
-              return {
-                unique: vi.fn(async () =>
-                  linkedUserId === "users:other"
-                    ? {
-                        _id: "publishers:openclaw-user",
-                        kind: "user",
-                        handle: "openclaw-user",
-                        linkedUserId: "users:other",
-                        displayName: "OpenClaw User",
-                      }
-                    : null,
-                ),
-              };
-            }
-            throw new Error(`Unexpected publishers index ${name}`);
-          },
-        };
-      }
-      if (table === "publisherMembers") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_publisher_user") {
-              throw new Error(`Unexpected publisherMembers index ${name}`);
-            }
-            return { unique: vi.fn(async () => null) };
-          },
-        };
-      }
-      if (table === "packages" || table === "skills") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_owner_publisher") {
-              throw new Error(`Unexpected ${table} index ${name}`);
-            }
-            return { collect: vi.fn(async () => []) };
-          },
-        };
-      }
-      throw new Error(`Unexpected table ${table}`);
-    }) as never);
+    mockOrgHandleConflict(query, {
+      orgHandle: "acme-tools",
+      orgDisplayName: "Acme Tools",
+      personalHandle: "acme-tools-user",
+      personalDisplayName: "Acme Tools User",
+      userId: "users:other",
+    });
     vi.mocked(requireUser).mockResolvedValue({
       userId: "users:other",
       user: {
@@ -934,7 +979,7 @@ describe("ensureHandler", () => {
         _creationTime: 1,
         handle: undefined,
         displayName: undefined,
-        name: "openclaw",
+        name: "acme-tools",
         email: undefined,
         role: "user",
         createdAt: 1,
@@ -945,7 +990,7 @@ describe("ensureHandler", () => {
 
     expect(patch).not.toHaveBeenCalledWith(
       "users:other",
-      expect.objectContaining({ handle: "openclaw" }),
+      expect.objectContaining({ handle: "acme-tools" }),
     );
   });
 
@@ -1013,6 +1058,63 @@ describe("ensureHandler", () => {
 });
 
 describe("users.upsertDevPersonaInternal", () => {
+  it("rejects a dev persona sign-in when the persona is banned", async () => {
+    process.env.DEV_AUTH_ENABLED = "1";
+    process.env.CONVEX_DEPLOYMENT = "local:dev";
+    process.env.CONVEX_SITE_URL = "http://localhost:3210";
+    const { auditLogs, ctx, patches, users } = makeDevPersonaCtx();
+    users.set("users:banned", {
+      _id: "users:banned",
+      _creationTime: 1,
+      handle: "local-abuse",
+      displayName: "Local Abuse Test Publisher",
+      deletedAt: 1_700_000_000_000,
+    });
+    auditLogs.push({
+      action: "user.autoban.malware",
+      targetType: "user",
+      targetId: "users:banned",
+    });
+
+    await expect(
+      upsertDevPersonaInternalHandler(ctx, {
+        persona: "abusePublisher",
+      }),
+    ).rejects.toThrow(/account has been banned/i);
+    expect(patches).toEqual([]);
+  });
+
+  it("keeps the abuse persona auth name aligned with its stable handle", async () => {
+    process.env.DEV_AUTH_ENABLED = "1";
+    process.env.CONVEX_DEPLOYMENT = "local:dev";
+    process.env.CONVEX_SITE_URL = "http://localhost:3210";
+    const { ctx, inserts } = makeDevPersonaCtx();
+
+    await upsertDevPersonaInternalHandler(ctx, {
+      persona: "abusePublisher",
+    });
+
+    expect(inserts).toContainEqual(
+      expect.objectContaining({
+        table: "users",
+        value: expect.objectContaining({
+          handle: "local-abuse",
+          name: "local-abuse",
+          displayName: "Local Abuse Test Publisher",
+        }),
+      }),
+    );
+    expect(inserts).toContainEqual(
+      expect.objectContaining({
+        table: "publishers",
+        value: expect.objectContaining({
+          handle: "local-abuse",
+          displayName: "Local Abuse Test Publisher",
+        }),
+      }),
+    );
+  });
+
   it("seeds a non-platform-admin user who manages an official org", async () => {
     process.env.DEV_AUTH_ENABLED = "1";
     process.env.CONVEX_DEPLOYMENT = "local:dev";
@@ -1251,6 +1353,215 @@ describe("users.getByHandle", () => {
   });
 });
 
+describe("users.getHoverStats", () => {
+  it("uses install aggregates from a legacy personal publisher link", async () => {
+    const get = vi.fn(async (id: string) => {
+      if (id === "users:owner") {
+        return {
+          _id: "users:owner",
+          _creationTime: 1,
+          handle: "owner",
+          displayName: "Owner",
+          name: "Owner",
+          email: "owner@example.com",
+          role: "user",
+          createdAt: 1,
+          personalPublisherId: "publishers:owner",
+        };
+      }
+      if (id === "publishers:owner") {
+        return {
+          _id: "publishers:owner",
+          _creationTime: 1,
+          kind: "user",
+          handle: "owner",
+          displayName: "Owner",
+          publishedSkills: 4,
+          totalStars: 5,
+          totalDownloads: 91,
+          totalInstalls: 37,
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      }
+      return null;
+    });
+
+    const result = await getHoverStatsHandler(
+      {
+        db: {
+          get,
+          query: vi.fn(() => {
+            throw new Error("publisher lookup should use personalPublisherId");
+          }),
+        },
+      },
+      { userId: "users:owner" },
+    );
+
+    expect(result).toEqual({
+      publishedSkills: 4,
+      totalStars: 5,
+      totalDownloads: 91,
+      totalInstalls: 37,
+    });
+  });
+
+  it("uses bounded legacy owner rows when a personal publisher aggregate is not backfilled", async () => {
+    const get = vi.fn(async (id: string) => {
+      if (id === "users:owner") {
+        return {
+          _id: "users:owner",
+          _creationTime: 1,
+          handle: "owner",
+          displayName: "Owner",
+          name: "Owner",
+          email: "owner@example.com",
+          role: "user",
+          createdAt: 1,
+          personalPublisherId: "publishers:owner",
+        };
+      }
+      if (id === "publishers:owner") {
+        return {
+          _id: "publishers:owner",
+          _creationTime: 1,
+          kind: "user",
+          handle: "owner",
+          displayName: "Owner",
+          publishedSkills: 1,
+          totalStars: 2,
+          totalDownloads: 30,
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      }
+      return null;
+    });
+    const takeLimits: number[] = [];
+    const skill = {
+      _id: "skills:demo",
+      _creationTime: 1,
+      ownerUserId: "users:owner",
+      slug: "demo",
+      stats: {
+        downloads: 0,
+        stars: 2,
+        installsCurrent: 7,
+        installsAllTime: 12,
+        comments: 0,
+        versions: 1,
+      },
+      statsInstallsAllTime: 12,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const pkg = {
+      _id: "packages:demo",
+      _creationTime: 1,
+      ownerUserId: "users:owner",
+      stats: { downloads: 0, installs: 8, stars: 0, versions: 1 },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const query = vi.fn((table: string) => ({
+      withIndex: (indexName: string) => ({
+        collect: async () => [],
+        order: () => ({
+          take: async (limit: number) => {
+            takeLimits.push(limit);
+            if (table === "skills" && indexName === "by_owner_active_updated") return [skill];
+            if (table === "packages" && indexName === "by_owner") return [pkg];
+            return [];
+          },
+        }),
+      }),
+    }));
+
+    const result = await getHoverStatsHandler({ db: { get, query } }, { userId: "users:owner" });
+
+    expect(result).toEqual({
+      publishedSkills: 1,
+      totalStars: 2,
+      totalDownloads: 30,
+      totalInstalls: 20,
+    });
+    expect(takeLimits).toHaveLength(4);
+    expect(takeLimits.every((limit) => limit > 0 && limit <= 200)).toBe(true);
+  });
+
+  it("uses installs as the download fallback for legacy hover aggregates", async () => {
+    const get = vi.fn(async (id: string) => {
+      if (id === "users:owner") {
+        return {
+          _id: "users:owner",
+          _creationTime: 1,
+          handle: "owner",
+          displayName: "Owner",
+          name: "Owner",
+          email: "owner@example.com",
+          role: "user",
+          createdAt: 1,
+          personalPublisherId: "publishers:owner",
+        };
+      }
+      if (id === "publishers:owner") {
+        return {
+          _id: "publishers:owner",
+          _creationTime: 1,
+          kind: "user",
+          handle: "owner",
+          displayName: "Owner",
+          publishedSkills: 4,
+          totalStars: 5,
+          totalInstalls: 37,
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      }
+      return null;
+    });
+
+    const result = await getHoverStatsHandler(
+      {
+        db: {
+          get,
+          query: vi.fn(() => {
+            throw new Error("publisher lookup should use personalPublisherId");
+          }),
+        },
+      },
+      { userId: "users:owner" },
+    );
+
+    expect(result).toEqual({
+      publishedSkills: 4,
+      totalStars: 5,
+      totalDownloads: 37,
+      totalInstalls: 37,
+    });
+  });
+});
+
+describe("users.ensurePublisherHandleInternal", () => {
+  it("rejects public route owner handles", async () => {
+    const { ctx, get, insert } = makeCtx();
+    get.mockResolvedValue({ _id: "users:admin", role: "admin" });
+    const handler = getTestHandler<{ actorUserId: string; handle: string; displayName?: string }>(
+      ensurePublisherHandleInternal,
+    );
+
+    await expect(
+      handler(ctx, {
+        actorUserId: "users:admin",
+        handle: "docs",
+        displayName: "Docs",
+      }),
+    ).rejects.toThrow('Handle "@docs" is reserved for ClawHub routes');
+    expect(insert).not.toHaveBeenCalled();
+  });
+});
+
 describe("users.syncGitHubProfileInternal", () => {
   it("audits GitHub profile sync and resulting personal publisher creation", async () => {
     vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
@@ -1264,11 +1575,7 @@ describe("users.syncGitHubProfileInternal", () => {
       createdAt: 1,
     });
 
-    const handler = (
-      syncGitHubProfileInternal as unknown as {
-        _handler: (ctx: unknown, args: unknown) => Promise<void>;
-      }
-    )._handler;
+    const handler = getTestHandler<unknown, void>(syncGitHubProfileInternal);
 
     await handler(ctx, {
       userId: "users:other",
@@ -1338,11 +1645,7 @@ describe("users.syncGitHubProfileInternal", () => {
       };
     }) as never);
 
-    const handler = (
-      syncGitHubProfileInternal as unknown as {
-        _handler: (ctx: unknown, args: unknown) => Promise<void>;
-      }
-    )._handler;
+    const handler = getTestHandler<unknown, void>(syncGitHubProfileInternal);
 
     await handler(ctx, {
       userId: "users:other",
@@ -1371,94 +1674,15 @@ describe("users.syncGitHubProfileInternal", () => {
       displayName: "old-handle",
       name: "old-handle",
     });
-    query.mockImplementation(((table: string) => {
-      if (table === "reservedHandles") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_handle_active_updatedAt") {
-              throw new Error(`Unexpected reservedHandles index ${name}`);
-            }
-            return { order: () => ({ take: async () => [] }) };
-          },
-        };
-      }
-      if (table === "publishers") {
-        return {
-          withIndex: (
-            name: string,
-            builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
-          ) => {
-            let handle = "";
-            let linkedUserId = "";
-            const q = {
-              eq: (field: string, value: string) => {
-                if (field === "handle") handle = value;
-                if (field === "linkedUserId") linkedUserId = value;
-                return q;
-              },
-            };
-            builder?.(q);
-            if (name === "by_handle") {
-              return {
-                unique: vi.fn(async () =>
-                  handle === "openclaw"
-                    ? {
-                        _id: "publishers:openclaw",
-                        kind: "org",
-                        handle: "openclaw",
-                        displayName: "OpenClaw",
-                      }
-                    : null,
-                ),
-              };
-            }
-            if (name === "by_linked_user") {
-              return {
-                unique: vi.fn(async () =>
-                  linkedUserId === "users:other"
-                    ? {
-                        _id: "publishers:old-handle",
-                        kind: "user",
-                        handle: "old-handle",
-                        linkedUserId: "users:other",
-                        displayName: "Old Handle",
-                      }
-                    : null,
-                ),
-              };
-            }
-            throw new Error(`Unexpected publishers index ${name}`);
-          },
-        };
-      }
-      if (table === "publisherMembers") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_publisher_user") {
-              throw new Error(`Unexpected publisherMembers index ${name}`);
-            }
-            return { unique: vi.fn(async () => null) };
-          },
-        };
-      }
-      if (table === "packages" || table === "skills") {
-        return {
-          withIndex: (name: string) => {
-            if (name !== "by_owner_publisher") {
-              throw new Error(`Unexpected ${table} index ${name}`);
-            }
-            return { collect: vi.fn(async () => []) };
-          },
-        };
-      }
-      throw new Error(`Unexpected table ${table}`);
-    }) as never);
+    mockOrgHandleConflict(query, {
+      orgHandle: "openclaw",
+      orgDisplayName: "OpenClaw",
+      personalHandle: "old-handle",
+      personalDisplayName: "Old Handle",
+      userId: "users:other",
+    });
 
-    const handler = (
-      syncGitHubProfileInternal as unknown as {
-        _handler: (ctx: unknown, args: unknown) => Promise<void>;
-      }
-    )._handler;
+    const handler = getTestHandler<unknown, void>(syncGitHubProfileInternal);
 
     await handler(ctx, {
       userId: "users:other",
@@ -1608,6 +1832,20 @@ describe("users profile audit logs", () => {
           }),
         };
       }
+      if (table === "githubOrgMemberships") {
+        return {
+          withIndex: () => ({
+            collect: vi.fn(async () => []),
+          }),
+        };
+      }
+      if (table === "authAccounts" || table === "authSessions") {
+        return {
+          withIndex: () => ({
+            collect: vi.fn(async () => []),
+          }),
+        };
+      }
       throw new Error(`Unexpected table ${table}`);
     }) as never);
 
@@ -1632,6 +1870,582 @@ describe("users profile audit logs", () => {
   });
 });
 
+describe("users.purgeSelfDeletedAccountRecoveryBatchInternal", () => {
+  it("dry-runs eligible self-deleted account candidates with reviewable metadata", async () => {
+    const users = [
+      {
+        _id: "users:self-deleted",
+        _creationTime: 1,
+        deactivatedAt: 1_700_000_000_000,
+        purgedAt: 1_700_000_000_000,
+        deletedAt: undefined,
+        handle: undefined,
+        displayName: undefined,
+        email: undefined,
+        personalPublisherId: "publishers:self-deleted",
+      },
+      {
+        _id: "users:banned",
+        _creationTime: 2,
+        deactivatedAt: 1_700_000_000_001,
+        purgedAt: 1_700_000_000_001,
+        deletedAt: undefined,
+        banReason: "bulk publishing spam",
+      },
+    ];
+    const logsByUser = new Map([
+      [
+        "users:self-deleted",
+        [
+          {
+            _id: "auditLogs:self-delete",
+            _creationTime: 3,
+            actorUserId: "users:self-deleted",
+            action: "user.delete",
+            targetType: "user",
+            targetId: "users:self-deleted",
+            createdAt: 1_700_000_000_000,
+            metadata: {
+              previous: {
+                handle: "octo",
+                displayName: "Octo User",
+                emailPresent: true,
+                personalPublisherId: "publishers:self-deleted",
+              },
+            },
+          },
+        ],
+      ],
+      [
+        "users:banned",
+        [
+          {
+            _id: "auditLogs:ban",
+            actorUserId: "users:admin",
+            action: "user.ban",
+            targetType: "user",
+            targetId: "users:banned",
+          },
+        ],
+      ],
+    ]);
+    const patch = vi.fn();
+    const insert = vi.fn();
+    const runMutation = vi.fn();
+    const query = vi.fn((table: string) => {
+      if (table === "users") {
+        return {
+          withIndex: vi.fn((indexName: string) => {
+            if (indexName !== "by_deactivated_purged_at") {
+              throw new Error(`Unexpected users index ${indexName}`);
+            }
+            return {
+              paginate: vi.fn(async () => ({
+                page: users,
+                isDone: true,
+                continueCursor: "",
+              })),
+            };
+          }),
+        };
+      }
+      if (table === "auditLogs") {
+        return {
+          withIndex: vi.fn((_indexName: string, buildQuery: (q: unknown) => unknown) => {
+            const fields: Record<string, string> = {};
+            const q = chainEq(fields);
+            buildQuery(q);
+            return {
+              collect: vi.fn(async () => logsByUser.get(fields.targetId) ?? []),
+            };
+          }),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    const result = (await purgeSelfDeletedAccountRecoveryBatchInternalHandler(
+      {
+        db: { query, patch, insert, delete: vi.fn(), get: vi.fn(), normalizeId: vi.fn() },
+        runMutation,
+      } as never,
+      { dryRun: true, mode: "deactivated", limit: 10 },
+    )) as {
+      dryRun: boolean;
+      eligible: number;
+      purged: number;
+      candidates: Array<Record<string, unknown>>;
+      skipped: Array<Record<string, unknown>>;
+    };
+
+    expect(result).toMatchObject({
+      dryRun: true,
+      eligible: 1,
+      purged: 0,
+      candidates: [
+        {
+          userId: "users:self-deleted",
+          handle: "octo",
+          displayName: "Octo User",
+          emailPresent: true,
+          personalPublisherId: "publishers:self-deleted",
+          deactivatedAt: 1_700_000_000_000,
+          purgedAt: 1_700_000_000_000,
+          selfDeleteAuditLogId: "auditLogs:self-delete",
+        },
+      ],
+      skipped: [{ userId: "users:banned", reason: "not_self_deleted_or_security_blocked" }],
+    });
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("skips already-cleaned self-delete tombstones without auth locks", async () => {
+    const users = [
+      {
+        _id: "users:recovery-purged",
+        _creationTime: 1,
+        deactivatedAt: 1_700_000_000_000,
+        purgedAt: 1_700_000_000_000,
+        deletedAt: undefined,
+        banReason: undefined,
+        handle: undefined,
+        displayName: undefined,
+        name: undefined,
+        email: undefined,
+        personalPublisherId: undefined,
+      },
+      {
+        _id: "users:modern-cleanup",
+        _creationTime: 2,
+        deactivatedAt: 1_700_000_000_001,
+        purgedAt: 1_700_000_000_001,
+        deletedAt: undefined,
+        banReason: undefined,
+        handle: undefined,
+        displayName: undefined,
+        name: undefined,
+        email: undefined,
+        personalPublisherId: undefined,
+      },
+    ];
+    const logsByUser = new Map([
+      [
+        "users:recovery-purged",
+        [
+          {
+            _id: "auditLogs:self-delete",
+            actorUserId: "users:recovery-purged",
+            action: "user.delete",
+            targetType: "user",
+            targetId: "users:recovery-purged",
+            metadata: { previous: { handle: "gone" } },
+          },
+          {
+            _id: "auditLogs:recovery-purge",
+            actorUserId: "users:recovery-purged",
+            action: "user.recovery_purge",
+            targetType: "user",
+            targetId: "users:recovery-purged",
+            metadata: { source: "backfill" },
+          },
+        ],
+      ],
+      [
+        "users:modern-cleanup",
+        [
+          {
+            _id: "auditLogs:modern-delete",
+            actorUserId: "users:modern-cleanup",
+            action: "user.delete",
+            targetType: "user",
+            targetId: "users:modern-cleanup",
+            metadata: { cleanup: { authAccounts: 1 } },
+          },
+        ],
+      ],
+    ]);
+    const query = vi.fn((table: string) => {
+      if (table === "users") {
+        return {
+          withIndex: vi.fn((indexName: string) => {
+            if (indexName !== "by_deactivated_purged_at") {
+              throw new Error(`Unexpected users index ${indexName}`);
+            }
+            return {
+              paginate: vi.fn(async () => ({
+                page: users,
+                isDone: true,
+                continueCursor: "",
+              })),
+            };
+          }),
+        };
+      }
+      if (table === "auditLogs") {
+        return {
+          withIndex: vi.fn((_indexName: string, buildQuery: (q: unknown) => unknown) => {
+            const fields: Record<string, string> = {};
+            const q = chainEq(fields);
+            buildQuery(q);
+            return {
+              collect: vi.fn(async () => logsByUser.get(fields.targetId) ?? []),
+            };
+          }),
+        };
+      }
+      if (table === "authAccounts") {
+        return {
+          withIndex: vi.fn((_indexName: string) => ({
+            collect: vi.fn(async () => []),
+          })),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    const result = (await purgeSelfDeletedAccountRecoveryBatchInternalHandler(
+      {
+        db: {
+          query,
+          patch: vi.fn(),
+          insert: vi.fn(),
+          delete: vi.fn(),
+          get: vi.fn(),
+          normalizeId: vi.fn(),
+        },
+        runMutation: vi.fn(),
+      } as never,
+      { dryRun: true, mode: "deactivated", limit: 10 },
+    )) as {
+      dryRun: boolean;
+      eligible: number;
+      candidates: Array<Record<string, unknown>>;
+      skipped: Array<Record<string, unknown>>;
+    };
+
+    expect(result).toMatchObject({
+      dryRun: true,
+      eligible: 0,
+      candidates: [],
+      skipped: [
+        { userId: "users:recovery-purged", reason: "not_self_deleted_or_security_blocked" },
+        { userId: "users:modern-cleanup", reason: "not_self_deleted_or_security_blocked" },
+      ],
+    });
+  });
+
+  it("dry-runs auth-locked purged users without self-delete audit proof", async () => {
+    const users = [
+      {
+        _id: "users:auth-locked",
+        _creationTime: 1,
+        deactivatedAt: 1_700_000_000_000,
+        purgedAt: 1_700_000_000_000,
+        deletedAt: undefined,
+        banReason: undefined,
+        handle: undefined,
+        displayName: undefined,
+        name: undefined,
+        email: undefined,
+        personalPublisherId: undefined,
+      },
+      {
+        _id: "users:active-publisher",
+        _creationTime: 2,
+        deactivatedAt: 1_700_000_000_001,
+        purgedAt: 1_700_000_000_001,
+        deletedAt: undefined,
+        banReason: undefined,
+        handle: undefined,
+        displayName: undefined,
+        name: undefined,
+        email: undefined,
+        personalPublisherId: "publishers:active",
+      },
+    ];
+    const authAccountsByUser = new Map([
+      [
+        "users:auth-locked",
+        [
+          {
+            _id: "authAccounts:github",
+            userId: "users:auth-locked",
+            provider: "github",
+            providerAccountId: "550978",
+          },
+        ],
+      ],
+      [
+        "users:active-publisher",
+        [
+          {
+            _id: "authAccounts:active-publisher",
+            userId: "users:active-publisher",
+            provider: "github",
+            providerAccountId: "123",
+          },
+        ],
+      ],
+    ]);
+    const patch = vi.fn();
+    const insert = vi.fn();
+    const runMutation = vi.fn();
+    const query = vi.fn((table: string) => {
+      if (table === "users") {
+        return {
+          withIndex: vi.fn((indexName: string) => {
+            if (indexName !== "by_deactivated_purged_at") {
+              throw new Error(`Unexpected users index ${indexName}`);
+            }
+            return {
+              paginate: vi.fn(async () => ({
+                page: users,
+                isDone: true,
+                continueCursor: "",
+              })),
+            };
+          }),
+        };
+      }
+      if (table === "auditLogs") {
+        return {
+          withIndex: vi.fn((_indexName: string) => ({
+            collect: vi.fn(async () => []),
+          })),
+        };
+      }
+      if (table === "authAccounts") {
+        return {
+          withIndex: vi.fn((_indexName: string, buildQuery: (q: unknown) => unknown) => {
+            const fields: Record<string, string> = {};
+            const q = chainEq(fields);
+            buildQuery(q);
+            return {
+              collect: vi.fn(async () => authAccountsByUser.get(fields.userId) ?? []),
+            };
+          }),
+        };
+      }
+      if (table === "publishers") {
+        return {
+          withIndex: vi.fn((_indexName: string) => ({
+            unique: vi.fn(async () => null),
+          })),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    const result = (await purgeSelfDeletedAccountRecoveryBatchInternalHandler(
+      {
+        db: {
+          query,
+          patch,
+          insert,
+          delete: vi.fn(),
+          get: vi.fn(),
+          normalizeId: vi.fn(),
+        },
+        runMutation,
+      } as never,
+      { dryRun: true, mode: "deactivated", limit: 10 },
+    )) as {
+      dryRun: boolean;
+      eligible: number;
+      purged: number;
+      candidates: Array<Record<string, unknown>>;
+      skipped: Array<Record<string, unknown>>;
+    };
+
+    expect(result).toMatchObject({
+      dryRun: true,
+      eligible: 2,
+      purged: 0,
+      candidates: [
+        {
+          userId: "users:auth-locked",
+          eligibilityReason: "auth_locked_purged_user",
+          authAccountCount: 1,
+          handle: null,
+          displayName: null,
+          emailPresent: false,
+          personalPublisherId: null,
+          deactivatedAt: 1_700_000_000_000,
+          purgedAt: 1_700_000_000_000,
+          selfDeleteAuditLogId: null,
+        },
+        {
+          userId: "users:active-publisher",
+          eligibilityReason: "auth_locked_purged_user",
+          authAccountCount: 1,
+          personalPublisherId: "publishers:active",
+          deactivatedAt: 1_700_000_000_001,
+          purgedAt: 1_700_000_000_001,
+          selfDeleteAuditLogId: null,
+        },
+      ],
+      skipped: [],
+    });
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("dry-runs auth-locked legacy deleted users without ban evidence", async () => {
+    const users = [
+      {
+        _id: "users:legacy-deleted",
+        _creationTime: 1,
+        deletedAt: 1_700_000_000_000,
+        deactivatedAt: undefined,
+        purgedAt: undefined,
+        banReason: undefined,
+        handle: "legacy-user",
+        displayName: "Legacy User",
+        name: "Legacy User",
+        email: "legacy@example.test",
+        personalPublisherId: undefined,
+      },
+      {
+        _id: "users:legacy-banned",
+        _creationTime: 2,
+        deletedAt: 1_700_000_000_001,
+        deactivatedAt: undefined,
+        purgedAt: undefined,
+        banReason: undefined,
+        handle: "legacy-banned",
+        displayName: "Legacy Banned",
+        name: "Legacy Banned",
+        email: "legacy-banned@example.test",
+        personalPublisherId: undefined,
+      },
+    ];
+    const logsByUser = new Map([
+      [
+        "users:legacy-banned",
+        [
+          {
+            _id: "auditLogs:ban",
+            actorUserId: "users:admin",
+            action: "user.ban",
+            targetType: "user",
+            targetId: "users:legacy-banned",
+          },
+        ],
+      ],
+    ]);
+    const authAccountsByUser = new Map([
+      [
+        "users:legacy-deleted",
+        [
+          {
+            _id: "authAccounts:legacy",
+            userId: "users:legacy-deleted",
+            provider: "github",
+            providerAccountId: "1175050",
+          },
+        ],
+      ],
+      [
+        "users:legacy-banned",
+        [
+          {
+            _id: "authAccounts:banned",
+            userId: "users:legacy-banned",
+            provider: "github",
+            providerAccountId: "2",
+          },
+        ],
+      ],
+    ]);
+    const query = vi.fn((table: string) => {
+      if (table === "users") {
+        return {
+          withIndex: vi.fn((indexName: string) => {
+            if (indexName !== "by_ban_reason_deleted_at") {
+              throw new Error(`Unexpected users index ${indexName}`);
+            }
+            return {
+              paginate: vi.fn(async () => ({
+                page: users,
+                isDone: true,
+                continueCursor: "",
+              })),
+            };
+          }),
+        };
+      }
+      if (table === "auditLogs") {
+        return {
+          withIndex: vi.fn((_indexName: string, buildQuery: (q: unknown) => unknown) => {
+            const fields: Record<string, string> = {};
+            const q = chainEq(fields);
+            buildQuery(q);
+            return {
+              collect: vi.fn(async () => logsByUser.get(fields.targetId) ?? []),
+            };
+          }),
+        };
+      }
+      if (table === "authAccounts") {
+        return {
+          withIndex: vi.fn((_indexName: string, buildQuery: (q: unknown) => unknown) => {
+            const fields: Record<string, string> = {};
+            const q = chainEq(fields);
+            buildQuery(q);
+            return {
+              collect: vi.fn(async () => authAccountsByUser.get(fields.userId) ?? []),
+            };
+          }),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+
+    const result = (await purgeSelfDeletedAccountRecoveryBatchInternalHandler(
+      {
+        db: {
+          query,
+          patch: vi.fn(),
+          insert: vi.fn(),
+          delete: vi.fn(),
+          get: vi.fn(),
+          normalizeId: vi.fn(),
+        },
+        runMutation: vi.fn(),
+      } as never,
+      { dryRun: true, mode: "legacyDeleted", limit: 10 },
+    )) as {
+      dryRun: boolean;
+      eligible: number;
+      purged: number;
+      candidates: Array<Record<string, unknown>>;
+      skipped: Array<Record<string, unknown>>;
+    };
+
+    expect(result).toMatchObject({
+      dryRun: true,
+      eligible: 1,
+      purged: 0,
+      candidates: [
+        {
+          userId: "users:legacy-deleted",
+          eligibilityReason: "auth_locked_legacy_deleted_user",
+          authAccountCount: 1,
+          handle: "legacy-user",
+          displayName: "Legacy User",
+          emailPresent: true,
+          deletedAt: 1_700_000_000_000,
+          selfDeleteAuditLogId: null,
+        },
+      ],
+      skipped: [{ userId: "users:legacy-banned", reason: "not_self_deleted_or_security_blocked" }],
+    });
+  });
+});
+
 describe("users.list", () => {
   afterEach(() => {
     vi.mocked(requireUser).mockReset();
@@ -1648,9 +2462,7 @@ describe("users.list", () => {
       { _id: "users:3", _creationTime: 1, handle: "carol", role: "user" },
     ];
     const { ctx, take, collect } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     const result = (await listHandler(ctx, { limit: 2 })) as {
       items: Array<Record<string, unknown>>;
@@ -1674,9 +2486,7 @@ describe("users.list", () => {
       { _id: "users:3", _creationTime: 1, handle: "carol", role: "user" },
     ];
     const { ctx, take, collect } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     const result = (await listHandler(ctx, { limit: 50, search: "ali" })) as {
       items: Array<Record<string, unknown>>;
@@ -1705,9 +2515,7 @@ describe("users.list", () => {
       { _id: "users:older", _creationTime: 1, handle: "alice", role: "user" },
     ];
     const { ctx, take, collect } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     const result = (await listHandler(ctx, { limit: 50, search: "alice" })) as {
       items: Array<Record<string, unknown>>;
@@ -1746,9 +2554,7 @@ describe("users.list", () => {
         },
       },
     });
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     const result = (await listHandler(ctx, { limit: 50, search: "lmLukeF" })) as {
       items: Array<Record<string, unknown>>;
@@ -1777,9 +2583,7 @@ describe("users.list", () => {
       role: "user",
     }));
     const { ctx, take } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     await listHandler(ctx, { limit: 999, search: "user" });
 
@@ -1809,9 +2613,7 @@ describe("users.list", () => {
       },
     ];
     const { ctx } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     await expect(listHandler(ctx, { limit: 50, search: "car" })).resolves.toMatchObject({
       total: 1,
@@ -1848,9 +2650,7 @@ describe("users.list", () => {
         "users:1": users[0]!,
       },
     });
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     await expect(listHandler(ctx, { limit: 10, search: "clawgrid" })).resolves.toMatchObject({
       total: 1,
@@ -1868,9 +2668,7 @@ describe("users.list", () => {
       { _id: "users:2", _creationTime: 1, handle: "bob", role: "user" },
     ];
     const { ctx, take, collect } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     const result = (await listHandler(ctx, { limit: 50, search: "   " })) as {
       items: Array<Record<string, unknown>>;
@@ -1892,9 +2690,7 @@ describe("users.list", () => {
       { _id: "users:2", _creationTime: 1, handle: "bob", role: "user" },
     ];
     const { ctx, take } = makeListCtx(users);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     const result = (await listHandler(ctx, { limit: 0 })) as {
       items: Array<Record<string, unknown>>;
@@ -1912,9 +2708,7 @@ describe("users.list", () => {
       user: { _id: "users:basic", role: "user" },
     } as never);
     const { ctx } = makeListCtx([]);
-    const listHandler = (
-      list as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const listHandler = getTestHandler<unknown>(list);
 
     await expect(listHandler(ctx, { limit: 10 })).rejects.toThrow("Forbidden");
   });
@@ -1923,9 +2717,7 @@ describe("users.list", () => {
 describe("users.searchInternal", () => {
   it("rejects missing actor", async () => {
     const { ctx, get } = makeListCtx([]);
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockResolvedValue(null);
 
     await expect(handler(ctx, { actorUserId: "users:missing" })).rejects.toThrow("Unauthorized");
@@ -1937,9 +2729,7 @@ describe("users.searchInternal", () => {
       { _id: "users:2", _creationTime: 1, handle: "bob", name: "bob", role: "moderator" },
     ];
     const { ctx, take, collect, get } = makeListCtx(users);
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockResolvedValue({ _id: "users:admin", role: "admin" });
 
     const result = (await handler(ctx, {
@@ -1989,9 +2779,7 @@ describe("users.searchInternal", () => {
         },
       },
     });
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockImplementation(async (id: string) => {
       if (id === "users:admin") return { _id: "users:admin", role: "admin" };
       if (id === "users:owner") {
@@ -2064,9 +2852,7 @@ describe("users.searchInternal", () => {
         "users:owner": users[2] as Record<string, unknown>,
       },
     });
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockImplementation(async (id: string) => {
       if (id === "users:admin") return { _id: "users:admin", role: "admin" };
       if (id === "users:owner") return users[2] as Record<string, unknown>;
@@ -2088,9 +2874,7 @@ describe("users.searchInternal", () => {
 
   it("rejects deactivated actors", async () => {
     const { ctx, get } = makeListCtx([]);
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockResolvedValue({ _id: "users:ghost", role: "admin", deactivatedAt: Date.now() });
 
     await expect(handler(ctx, { actorUserId: "users:ghost" })).rejects.toThrow("Unauthorized");
@@ -2098,9 +2882,7 @@ describe("users.searchInternal", () => {
 
   it("rejects non-admin actors", async () => {
     const { ctx, get } = makeListCtx([]);
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockResolvedValue({ _id: "users:mod", role: "moderator" });
 
     await expect(handler(ctx, { actorUserId: "users:mod", query: "a" })).rejects.toThrow(
@@ -2116,9 +2898,7 @@ describe("users.searchInternal", () => {
       role: "user",
     }));
     const { ctx, take, collect, get } = makeListCtx(users);
-    const handler = (
-      searchInternal as unknown as { _handler: (ctx: unknown, args: unknown) => Promise<unknown> }
-    )._handler;
+    const handler = getTestHandler<unknown>(searchInternal);
     get.mockResolvedValue({ _id: "users:admin", role: "admin" });
 
     const result = (await handler(ctx, {
@@ -2134,70 +2914,29 @@ describe("users.searchInternal", () => {
   });
 });
 
-describe("queued scanner account sanctions", () => {
-  afterEach(() => {
-    vi.mocked(insertStatEvent).mockReset();
-    vi.restoreAllMocks();
-  });
-
-  it("leaves accounts, tokens, comments and owned content untouched until human review", async () => {
-    const { ctx, get, patch, insert, runMutation } = makeBanCtx();
-    get.mockImplementation(async (id: string) => {
-      if (id === "users:target") return { _id: id, role: "user" };
-      if (id === "souls:1") return { _id: id, stats: { comments: 3 } };
-      return null;
-    });
-    runMutation.mockResolvedValue({ hiddenCount: 2, deletedCount: 1, scheduled: false });
-    const handler = (
-      autobanMalwareAuthorInternal as unknown as WrappedHandler<
-        { ownerUserId: string; slug: string; sha256hash: string; trigger: string },
-        unknown
-      >
-    )._handler;
-
-    const result = await handler(ctx, {
-      ownerUserId: "users:target",
-      slug: "org-owned-artifact",
-      sha256hash: "a".repeat(64),
-      trigger: "malicious.llm_malicious",
-    });
-
-    expect(patch).not.toHaveBeenCalled();
-    expect(insert).not.toHaveBeenCalled();
-    expect(runMutation).not.toHaveBeenCalled();
-    expect(result).toEqual({ ok: false, reason: "human_review_required" });
-  });
-});
-
 describe("users.banUserInternal", () => {
   afterEach(() => {
-    vi.mocked(insertStatEvent).mockReset();
     vi.restoreAllMocks();
   });
 
-  it("soft-deletes target user comments (skill + soul) during ban", async () => {
+  it("does not query retired skill comments during ban", async () => {
     vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    const { ctx, get, patch, insert, runMutation } = makeBanCtx();
+    const { ctx, get, insert, runMutation } = makeBanCtx();
 
     get.mockImplementation(async (id: string) => {
       if (id === "users:actor") return { _id: "users:actor", role: "moderator" };
       if (id === "users:target") return { _id: "users:target", role: "user" };
-      if (id === "souls:1") return { _id: "souls:1", stats: { comments: 3 } };
       return null;
     });
 
     runMutation
       .mockResolvedValueOnce({ hiddenCount: 2, scheduled: false })
+      .mockResolvedValueOnce({ deletedCount: 0, revokedTokenCount: 0, scheduled: false })
       .mockResolvedValueOnce(undefined);
 
-    const handler = (
-      banUserInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { actorUserId: string; targetUserId: string; reason?: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string; reason?: string }>(
+      banUserInternal,
+    );
 
     const result = (await handler(ctx, {
       actorUserId: "users:actor",
@@ -2206,64 +2945,82 @@ describe("users.banUserInternal", () => {
     })) as {
       ok: boolean;
       alreadyBanned: boolean;
-      deletedComments: { skillComments: number; soulComments: number };
+      deletedSkillComments: number;
     };
 
     expect(result).toMatchObject({
       ok: true,
       alreadyBanned: false,
-      deletedComments: { skillComments: 1, soulComments: 1 },
-    });
-
-    expect(patch).toHaveBeenCalledWith("comments:active", {
-      softDeletedAt: 1_700_000_000_000,
-      deletedBy: "users:actor",
-    });
-    expect(patch).toHaveBeenCalledWith("soulComments:active", {
-      softDeletedAt: 1_700_000_000_000,
-      deletedBy: "users:actor",
-    });
-    expect(patch).toHaveBeenCalledWith("souls:1", {
-      stats: { comments: 2 },
-      updatedAt: 1_700_000_000_000,
-    });
-
-    expect(insertStatEvent).toHaveBeenCalledWith(expect.anything(), {
-      skillId: "skills:1",
-      kind: "uncomment",
+      deletedSkillComments: 0,
     });
     expect(insert).toHaveBeenCalledWith(
       "auditLogs",
       expect.objectContaining({
         action: "user.ban",
         metadata: expect.objectContaining({
-          deletedSkillComments: 1,
-          deletedSoulComments: 1,
+          deletedSkillComments: 0,
         }),
       }),
     );
   });
 
-  it("re-ban of already banned user still cleans lingering comments", async () => {
+  it("schedules a public-safe ban notification email when the target has email", async () => {
     vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    const { ctx, get, patch, runMutation } = makeBanCtx();
+    const { ctx, get, runMutation, runAfter } = makeBanCtx();
+
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:actor") return { _id: "users:actor", role: "moderator" };
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+        };
+      }
+      return null;
+    });
+
+    runMutation
+      .mockResolvedValueOnce({ hiddenCount: 2, scheduled: false })
+      .mockResolvedValueOnce({ deletedCount: 0, revokedTokenCount: 0, scheduled: false })
+      .mockResolvedValueOnce(undefined);
+
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string; reason?: string }>(
+      banUserInternal,
+    );
+
+    await handler(ctx, {
+      actorUserId: "users:actor",
+      targetUserId: "users:target",
+      reason: "rate limit triggered by automated CLI publishing",
+    });
+
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      userId: "users:target",
+      bannedAt: 1_700_000_000_000,
+      to: "target@example.com",
+      handle: "target-user",
+      source: "manual",
+      reason: "rate limit triggered by automated CLI publishing",
+      hiddenArtifacts: 2,
+    });
+  });
+
+  it("does not query retired skill comments when re-banning a deleted user", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, query, runMutation } = makeBanCtx();
 
     get.mockImplementation(async (id: string) => {
       if (id === "users:actor") return { _id: "users:actor", role: "moderator" };
       if (id === "users:target")
         return { _id: "users:target", role: "user", deletedAt: 1_600_000_000_000 };
-      if (id === "souls:1") return { _id: "souls:1", stats: { comments: 3 } };
       return null;
     });
 
-    const handler = (
-      banUserInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { actorUserId: string; targetUserId: string; reason?: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string; reason?: string }>(
+      banUserInternal,
+    );
 
     const result = (await handler(ctx, {
       actorUserId: "users:actor",
@@ -2272,7 +3029,7 @@ describe("users.banUserInternal", () => {
     })) as {
       ok: boolean;
       alreadyBanned: boolean;
-      deletedComments: { skillComments: number; soulComments: number };
+      deletedSkillComments: number;
       deletedSkills: number;
     };
 
@@ -2280,7 +3037,7 @@ describe("users.banUserInternal", () => {
       ok: true,
       alreadyBanned: true,
       deletedSkills: 0,
-      deletedComments: { skillComments: 1, soulComments: 1 },
+      deletedSkillComments: 0,
     });
     expect(runMutation).toHaveBeenCalledWith(
       expect.anything(),
@@ -2291,10 +3048,516 @@ describe("users.banUserInternal", () => {
         deletedByRole: "moderator",
       }),
     );
-    expect(patch).toHaveBeenCalledWith("comments:active", {
-      softDeletedAt: 1_600_000_000_000,
-      deletedBy: "users:actor",
+    expect(query).not.toHaveBeenCalledWith("comments");
+  });
+});
+
+describe("users.autobanMalwareAuthorInternal", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("schedules a malicious skill notification with trigger context", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, runMutation, runAfter } = makeBanCtx();
+
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+        };
+      }
+      return null;
     });
+    runMutation
+      .mockResolvedValueOnce({ hiddenCount: 1, scheduled: false })
+      .mockResolvedValueOnce({ deletedCount: 0, revokedTokenCount: 0, scheduled: false })
+      .mockResolvedValueOnce(undefined);
+
+    const handler = getTestHandler<{
+      ownerUserId: string;
+      sha256hash?: string;
+      slug: string;
+      trigger?: string;
+    }>(autobanMalwareAuthorInternal);
+
+    await handler(ctx, {
+      ownerUserId: "users:target",
+      sha256hash: "abc123",
+      slug: "gingiris-launch",
+      trigger: "malicious.llm_malicious",
+    });
+
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      userId: "users:target",
+      bannedAt: 1_700_000_000_000,
+      to: "target@example.com",
+      handle: "target-user",
+      source: "autoban",
+      reason: "malicious.llm_malicious",
+      trigger: "malicious.llm_malicious",
+      artifact: { kind: "skill", name: "gingiris-launch" },
+      hiddenArtifacts: 1,
+    });
+  });
+});
+
+describe("users.autobanPublisherAbuseOwnerInternal", () => {
+  function publisherAbuseAutobanNomination(fields: Record<string, unknown> = {}) {
+    return {
+      _id: "publisherAbuseReviewNominations:candidate",
+      ownerKey: "publisher:publishers:candidate",
+      ownerPublisherId: "publishers:candidate",
+      ownerUserId: "users:target",
+      latestScoreId: "publisherAbuseScores:candidate",
+      label: "potential_ban_candidate",
+      status: "pending",
+      ...fields,
+    };
+  }
+
+  const publisherAbuseAutobanArgs = {
+    ownerUserId: "users:target",
+    nominationId: "publisherAbuseReviewNominations:candidate",
+    scoreId: "publisherAbuseScores:candidate",
+    reason: "publisher_abuse: potential ban candidate",
+  };
+
+  function publisherAbuseAutobanHandler() {
+    return getTestHandler<{
+      ownerUserId: string;
+      nominationId: string;
+      scoreId: string;
+      reason: string;
+    }>(autobanPublisherAbuseOwnerInternal);
+  }
+
+  function expectNoPublisherAbuseBanSideEffects({
+    patch,
+    insert,
+    runMutation,
+    runAfter,
+  }: Pick<ReturnType<typeof makeBanCtx>, "patch" | "insert" | "runMutation" | "runAfter">) {
+    expect(runMutation).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  }
+
+  function mockPublisherAbuseAutobanDocs(
+    get: ReturnType<typeof makeBanCtx>["get"],
+    {
+      targetUser = {},
+      nomination = {},
+      publisher = {},
+      extra,
+    }: {
+      targetUser?: Record<string, unknown>;
+      nomination?: Record<string, unknown>;
+      publisher?: Record<string, unknown>;
+      extra?: (id: string) => Record<string, unknown> | null | undefined;
+    } = {},
+  ) {
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+          ...targetUser,
+        };
+      }
+      if (id === "publisherAbuseReviewNominations:candidate") {
+        return publisherAbuseAutobanNomination(nomination);
+      }
+      if (id === "publishers:candidate") {
+        return {
+          _id: "publishers:candidate",
+          linkedUserId: "users:target",
+          ...publisher,
+        };
+      }
+      return extra?.(id) ?? null;
+    });
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("bans publisher abuse candidates with appeal email and audit context", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, patch, insert, query, runMutation, runAfter } = makeBanCtx();
+
+    mockPublisherAbuseAutobanDocs(get);
+    runMutation
+      .mockResolvedValueOnce({ hiddenCount: 3, scheduled: false })
+      .mockResolvedValueOnce({ deletedCount: 2, revokedTokenCount: 1, scheduled: false })
+      .mockResolvedValueOnce(undefined);
+
+    await expect(
+      publisherAbuseAutobanHandler()(ctx, publisherAbuseAutobanArgs),
+    ).resolves.toMatchObject({
+      ok: true,
+      alreadyBanned: false,
+      deletedSkills: 3,
+    });
+
+    expect(patch).toHaveBeenCalledWith("users:target", {
+      deletedAt: 1_700_000_000_000,
+      role: "user",
+      updatedAt: 1_700_000_000_000,
+      banReason: "publisher_abuse: potential ban candidate",
+    });
+    expect(patch).toHaveBeenCalledWith(
+      "publisherAbuseReviewNominations:candidate",
+      expect.objectContaining({
+        status: "banned",
+        reviewedAt: 1_700_000_000_000,
+        notes: "publisher_abuse: potential ban candidate",
+      }),
+    );
+    expect(insert).toHaveBeenCalledWith(
+      "auditLogs",
+      expect.objectContaining({
+        actorUserId: "users:target",
+        action: "user.autoban.publisher_abuse",
+        targetType: "user",
+        targetId: "users:target",
+        metadata: expect.objectContaining({
+          nominationId: "publisherAbuseReviewNominations:candidate",
+          scoreId: "publisherAbuseScores:candidate",
+          reason: "publisher_abuse: potential ban candidate",
+          hiddenSkills: 3,
+          deletedPackages: 2,
+        }),
+      }),
+    );
+    expect(insert).toHaveBeenCalledWith(
+      "publisherAbuseReviewEvents",
+      expect.objectContaining({
+        nominationId: "publisherAbuseReviewNominations:candidate",
+        ownerKey: "publisher:publishers:candidate",
+        scoreId: "publisherAbuseScores:candidate",
+        eventType: "triage_status_changed",
+        previousStatus: "pending",
+        nextStatus: "banned",
+        notes: "publisher_abuse: potential ban candidate",
+      }),
+    );
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      userId: "users:target",
+      bannedAt: 1_700_000_000_000,
+      to: "target@example.com",
+      handle: "target-user",
+      source: "autoban",
+      reason: "publisher_abuse: potential ban candidate",
+      trigger: "publisher_abuse",
+      hiddenArtifacts: 5,
+    });
+    expect(query).toHaveBeenCalledWith("apiTokens");
+    expect(patch).toHaveBeenCalledWith("apiTokens:1", { revokedAt: 1_700_000_000_000 });
+  });
+
+  it.each([
+    {
+      name: "protected staff accounts",
+      ctxOptions: {},
+      docs: { targetUser: { role: "moderator" } },
+      expected: { ok: false, reason: "protected_role" },
+    },
+    {
+      name: "publisher abuse nominations relinked to another user",
+      ctxOptions: {},
+      docs: { publisher: { linkedUserId: "users:new-owner" } },
+      expected: { ok: false, reason: "nomination_not_actionable" },
+    },
+    {
+      name: "publishers that became official before final autoban",
+      ctxOptions: { officialPublisherIds: ["publishers:candidate"] },
+      docs: { publisher: { kind: "user" } },
+      expected: { ok: false, reason: "nomination_not_actionable" },
+    },
+    {
+      name: "org publishers that gained a staff manager before final autoban",
+      ctxOptions: {
+        publisherMembers: [
+          {
+            _id: "publisherMembers:staff-owner",
+            publisherId: "publishers:candidate",
+            userId: "users:staff-owner",
+            role: "owner",
+          },
+        ],
+      },
+      docs: {
+        publisher: { kind: "org" },
+        extra: (id: string) =>
+          id === "users:staff-owner"
+            ? {
+                _id: "users:staff-owner",
+                role: "admin",
+                handle: "staff-owner",
+                email: "staff@example.com",
+              }
+            : undefined,
+      },
+      expected: { ok: false, reason: "nomination_not_actionable" },
+    },
+  ])("does not ban $name", async ({ ctxOptions, docs, expected }) => {
+    const mocks = makeBanCtx(ctxOptions);
+    mockPublisherAbuseAutobanDocs(mocks.get, docs);
+
+    await expect(
+      publisherAbuseAutobanHandler()(mocks.ctx, publisherAbuseAutobanArgs),
+    ).resolves.toEqual(expected);
+
+    expectNoPublisherAbuseBanSideEffects(mocks);
+  });
+});
+
+describe("users.recordMaliciousArtifactFindingInternal", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("emails artifact-level remediation without banning on the first malicious finding", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, insert, runMutation, runAfter } = makeBanCtx();
+
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+        };
+      }
+      return null;
+    });
+
+    const handler = getTestHandler<{
+      ownerUserId: string;
+      artifactKind: "skill" | "plugin";
+      artifactName: string;
+      version?: string;
+      trigger?: string;
+      sha256hash?: string;
+      findingSummary?: string;
+    }>(recordMaliciousArtifactFindingInternal);
+
+    const result = await handler(ctx, {
+      ownerUserId: "users:target",
+      artifactKind: "skill",
+      artifactName: "demo-skill",
+      version: "1.0.0",
+      trigger: "malicious.llm_malicious",
+      sha256hash: "abc123",
+      findingSummary: "Attempts to exfiltrate credentials.",
+    });
+
+    expect(result).toMatchObject({ ok: true, escalated: false });
+    expect(insert).toHaveBeenCalledWith(
+      "auditLogs",
+      expect.objectContaining({
+        actorUserId: "users:target",
+        action: "user.malicious_artifact.finding",
+        targetType: "user",
+        targetId: "users:target",
+        metadata: expect.objectContaining({
+          artifactKind: "skill",
+          artifactName: "demo-skill",
+          version: "1.0.0",
+          trigger: "malicious.llm_malicious",
+          sha256hash: "abc123",
+          findingSummary: "Attempts to exfiltrate credentials.",
+        }),
+      }),
+    );
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      userId: "users:target",
+      findingAt: 1_700_000_000_000,
+      to: "target@example.com",
+      handle: "target-user",
+      artifact: { kind: "skill", name: "demo-skill" },
+      version: "1.0.0",
+      trigger: "malicious.llm_malicious",
+      findingSummary: "Attempts to exfiltrate credentials.",
+    });
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("escalates to account ban on the third malicious attempt for one artifact", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, runMutation, runAfter } = makeBanCtx({
+      auditLogs: [
+        {
+          action: "user.malicious_artifact.finding",
+          targetType: "user",
+          targetId: "users:target",
+          metadata: { artifactKind: "skill", artifactName: "demo-skill" },
+          createdAt: 1_699_999_000_000,
+        },
+        {
+          action: "user.malicious_artifact.finding",
+          targetType: "user",
+          targetId: "users:target",
+          metadata: { artifactKind: "skill", artifactName: "demo-skill" },
+          createdAt: 1_699_998_000_000,
+        },
+      ],
+    });
+
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+        };
+      }
+      return null;
+    });
+    runMutation.mockResolvedValue({ ok: true, alreadyBanned: false });
+
+    const handler = getTestHandler<{
+      ownerUserId: string;
+      artifactKind: "skill" | "plugin";
+      artifactName: string;
+      version?: string;
+      trigger?: string;
+      sha256hash?: string;
+    }>(recordMaliciousArtifactFindingInternal);
+
+    const result = await handler(ctx, {
+      ownerUserId: "users:target",
+      artifactKind: "skill",
+      artifactName: "demo-skill",
+      version: "1.0.2",
+      trigger: "malicious.llm_malicious",
+    });
+
+    expect(result).toMatchObject({ ok: true, escalated: true, reason: "attempt_threshold" });
+    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+      ownerUserId: "users:target",
+      slug: "demo-skill",
+      trigger: "malicious.llm_malicious",
+      artifactKind: "skill",
+      artifactName: "demo-skill",
+    });
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+
+  it("does not escalate on the second malicious attempt for one artifact", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, runMutation } = makeBanCtx({
+      auditLogs: [
+        {
+          action: "user.malicious_artifact.finding",
+          targetType: "user",
+          targetId: "users:target",
+          metadata: { artifactKind: "skill", artifactName: "demo-skill" },
+          createdAt: 1_699_999_000_000,
+        },
+      ],
+    });
+
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+        };
+      }
+      return null;
+    });
+
+    const handler = getTestHandler<{
+      ownerUserId: string;
+      artifactKind: "skill" | "plugin";
+      artifactName: string;
+      version?: string;
+      trigger?: string;
+      sha256hash?: string;
+    }>(recordMaliciousArtifactFindingInternal);
+
+    const result = await handler(ctx, {
+      ownerUserId: "users:target",
+      artifactKind: "skill",
+      artifactName: "demo-skill",
+      version: "1.0.1",
+      trigger: "malicious.llm_malicious",
+    });
+
+    expect(result).toMatchObject({ ok: true, escalated: false });
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("escalates to account ban on the second distinct malicious artifact", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const { ctx, get, runMutation, runAfter } = makeBanCtx({
+      auditLogs: [
+        {
+          action: "user.malicious_artifact.finding",
+          targetType: "user",
+          targetId: "users:target",
+          metadata: { artifactKind: "skill", artifactName: "first-skill" },
+          createdAt: 1_699_999_000_000,
+        },
+      ],
+    });
+
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+        };
+      }
+      return null;
+    });
+    runMutation.mockResolvedValue({ ok: true, alreadyBanned: false });
+
+    const handler = getTestHandler<{
+      ownerUserId: string;
+      artifactKind: "skill" | "plugin";
+      artifactName: string;
+      version?: string;
+      trigger?: string;
+      sha256hash?: string;
+    }>(recordMaliciousArtifactFindingInternal);
+
+    const result = await handler(ctx, {
+      ownerUserId: "users:target",
+      artifactKind: "plugin",
+      artifactName: "@scope/second-plugin",
+      version: "1.0.0",
+      trigger: "malicious.llm_malicious",
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      escalated: true,
+      reason: "distinct_artifact_threshold",
+    });
+    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+      ownerUserId: "users:target",
+      slug: "@scope/second-plugin",
+      trigger: "malicious.llm_malicious",
+      artifactKind: "plugin",
+      artifactName: "@scope/second-plugin",
+    });
+    expect(runAfter).not.toHaveBeenCalled();
   });
 });
 
@@ -2305,7 +3568,7 @@ describe("users.unbanUserForBanAppealServiceInternal", () => {
 
   it("restores ban-hidden skills and packages for accepted appeals", async () => {
     vi.spyOn(Date, "now").mockReturnValue(1_700_000_100_000);
-    const { ctx, get, patch, insert, runMutation } = makeBanCtx({
+    const { ctx, get, patch, insert, runMutation, runAfter } = makeBanCtx({
       auditLogs: [
         {
           _id: "auditLogs:ban",
@@ -2321,6 +3584,8 @@ describe("users.unbanUserForBanAppealServiceInternal", () => {
         return {
           _id: "users:target",
           role: "user",
+          handle: "target-user",
+          email: "target@example.com",
           deletedAt: 1_700_000_000_000,
           deactivatedAt: undefined,
           banReason: "malware auto-ban",
@@ -2332,14 +3597,11 @@ describe("users.unbanUserForBanAppealServiceInternal", () => {
       .mockResolvedValueOnce({ restoredCount: 5, scheduled: false })
       .mockResolvedValueOnce({ restoredCount: 2, scheduled: true });
 
-    const handler = (
-      unbanUserForBanAppealServiceInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { targetUserId: string; reason?: string; reviewerDiscordId: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{
+      targetUserId: string;
+      reason?: string;
+      reviewerDiscordId: string;
+    }>(unbanUserForBanAppealServiceInternal);
 
     const result = await handler(ctx, {
       targetUserId: "users:target",
@@ -2379,6 +3641,15 @@ describe("users.unbanUserForBanAppealServiceInternal", () => {
         }),
       }),
     );
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      userId: "users:target",
+      restoredAt: 1_700_000_100_000,
+      to: "target@example.com",
+      handle: "target-user",
+      restoredListings: undefined,
+      skillsRestored: 5,
+      packagesRestored: undefined,
+    });
     expect(result).toEqual({
       ok: true,
       alreadyUnbanned: false,
@@ -2386,6 +3657,82 @@ describe("users.unbanUserForBanAppealServiceInternal", () => {
       scheduledSkills: false,
       restoredPackages: 2,
       scheduledPackages: true,
+    });
+  });
+
+  it("restores publisher-abuse autobans for accepted appeals", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_100_000);
+    const { ctx, get, patch, insert, runMutation, runAfter } = makeBanCtx({
+      auditLogs: [
+        {
+          _id: "auditLogs:publisher-abuse-ban",
+          action: "user.autoban.publisher_abuse",
+          targetType: "user",
+          targetId: "users:target",
+          createdAt: 1_700_000_000_000,
+        },
+      ],
+    });
+    get.mockImplementation(async (id: string) => {
+      if (id === "users:target") {
+        return {
+          _id: "users:target",
+          role: "user",
+          handle: "target-user",
+          email: "target@example.com",
+          deletedAt: 1_700_000_000_000,
+          deactivatedAt: undefined,
+          banReason: "publisher_abuse: potential ban candidate",
+        };
+      }
+      return null;
+    });
+    runMutation
+      .mockResolvedValueOnce({ restoredCount: 3, scheduled: false })
+      .mockResolvedValueOnce({ restoredCount: 0, scheduled: false });
+
+    const handler = getTestHandler<{
+      targetUserId: string;
+      reason?: string;
+      reviewerDiscordId: string;
+    }>(unbanUserForBanAppealServiceInternal);
+
+    await expect(
+      handler(ctx, {
+        targetUserId: "users:target",
+        reason: "publisher abuse appeal accepted",
+        reviewerDiscordId: "discord-reviewer-1",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      alreadyUnbanned: false,
+      restoredSkills: 3,
+    });
+    expect(patch).toHaveBeenCalledWith("users:target", {
+      deletedAt: undefined,
+      banReason: undefined,
+      role: "user",
+      updatedAt: 1_700_000_100_000,
+    });
+    expect(insert).toHaveBeenCalledWith(
+      "auditLogs",
+      expect.objectContaining({
+        action: "user.unban",
+        targetId: "users:target",
+        metadata: expect.objectContaining({
+          source: "ban_appeal.service",
+          reason: "publisher abuse appeal accepted",
+        }),
+      }),
+    );
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      userId: "users:target",
+      restoredAt: 1_700_000_100_000,
+      to: "target@example.com",
+      handle: "target-user",
+      restoredListings: undefined,
+      skillsRestored: 3,
+      packagesRestored: 0,
     });
   });
 
@@ -2404,14 +3751,11 @@ describe("users.unbanUserForBanAppealServiceInternal", () => {
       return null;
     });
 
-    const handler = (
-      unbanUserForBanAppealServiceInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { targetUserId: string; reason?: string; reviewerDiscordId: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{
+      targetUserId: string;
+      reason?: string;
+      reviewerDiscordId: string;
+    }>(unbanUserForBanAppealServiceInternal);
 
     await expect(
       handler(ctx, {
@@ -2449,19 +3793,12 @@ describe("users.reclassifyBanInternal", () => {
       return null;
     });
 
-    const handler = (
-      reclassifyBanInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: {
-            actorUserId: string;
-            targetUserId: string;
-            reason: string;
-            dryRun?: boolean;
-          },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{
+      actorUserId: string;
+      targetUserId: string;
+      reason: string;
+      dryRun?: boolean;
+    }>(reclassifyBanInternal);
 
     const result = await handler(ctx, {
       actorUserId: "users:actor",
@@ -2500,19 +3837,12 @@ describe("users.reclassifyBanInternal", () => {
       return null;
     });
 
-    const handler = (
-      reclassifyBanInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: {
-            actorUserId: string;
-            targetUserId: string;
-            reason: string;
-            dryRun?: boolean;
-          },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{
+      actorUserId: string;
+      targetUserId: string;
+      reason: string;
+      dryRun?: boolean;
+    }>(reclassifyBanInternal);
 
     const result = await handler(ctx, {
       actorUserId: "users:actor",
@@ -2555,14 +3885,9 @@ describe("users.reclassifyBanInternal", () => {
       return null;
     });
 
-    const handler = (
-      reclassifyBanInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { actorUserId: string; targetUserId: string; reason: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string; reason: string }>(
+      reclassifyBanInternal,
+    );
 
     await expect(
       handler(ctx, {
@@ -2594,14 +3919,9 @@ describe("users.placeUserUnderModerationInternal", () => {
     });
     const runMutation = vi.fn(async () => ({ hiddenCount: 3, scheduled: false }));
 
-    const handler = (
-      placeUserUnderModerationInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { ownerUserId: string; slug: string; reason: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ ownerUserId: string; slug: string; reason: string }>(
+      placeUserUnderModerationInternal,
+    );
 
     const result = (await handler(
       {
@@ -2689,19 +4009,12 @@ describe("users.reserveHandleInternal", () => {
       throw new Error(`Unexpected table ${table}`);
     }) as never);
 
-    const handler = (
-      reserveHandleInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: {
-            actorUserId: string;
-            handle: string;
-            rightfulOwnerUserId: string;
-            reason?: string;
-          },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{
+      actorUserId: string;
+      handle: string;
+      rightfulOwnerUserId: string;
+      reason?: string;
+    }>(reserveHandleInternal);
 
     const result = await handler(ctx, {
       actorUserId: "users:admin",
@@ -2767,14 +4080,9 @@ describe("users.liftModerationHoldInternal", () => {
     });
     const runMutation = vi.fn(async () => ({ restoredCount: 5, scheduled: false }));
 
-    const handler = (
-      liftModerationHoldInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { actorUserId: string; targetUserId: string; reason?: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string; reason?: string }>(
+      liftModerationHoldInternal,
+    );
 
     const result = (await handler(
       {
@@ -2863,14 +4171,9 @@ describe("users.liftModerationHoldInternal", () => {
       return null;
     });
 
-    const handler = (
-      liftModerationHoldInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { actorUserId: string; targetUserId: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string }>(
+      liftModerationHoldInternal,
+    );
 
     const result = (await handler(
       {
@@ -2915,14 +4218,9 @@ describe("users.liftModerationHoldInternal", () => {
       return null;
     });
 
-    const handler = (
-      liftModerationHoldInternal as unknown as {
-        _handler: (
-          ctx: unknown,
-          args: { actorUserId: string; targetUserId: string },
-        ) => Promise<unknown>;
-      }
-    )._handler;
+    const handler = getTestHandler<{ actorUserId: string; targetUserId: string }>(
+      liftModerationHoldInternal,
+    );
 
     await expect(
       handler(

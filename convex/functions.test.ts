@@ -5,15 +5,16 @@ import { internal } from "./_generated/api";
 import type { Doc, Id, TableNames } from "./_generated/dataModel";
 import {
   internalMutation,
-  isGitHubMirrorEligibleSkillDoc,
   repointPackageLatestRelease,
-  scheduleGitHubBackupDeletionForSkill,
   scheduleOwnerPublisherDigestSync,
+  shouldScheduleOwnerPublisherDigestSyncForPublisherChange,
+  shouldScheduleOwnerUserPackageDigestSyncForUserChange,
   syncPackageSearchDigestForPackageId,
   syncPackageSearchDigestsForOwnerPublisherId,
   syncPackageSearchDigestsForOwnerUserId,
   syncSkillSearchDigestsForOwnerPublisherId,
 } from "./functions";
+import { computeRecommendationScore } from "./lib/recommendationScore";
 
 type WrappedHandler = {
   _handler: (ctx: unknown, args: Record<string, never>) => Promise<unknown>;
@@ -44,108 +45,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function makeDigestPackage(overrides: Record<string, unknown> = {}) {
+  return {
+    _id: "packages:demo",
+    name: "demo-plugin",
+    normalizedName: "demo-plugin",
+    displayName: "Demo Plugin",
+    family: "code-plugin",
+    channel: "community",
+    isOfficial: false,
+    ownerUserId: "users:owner",
+    summary: "demo",
+    runtimeId: null,
+    softDeletedAt: undefined,
+    createdAt: 1,
+    updatedAt: 2,
+    latestReleaseId: "packageReleases:demo-2",
+    latestVersionSummary: { version: "2.0.0" },
+    verification: { tier: "community" },
+    ...overrides,
+  };
+}
+
+function makeDigestOwner(handle = "owner") {
+  return {
+    _id: "users:owner",
+    handle,
+    deletedAt: undefined,
+    deactivatedAt: undefined,
+  };
+}
+
 describe("package digest sync", () => {
-  it("identifies GitHub mirror eligibility from skill visibility fields", () => {
-    expect(isGitHubMirrorEligibleSkillDoc({ softDeletedAt: undefined })).toBe(true);
-    expect(
-      isGitHubMirrorEligibleSkillDoc({
-        softDeletedAt: undefined,
-        moderationStatus: "active",
-      }),
-    ).toBe(true);
-    expect(
-      isGitHubMirrorEligibleSkillDoc({
-        softDeletedAt: undefined,
-        moderationStatus: "hidden",
-      }),
-    ).toBe(false);
-    expect(
-      isGitHubMirrorEligibleSkillDoc({
-        softDeletedAt: undefined,
-        moderationStatus: "removed",
-      }),
-    ).toBe(false);
-    expect(isGitHubMirrorEligibleSkillDoc({ softDeletedAt: 123 })).toBe(false);
-  });
-
-  it("schedules GitHub mirror deletion for a skill using the owner handle", async () => {
-    const ctx = {
-      db: {
-        get: vi.fn(async (id: string) => {
-          if (id === "users:owner") {
-            return {
-              _id: "users:owner",
-              handle: "alice",
-              deletedAt: undefined,
-              deactivatedAt: undefined,
-            };
-          }
-          return null;
-        }),
-        query: vi.fn(() => ({
-          withIndex: vi.fn(() => ({
-            unique: vi.fn().mockResolvedValue(null),
-          })),
-        })),
-      },
-      scheduler: {
-        runAfter: vi.fn(),
-      },
-    };
-
-    await scheduleGitHubBackupDeletionForSkill(
-      ctx as never,
-      {
-        slug: "hidden-skill",
-        ownerUserId: "users:owner",
-        ownerPublisherId: undefined,
-        softDeletedAt: 123,
-        moderationStatus: "hidden",
-      } as never,
-    );
-
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      internal.githubBackupsNode.deleteGitHubBackupForSlugInternal,
-      {
-        ownerHandle: "alice",
-        slug: "hidden-skill",
-      },
-    );
-  });
-
   it("clears latestVersion when the current package release is soft-deleted", async () => {
-    const pkg = {
-      _id: "packages:demo",
-      name: "demo-plugin",
-      normalizedName: "demo-plugin",
-      displayName: "Demo Plugin",
-      family: "code-plugin",
-      channel: "community",
-      isOfficial: false,
-      ownerUserId: "users:owner",
-      summary: "demo",
-      capabilityTags: ["tools"],
-      executesCode: true,
-      runtimeId: null,
-      softDeletedAt: undefined,
-      createdAt: 1,
-      updatedAt: 2,
-      latestReleaseId: "packageReleases:demo-2",
-      latestVersionSummary: { version: "2.0.0" },
-      verification: { tier: "community" },
-    };
+    const pkg = makeDigestPackage();
     const latestRelease = {
       _id: "packageReleases:demo-2",
       version: "2.0.0",
       softDeletedAt: 10,
     };
-    const owner = {
-      _id: "users:owner",
-      handle: "owner",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-    };
+    const owner = makeDigestOwner();
     const ctx = {
       db: {
         get: vi.fn(async (id: string) => {
@@ -174,49 +113,20 @@ describe("package digest sync", () => {
         packageId: "packages:demo",
         latestVersion: undefined,
         ownerHandle: "owner",
-        pluginCategoryTags: ["dev-tools"],
-      }),
-    );
-    expect(ctx.db.insert).toHaveBeenCalledWith(
-      "packagePluginCategorySearchDigest",
-      expect.objectContaining({
-        packageId: "packages:demo",
-        pluginCategory: "dev-tools",
       }),
     );
   });
 
   it("preserves latestVersion when the current package release is active", async () => {
-    const pkg = {
-      _id: "packages:demo",
-      name: "demo-plugin",
-      normalizedName: "demo-plugin",
-      displayName: "Demo Plugin",
-      family: "code-plugin",
-      channel: "community",
-      isOfficial: false,
-      ownerUserId: "users:owner",
-      summary: "demo",
+    const pkg = makeDigestPackage({
       capabilityTags: ["tools"],
       executesCode: true,
-      runtimeId: null,
-      softDeletedAt: undefined,
-      createdAt: 1,
-      updatedAt: 2,
-      latestReleaseId: "packageReleases:demo-2",
-      latestVersionSummary: { version: "2.0.0" },
-      verification: { tier: "community" },
-    };
+    });
     const latestRelease = {
       _id: "packageReleases:demo-2",
       version: "2.0.0",
     };
-    const owner = {
-      _id: "users:owner",
-      handle: "owner",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-    };
+    const owner = makeDigestOwner();
     const ctx = {
       db: {
         get: vi.fn(async (id: string) => {
@@ -249,173 +159,162 @@ describe("package digest sync", () => {
     );
   });
 
-  it("repoints packages to the highest-version active release and restores its summary", async () => {
-    const pkg = {
-      _id: "packages:demo",
-      _creationTime: 1,
-      name: "demo-plugin",
-      normalizedName: "demo-plugin",
-      displayName: "Demo Plugin",
-      family: "code-plugin",
-      channel: "community",
-      isOfficial: false,
-      ownerUserId: "users:owner",
-      summary: "latest summary",
-      tags: {
-        latest: "packageReleases:demo-2",
-        stable: "packageReleases:demo-2",
-      },
-      latestReleaseId: "packageReleases:demo-2",
-      latestVersionSummary: { version: "2.0.0" },
-      capabilityTags: ["new"],
-      executesCode: true,
-      compatibility: { openclaw: "^2.0.0" },
-      capabilities: { capabilityTags: ["new"], executesCode: true },
-      verification: { tier: "community" },
-      runtimeId: null,
-      softDeletedAt: undefined,
-      createdAt: 1,
-      updatedAt: 2,
-    };
-    const fallbackRelease = {
-      _id: "packageReleases:demo-1",
-      _creationTime: 10,
-      packageId: "packages:demo",
-      version: "1.0.0",
-      changelog: "old stable",
-      summary: "stable summary",
-      compatibility: { openclaw: "^1.0.0" },
-      capabilities: { capabilityTags: ["stable"], executesCode: false },
-      verification: { tier: "verified" },
-      distTags: ["stable"],
-      createdAt: 10,
-      softDeletedAt: undefined,
-    };
-    const legacyHotfixRelease = {
-      _id: "packageReleases:demo-legacy",
-      _creationTime: 20,
-      packageId: "packages:demo",
-      version: "0.9.9",
-      changelog: "legacy hotfix",
-      summary: "legacy summary",
-      compatibility: { openclaw: "^0.9.0" },
-      capabilities: { capabilityTags: ["legacy"], executesCode: false },
-      verification: { tier: "verified" },
-      distTags: ["legacy"],
-      createdAt: 20,
-      softDeletedAt: undefined,
-    };
-    const owner = {
-      _id: "users:owner",
-      handle: "owner",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-    };
-    const ctx = {
-      db: {
-        get: vi.fn(async (id: string) => {
-          if (id === "packages:demo") return pkg;
-          if (id === "packageReleases:demo-1") return fallbackRelease;
-          if (id === "users:owner") return owner;
-          return null;
-        }),
-        query: vi.fn((table: string) => {
-          if (table === "packageReleases") {
-            return {
-              withIndex: vi.fn(() => ({
-                order: vi.fn(() => ({
-                  paginate: vi.fn().mockResolvedValue({
-                    page: [legacyHotfixRelease, fallbackRelease],
-                    isDone: true,
-                    continueCursor: "",
-                  }),
-                })),
-              })),
-            };
-          }
-          if (table === "packageSearchDigest") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(null),
-                collect: vi.fn().mockResolvedValue([]),
-              })),
-            };
-          }
-          if (
-            table === "packageCapabilitySearchDigest" ||
-            table === "packagePluginCategorySearchDigest"
-          ) {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(null),
-                collect: vi.fn().mockResolvedValue([]),
-              })),
-            };
-          }
-          throw new Error(`Unexpected table ${table}`);
-        }),
-        patch: vi.fn(),
-        insert: vi.fn(),
-        delete: vi.fn(),
-      },
-    };
-
-    await repointPackageLatestRelease(
-      ctx as never,
-      "packages:demo" as never,
-      "packageReleases:demo-2" as never,
-    );
-
-    expect(ctx.db.patch).toHaveBeenCalledWith("packageReleases:demo-1", {
-      distTags: ["stable", "latest"],
-    });
-    expect(ctx.db.patch).toHaveBeenCalledWith(
-      "packages:demo",
-      expect.objectContaining({
-        latestReleaseId: "packageReleases:demo-1",
-        tags: { latest: "packageReleases:demo-1" },
-        latestVersionSummary: expect.objectContaining({ version: "1.0.0" }),
+  it.each([
+    {},
+    { publicationStatus: "pending" },
+    { publicationStatus: "blocked" },
+    { ownerDeletedAt: 0 },
+  ])(
+    "repoints packages to a published release, skipping unavailable siblings: %j",
+    async (unavailable) => {
+      const pkg = makeDigestPackage({
+        _creationTime: 1,
+        summary: "latest summary",
+        categories: ["models"],
+        tags: {
+          latest: "packageReleases:demo-2",
+          stable: "packageReleases:demo-2",
+        },
+        compatibility: { openclaw: "^2.0.0" },
+      });
+      const fallbackRelease = {
+        _id: "packageReleases:demo-1",
+        _creationTime: 10,
+        packageId: "packages:demo",
+        version: "1.0.0",
+        changelog: "old stable",
         summary: "stable summary",
-        capabilityTags: ["stable"],
-        executesCode: false,
-      }),
-    );
-    expect(ctx.db.insert).toHaveBeenCalledWith(
-      "packageSearchDigest",
-      expect.objectContaining({
-        latestVersion: "1.0.0",
-        ownerHandle: "owner",
-      }),
-    );
-  });
+        compatibility: { openclaw: "^1.0.0" },
+        verification: { tier: "verified" },
+        distTags: ["stable"],
+        createdAt: 10,
+        softDeletedAt: undefined,
+      };
+      const legacyHotfixRelease = {
+        _id: "packageReleases:demo-legacy",
+        _creationTime: 20,
+        packageId: "packages:demo",
+        version: "0.9.9",
+        changelog: "legacy hotfix",
+        summary: "legacy summary",
+        compatibility: { openclaw: "^0.9.0" },
+        verification: { tier: "verified" },
+        distTags: ["legacy"],
+        createdAt: 20,
+        softDeletedAt: undefined,
+      };
+      const owner = makeDigestOwner();
+      const ctx = {
+        db: {
+          get: vi.fn(async (id: string) => {
+            if (id === "packages:demo") return pkg;
+            if (id === "packageReleases:demo-1") return fallbackRelease;
+            if (id === "users:owner") return owner;
+            return null;
+          }),
+          query: vi.fn((table: string) => {
+            if (table === "packageReleases") {
+              return {
+                withIndex: vi.fn(() => ({
+                  order: vi.fn(() => ({
+                    paginate: vi.fn().mockResolvedValue({
+                      page: [
+                        legacyHotfixRelease,
+                        fallbackRelease,
+                        ...(Object.keys(unavailable).length
+                          ? [
+                              {
+                                ...fallbackRelease,
+                                _id: "packageReleases:unavailable",
+                                version: "9.0.0",
+                                ...unavailable,
+                              },
+                            ]
+                          : []),
+                      ],
+                      isDone: true,
+                      continueCursor: "",
+                    }),
+                  })),
+                })),
+              };
+            }
+            if (table === "packageSearchDigest") {
+              return {
+                withIndex: vi.fn(() => ({
+                  unique: vi.fn().mockResolvedValue(null),
+                  collect: vi.fn().mockResolvedValue([]),
+                })),
+              };
+            }
+            if (
+              table === "packageCapabilitySearchDigest" ||
+              table === "packageTopicSearchDigest" ||
+              table === "packagePluginCategorySearchDigest"
+            ) {
+              return {
+                withIndex: vi.fn(() => ({
+                  unique: vi.fn().mockResolvedValue(null),
+                  collect: vi.fn().mockResolvedValue([]),
+                })),
+              };
+            }
+            throw new Error(`Unexpected table ${table}`);
+          }),
+          patch: vi.fn(),
+          insert: vi.fn(),
+          delete: vi.fn(),
+        },
+      };
+
+      await repointPackageLatestRelease(
+        ctx as never,
+        "packages:demo" as never,
+        "packageReleases:demo-2" as never,
+      );
+
+      expect(ctx.db.patch).toHaveBeenCalledWith("packageReleases:demo-1", {
+        distTags: ["stable", "latest"],
+      });
+      expect(ctx.db.patch).toHaveBeenCalledWith(
+        "packages:demo",
+        expect.objectContaining({
+          latestReleaseId: "packageReleases:demo-1",
+          tags: { latest: "packageReleases:demo-1" },
+          latestVersionSummary: expect.objectContaining({ version: "1.0.0" }),
+          summary: "stable summary",
+          categories: undefined,
+        }),
+      );
+      expect(ctx.db.insert).toHaveBeenCalledWith(
+        "packageSearchDigest",
+        expect.objectContaining({
+          latestVersion: "1.0.0",
+          categories: ["other"],
+          ownerHandle: "owner",
+        }),
+      );
+    },
+  );
 
   it("repoints bundle packages to the newest surviving release, not semver-looking versions", async () => {
-    const pkg = {
+    const pkg = makeDigestPackage({
       _id: "packages:bundle",
       _creationTime: 1,
       name: "demo-bundle",
       normalizedName: "demo-bundle",
       displayName: "Demo Bundle",
       family: "bundle-plugin",
-      channel: "community",
-      isOfficial: false,
-      ownerUserId: "users:owner",
       summary: "latest summary",
+      categories: ["models"],
       tags: {
         latest: "packageReleases:bundle-latest",
       },
       latestReleaseId: "packageReleases:bundle-latest",
       latestVersionSummary: { version: "latest" },
-      capabilityTags: ["new"],
-      executesCode: false,
       compatibility: { hosts: ["openclaw"] },
-      capabilities: { capabilityTags: ["new"], executesCode: false },
-      verification: { tier: "community" },
       runtimeId: "bundle.runtime",
-      softDeletedAt: undefined,
-      createdAt: 1,
-      updatedAt: 2,
-    };
+    });
     const semverLookingRelease = {
       _id: "packageReleases:bundle-semver",
       _creationTime: 10,
@@ -424,7 +323,6 @@ describe("package digest sync", () => {
       changelog: "older semver",
       summary: "older semver summary",
       compatibility: { hosts: ["openclaw"] },
-      capabilities: { capabilityTags: ["semver"], executesCode: false },
       verification: { tier: "verified" },
       distTags: ["legacy"],
       createdAt: 10,
@@ -437,19 +335,14 @@ describe("package digest sync", () => {
       version: "2024-12",
       changelog: "newest bundle build",
       summary: "newest bundle summary",
+      pluginManifestSummary: { categories: ["productivity"] },
       compatibility: { hosts: ["openclaw"] },
-      capabilities: { capabilityTags: ["bundle"], executesCode: false },
       verification: { tier: "verified" },
       distTags: ["release-2024-12"],
       createdAt: 20,
       softDeletedAt: undefined,
     };
-    const owner = {
-      _id: "users:owner",
-      handle: "owner",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-    };
+    const owner = makeDigestOwner();
     const ctx = {
       db: {
         get: vi.fn(async (id: string) => {
@@ -482,6 +375,7 @@ describe("package digest sync", () => {
           }
           if (
             table === "packageCapabilitySearchDigest" ||
+            table === "packageTopicSearchDigest" ||
             table === "packagePluginCategorySearchDigest"
           ) {
             return {
@@ -515,46 +409,28 @@ describe("package digest sync", () => {
         tags: { latest: "packageReleases:bundle-newest" },
         latestVersionSummary: expect.objectContaining({ version: "2024-12" }),
         summary: "newest bundle summary",
+        categories: ["productivity"],
       }),
     );
     expect(ctx.db.insert).toHaveBeenCalledWith(
       "packageSearchDigest",
       expect.objectContaining({
         latestVersion: "2024-12",
+        categories: ["productivity"],
         ownerHandle: "owner",
       }),
     );
   });
 
   it("re-syncs package digests when an owner handle changes", async () => {
-    const owner = {
-      _id: "users:owner",
-      handle: "renamed",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-    };
-    const pkg = {
-      _id: "packages:demo",
+    const owner = makeDigestOwner("renamed");
+    const pkg = makeDigestPackage({
       _creationTime: 1,
-      name: "demo-plugin",
-      normalizedName: "demo-plugin",
-      displayName: "Demo Plugin",
-      family: "code-plugin",
-      channel: "community",
-      isOfficial: false,
-      ownerUserId: "users:owner",
-      summary: "demo",
       tags: {},
       latestReleaseId: undefined,
       latestVersionSummary: undefined,
-      capabilityTags: [],
-      executesCode: false,
-      runtimeId: null,
-      softDeletedAt: undefined,
-      createdAt: 1,
-      updatedAt: 2,
       verification: undefined,
-    };
+    });
     const paginate = vi.fn().mockResolvedValueOnce({
       page: [pkg],
       isDone: true,
@@ -584,6 +460,7 @@ describe("package digest sync", () => {
           }
           if (
             table === "packageCapabilitySearchDigest" ||
+            table === "packageTopicSearchDigest" ||
             table === "packagePluginCategorySearchDigest"
           ) {
             return {
@@ -614,7 +491,92 @@ describe("package digest sync", () => {
   });
 });
 
+describe("user package digest scheduling", () => {
+  const user = {
+    _id: "users:owner",
+    handle: "owner",
+    deletedAt: undefined,
+    deactivatedAt: undefined,
+  };
+
+  it("schedules package digest sync when an active user's handle changes", () => {
+    expect(
+      shouldScheduleOwnerUserPackageDigestSyncForUserChange({
+        id: "users:owner",
+        operation: "update",
+        oldDoc: user,
+        newDoc: { ...user, handle: "renamed" },
+      } as never),
+    ).toBe(true);
+  });
+
+  it("skips redundant package digest sync when a user becomes deactivated", () => {
+    expect(
+      shouldScheduleOwnerUserPackageDigestSyncForUserChange({
+        id: "users:owner",
+        operation: "update",
+        oldDoc: user,
+        newDoc: { ...user, handle: null, deactivatedAt: 1_700_000_000_000 },
+      } as never),
+    ).toBe(false);
+  });
+
+  it("skips unchanged user updates", () => {
+    expect(
+      shouldScheduleOwnerUserPackageDigestSyncForUserChange({
+        id: "users:owner",
+        operation: "update",
+        oldDoc: user,
+        newDoc: { ...user },
+      } as never),
+    ).toBe(false);
+  });
+});
+
 describe("publisher digest scheduling", () => {
+  const publisherChangeDoc = {
+    _id: "publishers:demo",
+    kind: "org",
+    handle: "demo",
+    displayName: "Demo",
+    image: null,
+    deletedAt: undefined,
+    deactivatedAt: undefined,
+  };
+
+  it("schedules digest sync when an active publisher's profile changes", () => {
+    expect(
+      shouldScheduleOwnerPublisherDigestSyncForPublisherChange({
+        id: "publishers:demo",
+        operation: "update",
+        oldDoc: publisherChangeDoc,
+        newDoc: { ...publisherChangeDoc, displayName: "Renamed Demo" },
+      } as never),
+    ).toBe(true);
+  });
+
+  it("skips redundant digest sync when a publisher becomes deactivated", () => {
+    expect(
+      shouldScheduleOwnerPublisherDigestSyncForPublisherChange({
+        id: "publishers:demo",
+        operation: "update",
+        oldDoc: publisherChangeDoc,
+        newDoc: { ...publisherChangeDoc, handle: null, deactivatedAt: 1_700_000_000_000 },
+      } as never),
+    ).toBe(false);
+  });
+
+  it("skips unchanged publisher updates", () => {
+    expect(
+      shouldScheduleOwnerPublisherDigestSyncForPublisherChange({
+        id: "publishers:demo",
+        operation: "update",
+        oldDoc: publisherChangeDoc,
+        newDoc: { ...publisherChangeDoc },
+      } as never),
+    ).toBe(false);
+  });
+
   it("schedules package and skill digest sync in separate background mutations", async () => {
     const ctx = {
       scheduler: {
@@ -645,69 +607,48 @@ describe("publisher digest scheduling", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("continues owner-publisher package digest sync one page at a time", async () => {
-    const paginate = vi.fn().mockResolvedValue({
-      page: [],
-      isDone: false,
-      continueCursor: "next-packages",
-    });
-    const ctx = {
-      db: {
-        query: vi.fn(() => ({
-          withIndex: vi.fn(() => ({ paginate })),
-        })),
-      },
-      scheduler: {
-        runAfter: vi.fn().mockResolvedValue(undefined),
-      },
-    };
+  it.each([
+    {
+      kind: "package",
+      sync: syncPackageSearchDigestsForOwnerPublisherId,
+      continuation: internal.functions.syncPackageSearchDigestsForOwnerPublisherIdInternal,
+    },
+    {
+      kind: "skill",
+      sync: syncSkillSearchDigestsForOwnerPublisherId,
+      continuation: internal.functions.syncSkillSearchDigestsForOwnerPublisherIdInternal,
+    },
+  ])(
+    "continues owner-publisher $kind digest sync one page at a time",
+    async ({ kind, sync, continuation }) => {
+      const currentCursor = `current-${kind}s`;
+      const nextCursor = `next-${kind}s`;
+      const paginate = vi.fn().mockResolvedValue({
+        page: [],
+        isDone: false,
+        continueCursor: nextCursor,
+      });
+      const ctx = {
+        db: {
+          query: vi.fn(() => ({
+            withIndex: vi.fn(() => ({ paginate })),
+          })),
+        },
+        scheduler: {
+          runAfter: vi.fn().mockResolvedValue(undefined),
+        },
+      };
 
-    await syncPackageSearchDigestsForOwnerPublisherId(
-      ctx as never,
-      "publishers:demo" as never,
-      "current-packages",
-    );
+      await sync(ctx as never, "publishers:demo" as never, currentCursor);
 
-    expect(paginate).toHaveBeenCalledTimes(1);
-    expect(paginate).toHaveBeenCalledWith({ cursor: "current-packages", numItems: 100 });
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      internal.functions.syncPackageSearchDigestsForOwnerPublisherIdInternal,
-      { ownerPublisherId: "publishers:demo", cursor: "next-packages" },
-    );
-  });
-
-  it("continues owner-publisher skill digest sync one page at a time", async () => {
-    const paginate = vi.fn().mockResolvedValue({
-      page: [],
-      isDone: false,
-      continueCursor: "next-skills",
-    });
-    const ctx = {
-      db: {
-        query: vi.fn(() => ({
-          withIndex: vi.fn(() => ({ paginate })),
-        })),
-      },
-      scheduler: {
-        runAfter: vi.fn().mockResolvedValue(undefined),
-      },
-    };
-
-    await syncSkillSearchDigestsForOwnerPublisherId(
-      ctx as never,
-      "publishers:demo" as never,
-      "current-skills",
-    );
-
-    expect(paginate).toHaveBeenCalledTimes(1);
-    expect(paginate).toHaveBeenCalledWith({ cursor: "current-skills", numItems: 100 });
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      internal.functions.syncSkillSearchDigestsForOwnerPublisherIdInternal,
-      { ownerPublisherId: "publishers:demo", cursor: "next-skills" },
-    );
-  });
+      expect(paginate).toHaveBeenCalledTimes(1);
+      expect(paginate).toHaveBeenCalledWith({ cursor: currentCursor, numItems: 100 });
+      expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0, continuation, {
+        ownerPublisherId: "publishers:demo",
+        cursor: nextCursor,
+      });
+    },
+  );
 
   it("syncs recommended rank stats into the skill search digest after wrapped skill patches", async () => {
     const skillId = testId("skills", "skills:demo");
@@ -855,6 +796,7 @@ describe("publisher digest scheduling", () => {
         statsDownloads: 13,
         statsStars: 7,
         statsInstallsAllTime: 11,
+        recommendedScore: computeRecommendationScore({ downloads: 13, installs: 11, stars: 7 }),
         stats: expect.objectContaining({
           downloads: 13,
           stars: 7,

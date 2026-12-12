@@ -1,4 +1,11 @@
-export type GitHubSkillScanStatus = "clean" | "suspicious" | "malicious" | "pending" | "failed";
+import {
+  isSecurityScanStatusBlockedFromPublic,
+  isSecurityScanStatusCompletedNonBlocked,
+  type SourceBackedSkillScanStatus,
+} from "./securityScanPolicy";
+
+export type GitHubSkillScanStatus = SourceBackedSkillScanStatus;
+
 export type GitHubCurrentStatus = "present" | "missing" | "unknown";
 
 export type InstallResolverSkill = {
@@ -6,6 +13,7 @@ export type InstallResolverSkill = {
   displayName: string;
   latestVersionSummary?: { version: string } | null;
   installKind?: "github";
+  githubCurrentRepo?: string;
   githubPath?: string;
   githubCurrentCommit?: string;
   githubCurrentContentHash?: string;
@@ -60,11 +68,13 @@ export function buildSkillInstallResolution({
   origin,
   skill,
   source,
+  ownerHandle,
   forceInstall = false,
 }: {
   origin: string;
   skill: InstallResolverSkill;
   source: InstallResolverSource | null;
+  ownerHandle?: string | null;
   forceInstall?: boolean;
 }): SkillInstallResolution {
   if (skill.installKind !== "github") {
@@ -75,6 +85,7 @@ export function buildSkillInstallResolution({
 
     const url = new URL("/api/v1/download", origin);
     url.searchParams.set("slug", skill.slug);
+    if (ownerHandle) url.searchParams.set("ownerHandle", ownerHandle);
     url.searchParams.set("version", version);
     return {
       ok: true,
@@ -93,14 +104,11 @@ export function buildSkillInstallResolution({
   if (skill.githubCurrentStatus === "missing") {
     return block(skill.slug, "github_upstream_missing", 410);
   }
-  if (
-    skill.githubScanStatus === "failed" ||
-    skill.githubScanStatus === "malicious" ||
-    skill.githubScanStatus === "suspicious"
-  ) {
+  if (isSecurityScanStatusBlockedFromPublic(skill.githubScanStatus)) {
     return block(skill.slug, "github_scan_failed", 403);
   }
-  if (!source || !skill.githubPath) {
+  const repo = skill.githubCurrentRepo ?? source?.repo;
+  if (!repo || !skill.githubPath) {
     return block(skill.slug, "github_source_missing", 409);
   }
   if (
@@ -111,7 +119,7 @@ export function buildSkillInstallResolution({
     return block(skill.slug, "github_upstream_unknown", 423);
   }
   if (
-    skill.githubScanStatus !== "clean" &&
+    !isSecurityScanStatusCompletedNonBlocked(skill.githubScanStatus) &&
     !(forceInstall && skill.githubScanStatus === "pending")
   ) {
     return block(skill.slug, "github_verification_pending", 423);
@@ -122,11 +130,11 @@ export function buildSkillInstallResolution({
     slug: skill.slug,
     installKind: "github",
     github: {
-      repo: source.repo,
+      repo,
       path: skill.githubPath,
       commit: skill.githubCurrentCommit,
       contentHash: skill.githubCurrentContentHash,
-      sourceUrl: buildGitHubTreeUrl(source.repo, skill.githubCurrentCommit, skill.githubPath),
+      sourceUrl: buildGitHubTreeUrl(repo, skill.githubCurrentCommit, skill.githubPath),
     },
   };
 }

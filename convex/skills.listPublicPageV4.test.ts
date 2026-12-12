@@ -1,5 +1,11 @@
 /* @vitest-environment node */
 import { describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { orderedTake, indexedUnique } from "../src/__tests__/helpers/convexQuery";
+import {
+  computeRecommendationScore,
+  RECOMMENDATION_SCORE_VERSION,
+} from "./lib/recommendationScore";
 import schema from "./schema";
 
 vi.mock("@convex-dev/auth/server", () => ({
@@ -9,31 +15,45 @@ vi.mock("@convex-dev/auth/server", () => ({
 
 const { __test, listPublicPageV4 } = await import("./skills");
 
-const listPublicPageV4Handler = (
-  listPublicPageV4 as unknown as {
-    _handler: (
-      ctx: unknown,
-      args: unknown,
-    ) => Promise<{ page: Array<{ skill: { slug: string } }> }>;
-  }
-)._handler;
+const listPublicPageV4Handler = getTestHandler<
+  unknown,
+  { page: Array<{ skill: { slug: string } }> }
+>(listPublicPageV4);
 
 describe("skills.listPublicPageV4", () => {
-  it("defines recommended rank indexes in contract order", () => {
+  it("defines recommended indexes in contract order", () => {
     expect(getSkillSearchDigestIndexFields("by_active_recommended_rank")).toEqual([
       "softDeletedAt",
       "statsStars",
-      "statsInstallsAllTime",
       "statsDownloads",
       "updatedAt",
+    ]);
+    expect(getSkillSearchDigestIndexFields("by_active_recommended_score")).toEqual([
+      "softDeletedAt",
+      "recommendedScore",
+      "updatedAt",
+    ]);
+    expect(getSkillSearchDigestIndexFields("by_active_recommended_score_version")).toEqual([
+      "softDeletedAt",
+      "recommendedScoreVersion",
     ]);
     expect(getSkillSearchDigestIndexFields("by_nonsuspicious_recommended_rank")).toEqual([
       "softDeletedAt",
       "isSuspicious",
       "statsStars",
-      "statsInstallsAllTime",
       "statsDownloads",
       "updatedAt",
+    ]);
+    expect(getSkillSearchDigestIndexFields("by_nonsuspicious_recommended_score")).toEqual([
+      "softDeletedAt",
+      "isSuspicious",
+      "recommendedScore",
+      "updatedAt",
+    ]);
+    expect(getSkillSearchDigestIndexFields("by_nonsuspicious_recommended_score_version")).toEqual([
+      "softDeletedAt",
+      "isSuspicious",
+      "recommendedScoreVersion",
     ]);
   });
 
@@ -47,84 +67,72 @@ describe("skills.listPublicPageV4", () => {
     expect(__test.resolvePublicListDir("downloads", "asc")).toBe("asc");
   });
 
-  it("keeps recommended-rank cursors on the index that created them", () => {
+  it("uses the score index after recommendation scores are backfilled", () => {
     expect(
-      __test.resolveRecommendedPublicListSort({
-        decodedCursor: null,
-        hasMissingRankStats: false,
+      __test.resolveRecommendedPublicListQuery({
+        scoreIndexName: "by_active_recommended_score",
+        rankIndexName: "by_active_recommended_rank",
+        updatedIndexName: "by_active_updated",
+        scoreCursor: null,
+        rankCursor: null,
+        updatedCursor: null,
+        hasMissingScores: false,
       }),
-    ).toBe("recommended");
-    expect(
-      __test.resolveRecommendedPublicListSort({
-        decodedCursor: null,
-        hasMissingRankStats: true,
-      }),
-    ).toBe("updated");
-    expect(
-      __test.resolveRecommendedPublicListSort({
-        decodedCursor: [undefined, 123, 456, "skillSearchDigest:updated"],
-        hasMissingRankStats: false,
-      }),
-    ).toBe("updated");
-    expect(
-      __test.resolveRecommendedPublicListSort({
-        decodedCursor: [undefined, false, 123, 456, "skillSearchDigest:nonsuspicious-updated"],
-        hasMissingRankStats: false,
-      }),
-    ).toBe("updated");
-    expect(
-      __test.resolveRecommendedPublicListSort({
-        decodedCursor: [undefined, 10, 20, 30, 123, 456, "skillSearchDigest:recommended"],
-        hasMissingRankStats: true,
-      }),
-    ).toBe("recommended");
-    expect(
-      __test.resolveRecommendedPublicListSort({
-        decodedCursor: [
-          undefined,
-          false,
-          10,
-          20,
-          30,
-          123,
-          456,
-          "skillSearchDigest:nonsuspicious-recommended",
-        ],
-        hasMissingRankStats: true,
-      }),
-    ).toBe("recommended");
+    ).toEqual({
+      sort: "recommended",
+      indexName: "by_active_recommended_score",
+      decodedCursor: null,
+    });
   });
 
-  it("sorts highlighted recommended results by stars, installs, downloads, then updatedAt", async () => {
+  it("falls back to the recommended rank index while recommendation scores are missing", () => {
+    expect(
+      __test.resolveRecommendedPublicListQuery({
+        scoreIndexName: "by_active_recommended_score",
+        rankIndexName: "by_active_recommended_rank",
+        updatedIndexName: "by_active_updated",
+        scoreCursor: null,
+        rankCursor: null,
+        updatedCursor: null,
+        hasMissingScores: true,
+      }),
+    ).toEqual({
+      sort: "recommended",
+      indexName: "by_active_recommended_rank",
+      decodedCursor: null,
+    });
+  });
+
+  it("keeps legacy highlighted results in newest-featured order without a published snapshot", async () => {
     const result = await listPublicPageV4Handler(
       makeHighlightedCtx([
         makeDigest({
-          id: "updated",
-          slug: "updated-skill",
+          id: "newest",
+          slug: "newest-featured",
           stars: 2,
           installsAllTime: 10,
           downloads: 10,
           updatedAt: 400,
         }),
         makeDigest({
-          id: "downloads",
-          slug: "downloads-skill",
+          id: "older-popular",
+          slug: "older-popular",
           stars: 2,
           installsAllTime: 10,
           downloads: 50,
           updatedAt: 100,
         }),
         makeDigest({
-          id: "installs",
-          slug: "installs-skill",
+          id: "older-installed",
+          slug: "older-installed",
           stars: 2,
           installsAllTime: 20,
           downloads: 0,
           updatedAt: 100,
         }),
         makeDigest({
-          id: "stars",
-          slug: "stars-skill",
+          id: "oldest-starred",
+          slug: "oldest-starred",
           stars: 3,
           installsAllTime: 0,
           downloads: 0,
@@ -135,10 +143,47 @@ describe("skills.listPublicPageV4", () => {
     );
 
     expect(result.page.map((entry) => entry.skill.slug)).toEqual([
-      "stars-skill",
-      "installs-skill",
-      "downloads-skill",
-      "updated-skill",
+      "newest-featured",
+      "older-popular",
+      "older-installed",
+      "oldest-starred",
+    ]);
+  });
+
+  it("recomputes highlighted recommended scores when the stored score is stale", async () => {
+    const result = await listPublicPageV4Handler(
+      makeHighlightedCtx([
+        makeDigest({
+          id: "old-download-score",
+          slug: "old-download-score",
+          stars: 0,
+          installsAllTime: 2,
+          downloads: 43_080,
+          updatedAt: 100,
+          recommendedScore: computeRecommendationScore({
+            downloads: 43_080,
+            installs: 2,
+            stars: 0,
+          }),
+          recommendedScoreVersion: RECOMMENDATION_SCORE_VERSION,
+        }),
+        makeDigest({
+          id: "stale-install-score",
+          slug: "stale-install-score",
+          stars: 0,
+          installsAllTime: 74,
+          downloads: 393,
+          updatedAt: 100,
+          recommendedScore: 1,
+          recommendedScoreVersion: RECOMMENDATION_SCORE_VERSION - 1,
+        }),
+      ]),
+      { highlightedOnly: true, numItems: 10 },
+    );
+
+    expect(result.page.map((entry) => entry.skill.slug)).toEqual([
+      "old-download-score",
+      "stale-install-score",
     ]);
   });
 });
@@ -173,22 +218,21 @@ function makeHighlightedCtx(digests: Array<ReturnType<typeof makeDigest>>) {
   return {
     db: {
       query: vi.fn((table: string) => {
+        if (table === "featuredSelections") {
+          return indexedUnique(() => null);
+        }
         if (table === "skillBadges") {
           return {
             withIndex: vi.fn((_indexName: string, build: (q: EqBuilder) => unknown) => {
               build(makeEqBuilder());
-              return {
-                order: vi.fn(() => ({
-                  take: vi.fn().mockResolvedValue(
-                    digests.map((digest) => ({
-                      _id: `skillBadges:${digest.skillId}`,
-                      skillId: digest.skillId,
-                      kind: "highlighted",
-                      awardedAt: digest.updatedAt,
-                    })),
-                  ),
+              return orderedTake(() =>
+                digests.map((digest) => ({
+                  _id: `skillBadges:${digest.skillId}`,
+                  skillId: digest.skillId,
+                  kind: "highlighted",
+                  awardedAt: digest.updatedAt,
                 })),
-              };
+              );
             }),
           };
         }
@@ -221,6 +265,8 @@ function makeDigest(params: {
   installsAllTime: number;
   downloads: number;
   updatedAt: number;
+  recommendedScore?: number;
+  recommendedScoreVersion?: number;
 }) {
   return {
     _id: `skillSearchDigest:${params.id}`,
@@ -255,6 +301,8 @@ function makeDigest(params: {
     statsStars: params.stars,
     statsInstallsCurrent: 0,
     statsInstallsAllTime: params.installsAllTime,
+    recommendedScore: params.recommendedScore,
+    recommendedScoreVersion: params.recommendedScoreVersion,
     softDeletedAt: undefined,
     moderationStatus: "active",
     moderationFlags: [],

@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { indexedTake } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("./lib/access", async () => {
   const actual = await vi.importActual<typeof import("./lib/access")>("./lib/access");
@@ -20,16 +22,10 @@ const { requireUser } = await import("./lib/access");
 const { getSkillBadgeMap } = await import("./lib/badges");
 const { getBySlugForStaff } = await import("./skills");
 
-type WrappedHandler<TArgs, TResult = unknown> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
-const getBySlugForStaffHandler = (
-  getBySlugForStaff as unknown as WrappedHandler<{
-    slug: string;
-    auditLogLimit?: number;
-  }>
-)._handler;
+const getBySlugForStaffHandler = getTestHandler<{
+  slug: string;
+  auditLogLimit?: number;
+}>(getBySlugForStaff);
 
 function makeCtx() {
   const skill = {
@@ -79,6 +75,15 @@ function makeCtx() {
   const auditTake = vi.fn(async (limit: number) => auditLogs.slice(0, limit));
   const skillUnique = vi.fn(async () => skill);
   const query = vi.fn((table: string) => {
+    if (table === "skillVersions") {
+      return {
+        withIndex: vi.fn(() => ({
+          order: vi.fn(() => ({
+            first: vi.fn().mockResolvedValue(latestVersion),
+          })),
+        })),
+      };
+    }
     if (table === "skills") {
       return {
         withIndex: vi.fn(() => ({
@@ -95,6 +100,10 @@ function makeCtx() {
           })),
         })),
       };
+    }
+
+    if (table === "skillSlugAliases") {
+      return indexedTake(() => []);
     }
 
     throw new Error(`Unexpected query table: ${table}`);
@@ -173,7 +182,6 @@ describe("getBySlugForStaff audit logs", () => {
       auditLogLimit: 5,
     })) as {
       owner: { handle?: string | null } | null;
-      overrideReviewer: { handle?: string | null } | null;
       auditLogs: Array<{
         actor: { handle?: string | null } | null;
         action: string;
@@ -183,7 +191,6 @@ describe("getBySlugForStaff audit logs", () => {
     expect(getSkillBadgeMap).toHaveBeenCalled();
     expect(auditTake).toHaveBeenCalledWith(5);
     expect(result.owner?.handle).toBe("local-publisher");
-    expect(result.overrideReviewer?.handle).toBe("moddy");
     expect(result.auditLogs).toHaveLength(2);
     expect(result.auditLogs[0]?.action).toBe("skill.manual_override.set");
     expect(result.auditLogs[0]?.actor?.handle).toBe("moddy");

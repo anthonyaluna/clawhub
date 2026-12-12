@@ -1,5 +1,6 @@
 /* @vitest-environment node */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { indexedUnique, orderedTake, indexedTake } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
@@ -14,14 +15,17 @@ vi.mock("./lib/badges", () => ({
 
 const { getAuthUserId } = await import("@convex-dev/auth/server");
 const { getSkillBadgeMap } = await import("./lib/badges");
+const skillsModule = await import("./skills");
 const {
+  getActivityTrendForSlug,
   getBySlug,
+  getVerifyTargetBySlugInternal,
   listSkillReportsInternal,
   resolveVersionByHash,
   resolveSkillAppealForUserInternal,
   submitSkillAppealForUserInternal,
   triageSkillReportForUserInternal,
-} = await import("./skills");
+} = skillsModule;
 
 type WrappedHandler<TArgs, TResult = unknown> = {
   _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
@@ -52,6 +56,12 @@ const getBySlugHandler = (
           contentType?: string;
         }>;
       } | null;
+      githubScan?: {
+        contentHash: string;
+        commit: string;
+        status: string;
+        llmAnalysis?: { status: string };
+      } | null;
       forkOf?: {
         skill: {
           slug: string;
@@ -71,6 +81,57 @@ const getBySlugHandler = (
           handle: string | null;
           userId: string | null;
         };
+      } | null;
+    } | null
+  >
+)._handler;
+
+const getActivityTrendForSlugHandler = (
+  getActivityTrendForSlug as unknown as WrappedHandler<
+    {
+      slug: string;
+      ownerHandle?: string;
+      endDay: number;
+    },
+    {
+      downloads: {
+        range: "daily";
+        days: number;
+        total: number;
+        points: Array<{ day: number; value: number }>;
+      };
+    } | null
+  >
+)._handler;
+
+const getGitHubScanForAuditHandler = (
+  skillsModule as typeof skillsModule & {
+    getGitHubScanForAudit?: WrappedHandler<
+      { slug: string },
+      {
+        contentHash: string;
+        commit: string;
+        path: string;
+        status: string;
+        version: string;
+        llmAnalysis?: { status: string };
+      } | null
+    >;
+  }
+).getGitHubScanForAudit?._handler;
+
+const getVerifyTargetBySlugInternalHandler = (
+  getVerifyTargetBySlugInternal as unknown as WrappedHandler<
+    {
+      slug: string;
+    },
+    {
+      skill?: {
+        slug: string;
+        displayName: string;
+      } | null;
+      moderationInfo?: {
+        isMalwareBlocked: boolean;
       } | null;
     } | null
   >
@@ -169,18 +230,37 @@ function makeCtx(args: {
   ownerPublisher?: Record<string, unknown> | null;
   membership?: Record<string, unknown> | null;
   latestVersion?: Record<string, unknown> | null;
+  githubScan?: Record<string, unknown> | null;
+  skillDailyStats?: Array<Record<string, unknown>>;
   skillsById?: Record<string, Record<string, unknown>>;
   ownersById?: Record<string, Record<string, unknown>>;
 }) {
   const unique = vi.fn().mockResolvedValue(args.skill);
   const withIndex = vi.fn(() => ({ unique }));
   const query = vi.fn((table: string) => {
-    if (table === "publisherMembers") {
+    if (table === "skillVersions") {
       return {
         withIndex: vi.fn(() => ({
-          unique: vi.fn().mockResolvedValue(args.membership ?? null),
+          order: vi.fn(() => ({
+            first: vi.fn().mockResolvedValue(args.latestVersion ?? null),
+          })),
         })),
       };
+    }
+    if (table === "publisherMembers") {
+      return indexedUnique(() => args.membership ?? null);
+    }
+    if (table === "officialPublishers") {
+      return indexedUnique(() => null);
+    }
+    if (table === "skillSlugAliases") {
+      return indexedTake(() => []);
+    }
+    if (table === "githubSkillScans") {
+      return indexedUnique(() => args.githubScan ?? null);
+    }
+    if (table === "skillDailyStats") {
+      return indexedTake(() => args.skillDailyStats ?? []);
     }
     if (table !== "skills") throw new Error(`Unexpected query table: ${table}`);
     return { withIndex };
@@ -239,6 +319,46 @@ function makeSkill(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function makeGitHubScanCtx(contentHash: string, currentCommit: string, scanOriginCommit: string) {
+  return makeCtx({
+    skill: makeSkill({
+      installKind: "github",
+      githubPath: "skills/demo",
+      githubCurrentCommit: currentCommit,
+      githubCurrentContentHash: contentHash,
+      githubCurrentStatus: "present",
+      githubScanStatus: "clean",
+      latestVersionSummary: {
+        version: "1.2.3",
+        createdAt: 2,
+        changelog: "Synced from GitHub source.",
+      },
+    }),
+    owner: makeOwner("users:1", "demo-owner"),
+    githubScan: {
+      _id: "githubSkillScans:1",
+      skillId: "skills:1",
+      githubSourceId: "githubSkillSources:1",
+      contentHash,
+      commit: scanOriginCommit,
+      path: "skills/old-demo",
+      status: "clean",
+      staticScan: {
+        status: "clean",
+        reasonCodes: [],
+        findings: [],
+        summary: "No findings.",
+        engineVersion: "test",
+        checkedAt: 2,
+      },
+      llmAnalysis: { status: "clean", checkedAt: 3 },
+      createdAt: 2,
+      updatedAt: 3,
+      completedAt: 3,
+    },
+  });
+}
+
 function makeResolveCtx(args: {
   skill: Record<string, unknown>;
   latestVersion?: Record<string, unknown> | null;
@@ -250,21 +370,34 @@ function makeResolveCtx(args: {
   ];
   const query = vi.fn((table: string) => {
     if (table === "skills") {
-      return { withIndex: vi.fn(() => ({ unique: vi.fn().mockResolvedValue(args.skill) })) };
+      return indexedUnique(() => args.skill);
     }
     if (table === "skillVersionFingerprints") {
-      return { withIndex: vi.fn(() => ({ take: vi.fn().mockResolvedValue(fingerprintMatches) })) };
+      return indexedTake(() => fingerprintMatches);
     }
     if (table === "skillVersions") {
       return {
-        withIndex: vi.fn(() => ({
-          order: vi.fn(() => ({ take: vi.fn().mockResolvedValue([]) })),
-        })),
+        withIndex: vi.fn(() => orderedTake(() => [])),
       };
+    }
+    if (table === "skillSlugAliases") {
+      return indexedTake(() => []);
     }
     throw new Error(`Unexpected query table: ${table}`);
   });
   const get = vi.fn(async (id: string) => {
+    if (id === args.skill.ownerUserId)
+      return makeOwner(id, "demo-owner", {
+        personalPublisherId: "publishers:owner",
+      });
+    if (id === "publishers:owner")
+      return {
+        _id: id,
+        kind: "user",
+        handle: "demo-owner",
+        displayName: "Demo Owner",
+        linkedUserId: args.skill.ownerUserId,
+      };
     if (id === args.skill.latestVersionId) return args.latestVersion ?? null;
     if (id === "skillVersions:match") return args.matchVersion ?? null;
     return null;
@@ -282,31 +415,7 @@ describe("skills.getBySlug", () => {
 
   it("sanitizes owner fields in the public response", async () => {
     const ctx = makeCtx({
-      skill: {
-        _id: "skills:1",
-        _creationTime: 1,
-        slug: "demo",
-        displayName: "Demo",
-        summary: "Public demo skill",
-        ownerUserId: "users:1",
-        canonicalSkillId: undefined,
-        forkOf: undefined,
-        latestVersionId: null,
-        tags: {},
-        stats: {
-          downloads: 10,
-          installsCurrent: 2,
-          installsAllTime: 5,
-          stars: 3,
-          versions: 1,
-          comments: 0,
-        },
-        createdAt: 1,
-        updatedAt: 2,
-        moderationStatus: "active",
-        moderationFlags: undefined,
-        softDeletedAt: undefined,
-      },
+      skill: makeSkill(),
       owner: {
         _id: "users:1",
         _creationTime: 1,
@@ -342,33 +451,45 @@ describe("skills.getBySlug", () => {
     expect(result?.owner).not.toHaveProperty("githubProfileSyncedAt");
   });
 
+  it("does not load the durable current-content scan in the general skill lookup", async () => {
+    const contentHash = "a".repeat(64);
+    const currentCommit = "b".repeat(40);
+    const scanOriginCommit = "c".repeat(40);
+    const ctx = makeGitHubScanCtx(contentHash, currentCommit, scanOriginCommit);
+
+    const result = await getBySlugHandler(ctx, { slug: "demo" } as never);
+
+    expect(result?.latestVersion).toBeNull();
+    expect(result).not.toHaveProperty("githubScan");
+    expect(
+      (ctx as unknown as { db: { query: ReturnType<typeof vi.fn> } }).db.query,
+    ).not.toHaveBeenCalledWith("githubSkillScans");
+  });
+
+  it("returns the durable current-content scan from the audit-specific query", async () => {
+    expect(getGitHubScanForAuditHandler).toBeTypeOf("function");
+    if (!getGitHubScanForAuditHandler) return;
+
+    const contentHash = "a".repeat(64);
+    const currentCommit = "b".repeat(40);
+    const scanOriginCommit = "c".repeat(40);
+    const ctx = makeGitHubScanCtx(contentHash, currentCommit, scanOriginCommit);
+
+    const result = await getGitHubScanForAuditHandler(ctx, { slug: "demo" });
+
+    expect(result).toMatchObject({
+      contentHash,
+      commit: currentCommit,
+      path: "skills/demo",
+      status: "clean",
+      version: "1.2.3",
+      llmAnalysis: { status: "clean", checkedAt: 3 },
+    });
+  });
+
   it("hides skills whose owner is deleted or banned", async () => {
     const ctx = makeCtx({
-      skill: {
-        _id: "skills:1",
-        _creationTime: 1,
-        slug: "demo",
-        displayName: "Demo",
-        summary: "Public demo skill",
-        ownerUserId: "users:1",
-        canonicalSkillId: undefined,
-        forkOf: undefined,
-        latestVersionId: null,
-        tags: {},
-        stats: {
-          downloads: 10,
-          installsCurrent: 2,
-          installsAllTime: 5,
-          stars: 3,
-          versions: 1,
-          comments: 0,
-        },
-        createdAt: 1,
-        updatedAt: 2,
-        moderationStatus: "active",
-        moderationFlags: undefined,
-        softDeletedAt: undefined,
-      },
+      skill: makeSkill(),
       owner: {
         _id: "users:1",
         _creationTime: 1,
@@ -383,6 +504,203 @@ describe("skills.getBySlug", () => {
     const result = await getBySlugHandler(ctx, { slug: "demo" } as never);
 
     expect(result).toBeNull();
+  });
+
+  it("hides activity trends when the skill owner is not public", async () => {
+    const ctx = makeCtx({
+      skill: makeSkill(),
+      owner: makeOwner("users:1", "demo-owner", { deletedAt: 123 }),
+      skillDailyStats: [{ day: 25, downloads: 4, installs: 2 }],
+    });
+
+    const result = await getActivityTrendForSlugHandler(ctx, { slug: "demo", endDay: 25 } as never);
+
+    expect(result).toBeNull();
+  });
+
+  it("returns daily activity trends for public skills", async () => {
+    const ctx = makeCtx({
+      skill: makeSkill(),
+      owner: makeOwner("users:1", "demo-owner"),
+      skillDailyStats: [
+        { day: 24, downloads: 4, installs: 2 },
+        { day: 25, downloads: 3, installs: 1 },
+      ],
+    });
+
+    const result = await getActivityTrendForSlugHandler(ctx, { slug: "demo", endDay: 25 } as never);
+
+    expect(result?.downloads.range).toBe("daily");
+    expect(result?.downloads.days).toBe(30);
+    expect(result?.downloads.total).toBe(7);
+    expect(result?.downloads.points).toHaveLength(30);
+    expect(result?.downloads.points[0]).toEqual({ day: -4, value: 0 });
+    expect(result?.downloads.points.at(-1)).toEqual({ day: 25, value: 3 });
+    expect(result && "installs" in result).toBe(false);
+  });
+
+  it("clamps future activity trend end days to the current UTC day", async () => {
+    const now = Date.UTC(2026, 5, 19, 12);
+    const todayDay = Math.floor(now / 86_400_000);
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    try {
+      const ctx = makeCtx({
+        skill: makeSkill(),
+        owner: makeOwner("users:1", "demo-owner"),
+        skillDailyStats: [{ day: todayDay, downloads: 5, installs: 2 }],
+      });
+
+      const result = await getActivityTrendForSlugHandler(ctx, {
+        slug: "demo",
+        endDay: todayDay + 10,
+      } as never);
+
+      expect(result?.downloads.points.at(-1)).toEqual({ day: todayDay, value: 5 });
+      expect(result?.downloads.total).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    {
+      name: "prefers divergent canonical counters",
+      stats: {
+        downloads: 30,
+        stars: 3,
+        installsCurrent: 5,
+        installsAllTime: 7,
+        versions: 4,
+        comments: 6,
+      },
+      canonical: {
+        statsDownloads: 80,
+        statsStars: 10,
+        statsInstallsCurrent: 0,
+        statsInstallsAllTime: 12,
+      },
+      expectedStats: {
+        downloads: 80,
+        stars: 10,
+        installsCurrent: 0,
+        installsAllTime: 12,
+        versions: 4,
+        comments: 6,
+      },
+    },
+    {
+      name: "preserves canonical zero counters",
+      stats: {
+        downloads: 30,
+        stars: 3,
+        installsCurrent: 5,
+        installsAllTime: 7,
+        versions: 4,
+        comments: 6,
+      },
+      canonical: {
+        statsDownloads: 0,
+        statsStars: 0,
+        statsInstallsCurrent: 0,
+        statsInstallsAllTime: 0,
+      },
+      expectedStats: {
+        downloads: 0,
+        stars: 0,
+        installsCurrent: 0,
+        installsAllTime: 0,
+        versions: 4,
+        comments: 6,
+      },
+    },
+    {
+      name: "retains legacy counters without canonical values",
+      stats: {
+        downloads: 30,
+        stars: 3,
+        installsCurrent: 5,
+        installsAllTime: 7,
+        versions: 4,
+        comments: 6,
+      },
+      canonical: {},
+      expectedStats: {
+        downloads: 30,
+        stars: 3,
+        installsCurrent: 5,
+        installsAllTime: 7,
+        versions: 4,
+        comments: 6,
+      },
+    },
+    {
+      name: "retains both absent optional install counters",
+      stats: { downloads: 30, stars: 3, versions: 4, comments: 6 },
+      canonical: {},
+      expectedStats: { downloads: 30, stars: 3, versions: 4, comments: 6 },
+    },
+    {
+      name: "retains only the legacy current install counter",
+      stats: { downloads: 30, stars: 3, installsCurrent: 5, versions: 4, comments: 6 },
+      canonical: {},
+      expectedStats: { downloads: 30, stars: 3, installsCurrent: 5, versions: 4, comments: 6 },
+    },
+    {
+      name: "retains only the legacy all-time install counter",
+      stats: { downloads: 30, stars: 3, installsAllTime: 7, versions: 4, comments: 6 },
+      canonical: {},
+      expectedStats: { downloads: 30, stars: 3, installsAllTime: 7, versions: 4, comments: 6 },
+    },
+    {
+      name: "supplies canonical zero installs when legacy keys are absent",
+      stats: { downloads: 30, stars: 3, versions: 4, comments: 6 },
+      canonical: { statsInstallsCurrent: 0, statsInstallsAllTime: 0 },
+      expectedStats: {
+        downloads: 30,
+        stars: 3,
+        installsCurrent: 0,
+        installsAllTime: 0,
+        versions: 4,
+        comments: 6,
+      },
+    },
+  ])("$name on an owner's pending skill page", async ({ stats, canonical, expectedStats }) => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:1" as never);
+    const skill = makeSkill({
+      moderationStatus: "hidden",
+      moderationReason: "pending.scan",
+      stats,
+      ...canonical,
+    });
+    const originalSkill = structuredClone(skill);
+    const owner = makeOwner("users:1", "demo-owner");
+
+    const result = await getBySlugHandler(makeCtx({ skill, owner }), { slug: "demo" });
+    const projectedStats =
+      result?.skill && "stats" in result.skill ? result.skill.stats : undefined;
+
+    expect(projectedStats).toStrictEqual(expectedStats);
+    expect(result).toHaveProperty("pendingReview", true);
+    expect(result?.skill).not.toHaveProperty("statsDownloads");
+    expect(result?.skill).not.toHaveProperty("statsStars");
+    expect(result?.skill).not.toHaveProperty("statsInstallsCurrent");
+    expect(result?.skill).not.toHaveProperty("statsInstallsAllTime");
+    expect(skill).toStrictEqual(originalSkill);
+
+    const legacyResult = await getBySlugHandler(
+      makeCtx({
+        skill: makeSkill({
+          moderationStatus: "hidden",
+          moderationReason: "pending.scan",
+          stats: expectedStats,
+        }),
+        owner,
+      }),
+      { slug: "demo" },
+    );
+    expect(result).toStrictEqual(legacyResult);
   });
 
   it("does not honor stale personal memberships for hidden skill owner views", async () => {
@@ -603,7 +921,7 @@ describe("skills.getBySlug", () => {
     expect(result?.skill?.canonicalSkillId).toBe("skills:canonical");
   });
 
-  it("normalizes misleading file MIME types in public version metadata", async () => {
+  it("preserves supplied file MIME types in public version metadata", async () => {
     const ctx = makeCtx({
       skill: {
         _id: "skills:1",
@@ -664,7 +982,7 @@ describe("skills.getBySlug", () => {
     expect(result?.latestVersion?.files).toEqual([
       expect.objectContaining({
         path: "src/index.ts",
-        contentType: "application/typescript",
+        contentType: "video/mp2t",
       }),
     ]);
   });
@@ -715,6 +1033,54 @@ describe("skills.getBySlug", () => {
     const result = await getBySlugHandler(ctx, { slug: "demo" } as never);
 
     expect(result?.latestVersion).toBeNull();
+  });
+
+  it("hides malware-blocked skills from the public detail query", async () => {
+    const ctx = makeCtx({
+      skill: makeSkill({
+        moderationStatus: "hidden",
+        moderationVerdict: "malicious",
+        moderationFlags: ["blocked.malware"],
+      }),
+      owner: makeOwner("users:1", "demo-owner"),
+    });
+
+    const result = await getBySlugHandler(ctx, { slug: "demo" } as never);
+
+    expect(result).toBeNull();
+  });
+
+  it("hides active skills with a malicious moderation verdict from owners too", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:1" as never);
+    const ctx = makeCtx({
+      skill: makeSkill({
+        moderationStatus: "active",
+        moderationVerdict: "malicious",
+      }),
+      owner: makeOwner("users:1", "demo-owner"),
+      ownersById: {
+        "users:1": makeOwner("users:1", "demo-owner"),
+      },
+    });
+
+    const result = await getBySlugHandler(ctx, { slug: "demo" } as never);
+
+    expect(result).toBeNull();
+  });
+
+  it("keeps malware-blocked skills available to verification lookups", async () => {
+    const ctx = makeCtx({
+      skill: makeSkill({
+        moderationStatus: "active",
+        moderationVerdict: "malicious",
+      }),
+      owner: makeOwner("users:1", "demo-owner"),
+    });
+
+    const result = await getVerifyTargetBySlugInternalHandler(ctx, { slug: "demo" } as never);
+
+    expect(result?.skill?.slug).toBe("demo");
+    expect(result?.moderationInfo?.isMalwareBlocked).toBe(true);
   });
 });
 
@@ -789,11 +1155,7 @@ describe("skill artifact moderation", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "skills") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(skill),
-                })),
-              };
+              return indexedUnique(() => skill);
             }
             if (table === "skillAppeals") {
               return {
@@ -803,6 +1165,9 @@ describe("skill artifact moderation", () => {
                   })),
                 })),
               };
+            }
+            if (table === "skillSlugAliases") {
+              return indexedTake(() => []);
             }
             throw new Error(`Unexpected query table: ${table}`);
           }),
@@ -872,23 +1237,18 @@ describe("skill artifact moderation", () => {
             }),
             query: vi.fn((table: string) => {
               if (table === "skills") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue(skill),
-                  })),
-                };
+                return indexedUnique(() => skill);
               }
               if (table === "publisherMembers") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue({
-                      _id: "publisherMembers:stale",
-                      publisherId: "publishers:owner",
-                      userId: "users:stranger",
-                      role: "owner",
-                    }),
-                  })),
-                };
+                return indexedUnique(() => ({
+                  _id: "publisherMembers:stale",
+                  publisherId: "publishers:owner",
+                  userId: "users:stranger",
+                  role: "owner",
+                }));
+              }
+              if (table === "skillSlugAliases") {
+                return indexedTake(() => []);
               }
               throw new Error(`Unexpected query table: ${table}`);
             }),
@@ -935,18 +1295,13 @@ describe("skill artifact moderation", () => {
             }),
             query: vi.fn((table: string) => {
               if (table === "skills") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue(skill),
-                  })),
-                };
+                return indexedUnique(() => skill);
               }
               if (table === "publisherMembers") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue(null),
-                  })),
-                };
+                return indexedUnique(() => null);
+              }
+              if (table === "skillSlugAliases") {
+                return indexedTake(() => []);
               }
               throw new Error(`Unexpected query table: ${table}`);
             }),
@@ -998,23 +1353,15 @@ describe("skill artifact moderation", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "skills") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(skill),
-                })),
-              };
+              return indexedUnique(() => skill);
             }
             if (table === "publisherMembers") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "publisherMembers:member",
-                    publisherId: "publishers:org",
-                    userId: "users:member",
-                    role: "publisher",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "publisherMembers:member",
+                publisherId: "publishers:org",
+                userId: "users:member",
+                role: "publisher",
+              }));
             }
             if (table === "skillAppeals") {
               return {
@@ -1024,6 +1371,9 @@ describe("skill artifact moderation", () => {
                   })),
                 })),
               };
+            }
+            if (table === "skillSlugAliases") {
+              return indexedTake(() => []);
             }
             throw new Error(`Unexpected query table: ${table}`);
           }),
@@ -1140,7 +1490,7 @@ describe("skill artifact moderation", () => {
               return { withIndex: vi.fn(() => ({ collect: vi.fn().mockResolvedValue([]) })) };
             }
             if (table === "globalStats") {
-              return { withIndex: vi.fn(() => ({ unique: vi.fn().mockResolvedValue(null) })) };
+              return indexedUnique(() => null);
             }
             throw new Error(`Unexpected query table: ${table}`);
           }),
@@ -1186,6 +1536,7 @@ describe("skill artifact moderation", () => {
 
   it("can restore a skill while accepting an appeal", async () => {
     const skill = makeSkill({
+      latestVersionId: "skillVersions:1",
       softDeletedAt: 123,
       moderationStatus: "hidden",
       moderationReason: "scanner.llm.suspicious",
@@ -1210,6 +1561,18 @@ describe("skill artifact moderation", () => {
               };
             }
             if (id === "skills:1") return skill;
+            if (id === "skillVersions:1") {
+              return {
+                _id: id,
+                version: "1.0.0",
+                llmAnalysis: {
+                  status: "clean",
+                  verdict: "clean",
+                  summary: "No suspicious behavior found.",
+                  checkedAt: 10,
+                },
+              };
+            }
             return null;
           }),
           patch,
@@ -1222,7 +1585,7 @@ describe("skill artifact moderation", () => {
               return { withIndex: vi.fn(() => ({ collect: vi.fn().mockResolvedValue([]) })) };
             }
             if (table === "globalStats") {
-              return { withIndex: vi.fn(() => ({ unique: vi.fn().mockResolvedValue(null) })) };
+              return indexedUnique(() => null);
             }
             throw new Error(`Unexpected query table: ${table}`);
           }),
@@ -1254,10 +1617,14 @@ describe("skill artifact moderation", () => {
       expect.objectContaining({
         softDeletedAt: undefined,
         moderationStatus: "active",
-        moderationReason: "manual.override.clean",
+        moderationReason: "scanner.llm.clean",
         moderationFlags: undefined,
       }),
     );
+    const restoredSkillPatch = (
+      patch.mock.calls as unknown as Array<[string, Record<string, unknown>]>
+    ).find(([id]) => id === "skills:1")?.[1];
+    expect(restoredSkillPatch).not.toHaveProperty("manualOverride");
     expect(insert).toHaveBeenCalledWith(
       "auditLogs",
       expect.objectContaining({

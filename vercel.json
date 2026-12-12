@@ -1,12 +1,22 @@
 {
+  "buildCommand": "bun run build:vercel",
+  "git": {
+    "deploymentEnabled": {
+      "staging": false
+    }
+  },
   "headers": [
+    {
+      "source": "/.well-known/clawhub-deployment.json",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store" },
+        { "key": "CDN-Cache-Control", "value": "no-store" },
+        { "key": "Vercel-CDN-Cache-Control", "value": "no-store" }
+      ]
+    },
     {
       "source": "/(.*)",
       "headers": [
-        {
-          "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self' https://documentation.openclaw.ai https://docs.openclaw.ai http://localhost:4173 http://127.0.0.1:4173; upgrade-insecure-requests"
-        },
         { "key": "X-Content-Type-Options", "value": "nosniff" },
         { "key": "X-Frame-Options", "value": "DENY" },
         { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
@@ -21,6 +31,21 @@
     }
   ],
   "redirects": [
+    {
+      "source": "/feeds/plugins",
+      "destination": "/v1/feeds/plugins",
+      "statusCode": 308
+    },
+    {
+      "source": "/feeds/skills",
+      "destination": "/v1/feeds/skills",
+      "statusCode": 308
+    },
+    {
+      "source": "/feeds/promotions",
+      "destination": "/v1/feeds/promotions",
+      "statusCode": 308
+    },
     {
       "source": "/",
       "has": [
@@ -44,12 +69,6 @@
       ],
       "destination": "https://cn.clawhub-mirror.com/:path*",
       "statusCode": 302
-    }
-  ],
-  "rewrites": [
-    {
-      "source": "/api/:path*",
-      "destination": "https://wry-manatee-359.convex.site/api/:path*"
     }
   ],
   "images": {

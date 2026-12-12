@@ -1,14 +1,33 @@
-import { paginationOptsValidator } from "convex/server";
+import { stream } from "convex-helpers/server/stream";
+import { paginationOptsValidator, type PaginationOptions } from "convex/server";
 import { ConvexError, v } from "convex/values";
+import { buildPluginDetailHref } from "../src/lib/pluginRoutes";
+import { buildTemplateDetailHref } from "../src/lib/templateRoutes";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import { internalMutation, internalQuery, mutation, query } from "./functions";
-import { assertAdmin, getOptionalActiveAuthUserId, requireUser } from "./lib/access";
+import { action, internalMutation, internalQuery, mutation, query } from "./functions";
+import {
+  assertAdmin,
+  getOptionalActiveAuthUserId,
+  requireActiveUserById,
+  requireUser,
+} from "./lib/access";
+import { GITHUB_ORG_MEMBERSHIP_VERIFICATION_MAX_AGE_MS } from "./lib/githubOrgMemberships";
 import { isOfficialPublisher, toPublicPublisherWithOfficial } from "./lib/officialPublishers";
-import { toPublicPublisher } from "./lib/public";
+import { hasNoPublishedPackageVersions } from "./lib/packageReleaseVisibility";
+import { assertPackageRuntimeIdAvailable } from "./lib/packageRuntimeIdentity";
+import { upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { extractPackageDigestFields } from "./lib/packageSearchDigestProjection";
+import { isPackageBlockedFromPublic } from "./lib/packageSecurity";
+import { toPublicPublisher, toPublicSkill } from "./lib/public";
+import {
+  isHostedSkillPendingPublicReview,
+  resolvePublicBrowseVersionForSkill,
+} from "./lib/publicBrowse";
 import {
   formatReservedPublicOwnerHandleMessage,
+  isReservedOpenClawExtensionHandle,
   isReservedPublicOwnerHandle,
 } from "./lib/publicRouteReservations";
 import {
@@ -16,24 +35,61 @@ import {
   type GitHubSkillCatalogDisplay,
   type GitHubSkillCatalogItem,
   type GitHubSkillCatalogSource,
+  hasRenderableDisplayManifest,
 } from "./lib/publisherCatalogDisplay";
 import {
   canAccessPublisherOwnerScope,
+  assertPublisherHandleAllowed,
   ensurePersonalPublisherForUser,
   getActiveUserByHandleOrPersonalPublisher,
+  getOwnerPublisher,
   getPublisherByHandle,
   getPublisherMembership,
   getPersonalPublisherForUserOrFallback,
   getPersonalPublisherForUser,
+  isPublisherActive,
   isPublisherRoleAllowed,
+  isReservedOpenClawPublisherHandle,
+  PUBLISHER_HANDLE_PATTERN,
+  PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE,
   normalizePublisherHandle,
 } from "./lib/publishers";
-import { isHandleReservedForAnotherUser } from "./lib/reservedHandles";
-import { readCanonicalStat } from "./lib/skillStats";
+import { publisherHasBaseStats } from "./lib/publisherStats";
+import {
+  getLatestActiveReservedHandle,
+  isHandleReservedForAnotherUser,
+} from "./lib/reservedHandles";
+import { isPublicSkillDoc } from "./lib/skillSafety";
+import { syncSkillSearchDigestForSkill } from "./lib/skillSearchDigest";
+import { readCanonicalStat, readPublicDownloads } from "./lib/skillStats";
+import { adjustUserSkillStatsForSkillChange } from "./lib/userSkillStats";
+import schema from "./schema";
 
-const PUBLISHER_HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 const MAX_PUBLIC_PUBLISHER_LIST_LIMIT = 500;
+const LEGACY_PUBLISHER_DOWNLOAD_FALLBACK_LIMIT = MAX_PUBLIC_PUBLISHER_LIST_LIMIT;
+const MAX_PUBLISHER_HANDLE_PREFIX_CANDIDATES = 100;
 const PUBLISHER_LIST_PREVIEW_LIMIT = 3;
+// Directory cards show a few public packages. Read past private rows so a
+// high-download private package cannot take those slots.
+const PUBLISHER_LIST_PREVIEW_SCAN_LIMIT = 50;
+const GITHUB_AUTH_ACCOUNT_RECOVERY_MATCH_LIMIT = 10;
+const PERSONAL_PUBLISHER_RECOVERY_OWNER_MIGRATION_LIMIT = 100;
+const PUBLISHER_IMAGE_UPLOAD_TTL_MS = 15 * 60_000;
+const PUBLISHER_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+const PUBLISHER_IMAGE_CONTENT_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const PUBLISHER_INVITE_TTL_MS = 7 * 24 * 60 * 60_000;
+const MAX_PENDING_PUBLISHER_INVITES = 100;
+// Profile tab counts read one publisher's template digests. The cap keeps that
+// read bounded if a catalog grows far beyond today's largest publisher.
+const PUBLISHER_PROFILE_TEMPLATE_SCAN_LIMIT = 1000;
+const PUBLISHER_OG_AFFILIATION_LIMIT = 5;
+const PUBLISHER_OG_MEMBERSHIP_PAGE_SIZE = 64;
+const PUBLISHER_OG_MEMBERSHIP_SCAN_LIMIT = 512;
+const MAX_HOME_PUBLISHER_SUMMARIES = 10;
+const MAX_HOME_OFFICIAL_CREATOR_SUMMARIES = 16;
+const HOME_OFFICIAL_CREATOR_PAGE_SIZE = 32;
+// Official status is staff-curated. Keep the set bounded so public home/browse reads stay predictable.
+const MAX_OFFICIAL_PUBLISHER_COUNT = 128;
 const publisherRoleValidator = v.union(
   v.literal("owner"),
   v.literal("admin"),
@@ -51,27 +107,39 @@ type PublisherListStats = {
 type PublisherPublishedItem = {
   kind: "skill" | "plugin";
   displayName: string;
+  summary?: string | null;
+  slug?: string;
+  categories?: string[];
+  inferredCategories?: string[];
+  latestVersionId?: Id<"skillVersions">;
+  inferredFromVersionId?: Id<"skillVersions">;
+  installs: number;
+  /** Legacy response field retained while older frontend bundles are cached. */
   downloads: number;
 };
-type PublisherPublishedPreviewItem = PublisherPublishedItem & {
-  installs: number;
-};
+type PublisherPublishedPreviewItem = PublisherPublishedItem;
 
 type PublisherCatalogItem = {
   _id: Id<"skills"> | Id<"packages">;
-  kind: "skill" | "plugin";
+  kind: "skill" | "plugin" | "template";
   slug?: string;
   displayName: string;
   summary: string | null;
-  // Mirrors `skills.icon` for `kind: "skill"` items so the publisher
-  // profile catalog (`/p/<handle>`) can render the same custom glyph that
-  // `SkillCard` and `SkillListItem` show on `/skills` and `/search`.
-  // Always `null` for plugins in Phase 1.
+  topics?: string[];
+  categories?: string[];
+  inferredCategories?: string[];
+  latestVersionId?: Id<"skillVersions">;
+  inferredFromVersionId?: Id<"skillVersions">;
+  /** Hosted bundled icon path; older records may retain legacy icon values. */
   icon: string | null;
   href: string;
+  installs: number;
+  /** Legacy response field retained while older frontend bundles are cached. */
   downloads: number;
   stars: number;
   isOfficial: boolean;
+  ownerOfficial?: boolean;
+  channel?: Doc<"packages">["channel"];
   updatedAt: number;
   sourceBacked?: boolean;
   sourceId?: Id<"githubSkillSources"> | null;
@@ -81,6 +149,7 @@ type PublisherCatalogItem = {
 };
 
 type PublisherCatalogSort = "downloads" | "recent";
+type PublisherCatalogSortArg = PublisherCatalogSort | "installs";
 
 type PublisherListItem = NonNullable<ReturnType<typeof toPublicPublisher>> & {
   stats: PublisherListStats;
@@ -99,7 +168,39 @@ type PublisherListSummary = {
 };
 
 function isPublicPublishedSkill(skill: Doc<"skills">) {
-  return !skill.softDeletedAt && (!skill.moderationStatus || skill.moderationStatus === "active");
+  return isPublicSkillDoc(skill);
+}
+
+async function publicPublishedSkill(ctx: Pick<QueryCtx, "db">, skill: Doc<"skills">) {
+  if (!isPublicPublishedSkill(skill)) return null;
+  if (!isHostedSkillPendingPublicReview(skill)) return skill;
+  // A pending hosted update only appears if the existing browse policy can
+  // resolve an approved release. Never present the pending release or its tags.
+  const version = await resolvePublicBrowseVersionForSkill(ctx, skill);
+  if (!version) return null;
+  return {
+    ...skill,
+    latestVersionId: version._id,
+    tags: Object.fromEntries(Object.entries(skill.tags).filter(([, id]) => id === version._id)),
+  };
+}
+
+async function publicPublishedSkills(ctx: Pick<QueryCtx, "db">, skills: Doc<"skills">[]) {
+  const rows = await Promise.all(skills.map((skill) => publicPublishedSkill(ctx, skill)));
+  return rows.filter((row) => row !== null);
+}
+
+function isPublicPublisherCatalogPackage(
+  pkg: Pick<Doc<"packages">, "channel" | "latestReleaseId" | "latestVersionSummary" | "stats">,
+) {
+  return pkg.channel !== "private" && !hasNoPublishedPackageVersions(pkg);
+}
+
+function withoutPrivatePackages(rows: PublisherPublishedRows): PublisherPublishedRows {
+  return {
+    skills: rows.skills,
+    packages: rows.packages.filter(isPublicPublisherCatalogPackage),
+  };
 }
 
 type PublicPublisherKindFilter = "user" | "org";
@@ -109,11 +210,17 @@ type PublisherListCounts = {
   organizations: number;
 };
 
-function validateHandle(rawHandle: string) {
+function validateHandle(
+  rawHandle: string,
+  options?: { allowReservedOpenClawPublisherHandle?: boolean },
+) {
   const handle = normalizePublisherHandle(rawHandle);
   if (!handle) throw new ConvexError("Handle is required");
   if (!PUBLISHER_HANDLE_PATTERN.test(handle)) {
-    throw new ConvexError("Handle must be lowercase, url-safe, and 2-40 characters");
+    throw new ConvexError(PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE);
+  }
+  if (!options?.allowReservedOpenClawPublisherHandle) {
+    assertPublisherHandleAllowed(handle);
   }
   if (isReservedPublicOwnerHandle(handle)) {
     throw new ConvexError(formatReservedPublicOwnerHandleMessage(handle));
@@ -121,10 +228,83 @@ function validateHandle(rawHandle: string) {
   return handle;
 }
 
+function publisherHandlesMatch(left: string | undefined | null, right: string | undefined | null) {
+  const normalizedLeft = normalizePublisherHandle(left);
+  const normalizedRight = normalizePublisherHandle(right);
+  return Boolean(normalizedLeft && normalizedLeft === normalizedRight);
+}
+
 function assertOrgPublisherMembershipManagement(publisher: Doc<"publishers">) {
   if (publisher.kind !== "org") {
     throw new ConvexError("Personal publishers do not support member management");
   }
+}
+
+async function requireOrgMembershipManager(
+  ctx: Pick<MutationCtx, "db"> | Pick<QueryCtx, "db">,
+  publisherId: Id<"publishers">,
+  actorUserId: Id<"users">,
+) {
+  const publisher = await ctx.db.get(publisherId);
+  if (!publisher || publisher.deletedAt || publisher.deactivatedAt) {
+    throw new ConvexError("Publisher not found");
+  }
+  assertOrgPublisherMembershipManagement(publisher);
+  const membership = await getPublisherMembership(ctx, publisher._id, actorUserId);
+  if (!membership || !isPublisherRoleAllowed(membership.role, ["admin"])) {
+    throw new ConvexError("Forbidden");
+  }
+  return { publisher, membership };
+}
+
+async function hydratePublisherInvite(ctx: Pick<QueryCtx, "db">, invite: Doc<"publisherInvites">) {
+  const [publisher, inviter, targetUser] = await Promise.all([
+    ctx.db.get(invite.publisherId),
+    ctx.db.get(invite.inviterUserId),
+    invite.targetUserId ? ctx.db.get(invite.targetUserId) : Promise.resolve(null),
+  ]);
+  if (!publisher || publisher.deletedAt || publisher.deactivatedAt) return null;
+  return {
+    _id: invite._id,
+    publisher: {
+      _id: publisher._id,
+      handle: publisher.handle,
+      displayName: publisher.displayName,
+      image: publisher.image ?? null,
+    },
+    targetHandle: invite.targetHandle,
+    targetUser: targetUser
+      ? {
+          _id: targetUser._id,
+          handle: targetUser.handle ?? null,
+          displayName: targetUser.displayName ?? targetUser.name ?? null,
+          image: targetUser.image ?? null,
+        }
+      : null,
+    role: invite.role,
+    status: invite.status,
+    createdAt: invite.createdAt,
+    expiresAt: invite.expiresAt,
+    inviter: inviter
+      ? {
+          _id: inviter._id,
+          handle: inviter.handle ?? null,
+          displayName: inviter.displayName ?? inviter.name ?? null,
+          image: inviter.image ?? null,
+        }
+      : null,
+  };
+}
+
+async function publisherInviteMatchesUser(
+  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
+  invite: Doc<"publisherInvites">,
+  user: Doc<"users">,
+) {
+  if (invite.targetUserId) return invite.targetUserId === user._id;
+  if (publisherHandlesMatch(user.handle, invite.targetHandle)) return true;
+  const personalPublisher = await getPersonalPublisherForUser(ctx, user._id);
+  return publisherHandlesMatch(personalPublisher?.handle, invite.targetHandle);
 }
 
 async function getUserByHandle(ctx: Pick<MutationCtx, "db">, handle: string) {
@@ -147,16 +327,6 @@ function clampInt(value: number, min: number, max: number) {
 
 function emptyPublisherListStats(): PublisherListStats {
   return { skills: 0, packages: 0, installs: 0, downloads: 0, stars: 0 };
-}
-
-function hasPublisherStats(publisher: Doc<"publishers">) {
-  return (
-    typeof publisher.publishedSkills === "number" &&
-    typeof publisher.publishedPackages === "number" &&
-    typeof publisher.totalInstalls === "number" &&
-    typeof publisher.totalDownloads === "number" &&
-    typeof publisher.totalStars === "number"
-  );
 }
 
 type PublicPublisherVisibility = {
@@ -216,6 +386,7 @@ type PublisherPublishedRows = {
 async function getPublisherPublishedRows(
   ctx: Pick<QueryCtx, "db">,
   publisherId: Id<"publishers">,
+  options?: { includeUnpublishedPackages?: boolean },
 ): Promise<PublisherPublishedRows> {
   const [skills, packages] = await Promise.all([
     ctx.db
@@ -231,7 +402,12 @@ async function getPublisherPublishedRows(
       )
       .collect(),
   ]);
-  return { skills: skills.filter(isPublicPublishedSkill), packages };
+  return {
+    skills: skills.filter(isPublicPublishedSkill),
+    packages: options?.includeUnpublishedPackages
+      ? packages
+      : packages.filter((pkg) => !hasNoPublishedPackageVersions(pkg)),
+  };
 }
 
 async function getPublisherPublishedPreviewRows(
@@ -241,20 +417,25 @@ async function getPublisherPublishedPreviewRows(
   const [skills, packages] = await Promise.all([
     ctx.db
       .query("skills")
-      .withIndex("by_owner_publisher_active_installs", (q) =>
+      .withIndex("by_owner_publisher_active_downloads", (q) =>
         q.eq("ownerPublisherId", publisherId).eq("softDeletedAt", undefined),
       )
       .order("desc")
       .take(PUBLISHER_LIST_PREVIEW_LIMIT),
     ctx.db
       .query("packages")
-      .withIndex("by_owner_publisher_active_installs", (q) =>
+      .withIndex("by_owner_publisher_active_downloads", (q) =>
         q.eq("ownerPublisherId", publisherId).eq("softDeletedAt", undefined),
       )
       .order("desc")
-      .take(PUBLISHER_LIST_PREVIEW_LIMIT),
+      .take(PUBLISHER_LIST_PREVIEW_SCAN_LIMIT),
   ]);
-  return { skills: skills.filter(isPublicPublishedSkill), packages };
+  return {
+    skills: skills.filter(isPublicPublishedSkill),
+    packages: packages
+      .filter(isPublicPublisherCatalogPackage)
+      .slice(0, PUBLISHER_LIST_PREVIEW_LIMIT),
+  };
 }
 
 function getIndexedPublisherStatsFromRows(rows: PublisherPublishedRows): PublisherListStats {
@@ -263,7 +444,7 @@ function getIndexedPublisherStatsFromRows(rows: PublisherPublishedRows): Publish
   for (const skill of rows.skills) {
     stats.skills += 1;
     stats.installs += readCanonicalStat(skill, "installsAllTime");
-    stats.downloads += readCanonicalStat(skill, "downloads");
+    stats.downloads += readPublicDownloads(skill);
     stats.stars += readCanonicalStat(skill, "stars");
   }
 
@@ -277,47 +458,73 @@ function getIndexedPublisherStatsFromRows(rows: PublisherPublishedRows): Publish
   return stats;
 }
 
-function getPublisherPublishedItems(rows: PublisherPublishedRows): PublisherPublishedItem[] {
+/**
+ * Counts one publisher's templates for the profile tabs. Search digests are
+ * small rows, so the profile does not read every package the publisher owns.
+ * `published` matches what `publishedPackages` already counted; `listed` matches
+ * what the Templates tab can show.
+ */
+async function getPublisherTemplateCounts(
+  ctx: Pick<QueryCtx, "db">,
+  publisher: Pick<Doc<"publishers">, "_id" | "handle">,
+) {
+  const digests = await ctx.db
+    .query("packageSearchDigest")
+    .withIndex("by_active_family_owner_handle", (q) =>
+      q.eq("softDeletedAt", undefined).eq("family", "claw").eq("ownerHandle", publisher.handle),
+    )
+    .take(PUBLISHER_PROFILE_TEMPLATE_SCAN_LIMIT);
+  let published = 0;
+  let listed = 0;
+  for (const digest of digests) {
+    if (digest.ownerPublisherId !== publisher._id) continue;
+    if (!digest.latestVersion && (digest.stats?.versions ?? 0) <= 0) continue;
+    published += 1;
+    if (digest.channel !== "private") listed += 1;
+  }
+  return { published, listed };
+}
+
+function getPublisherPublishedItems(
+  rows: PublisherPublishedRows,
+  limit = PUBLISHER_LIST_PREVIEW_LIMIT,
+): PublisherPublishedItem[] {
   const items: PublisherPublishedPreviewItem[] = [
     ...rows.skills.map((skill) => ({
       kind: "skill" as const,
       displayName: skill.displayName,
-      downloads: readCanonicalStat(skill, "downloads"),
+      summary: skill.summary,
+      slug: skill.slug,
+      categories: skill.categories,
+      inferredCategories: skill.inferredCategories,
+      latestVersionId: skill.latestVersionId,
+      inferredFromVersionId: skill.inferredFromVersionId,
+      downloads: readPublicDownloads(skill),
       installs: readCanonicalStat(skill, "installsAllTime"),
     })),
     ...rows.packages.map((pkg) => ({
       kind: pkg.family === "skill" ? ("skill" as const) : ("plugin" as const),
       displayName: pkg.displayName,
+      categories: pkg.categories,
       downloads: pkg.stats.downloads,
       installs: pkg.stats.installs,
     })),
   ];
   return items
-    .sort(
-      (a, b) =>
-        b.installs - a.installs ||
-        b.downloads - a.downloads ||
-        a.displayName.localeCompare(b.displayName),
-    )
-    .slice(0, 3)
+    .sort((a, b) => b.downloads - a.downloads || a.displayName.localeCompare(b.displayName))
+    .slice(0, limit)
     .map((item) => ({
       kind: item.kind,
       displayName: item.displayName,
+      summary: item.summary,
+      slug: item.slug,
+      categories: item.categories,
+      inferredCategories: item.inferredCategories,
+      latestVersionId: item.latestVersionId,
+      inferredFromVersionId: item.inferredFromVersionId,
+      installs: item.installs,
       downloads: item.downloads,
     }));
-}
-
-function buildPluginDetailHref(name: string) {
-  const trimmed = name.trim();
-  if (!trimmed.startsWith("@")) return `/plugins/${encodeURIComponent(trimmed)}`;
-  const slashIndex = trimmed.indexOf("/");
-  if (slashIndex <= 1 || slashIndex === trimmed.length - 1) {
-    return `/plugins/${encodeURIComponent(trimmed)}`;
-  }
-  const scope = trimmed.slice(1, slashIndex);
-  const packageName = trimmed.slice(slashIndex + 1);
-  if (packageName.includes("/")) return `/plugins/${encodeURIComponent(trimmed)}`;
-  return `/plugins/@${encodeURIComponent(scope)}/${encodeURIComponent(packageName)}`;
 }
 
 function comparePublisherCatalogItems(sort: PublisherCatalogSort) {
@@ -340,6 +547,150 @@ function comparePublisherCatalogItems(sort: PublisherCatalogSort) {
   };
 }
 
+function normalizePublisherCatalogSort(sort?: PublisherCatalogSortArg): PublisherCatalogSort {
+  return sort === "recent" ? "recent" : "downloads";
+}
+
+type PublisherPageCursorMode = "indexed" | "legacy" | "preindex";
+
+function parsePublisherPageCursor(cursor: string | null): {
+  mode: PublisherPageCursorMode | null;
+  cursor: string | null;
+} {
+  if (!cursor) return { mode: null, cursor: null };
+  if (cursor.startsWith("indexed:")) {
+    return { mode: "indexed", cursor: cursor.slice("indexed:".length) };
+  }
+  if (cursor.startsWith("legacy:")) {
+    return { mode: "legacy", cursor: cursor.slice("legacy:".length) };
+  }
+  if (cursor.startsWith("preindex:")) {
+    return { mode: "preindex", cursor: cursor.slice("preindex:".length) };
+  }
+  return { mode: "preindex", cursor };
+}
+
+function encodePublisherPageCursor(mode: PublisherPageCursorMode, cursor: string, isDone: boolean) {
+  return isDone ? "" : `${mode}:${cursor}`;
+}
+
+/**
+ * The client splits an oversized page by sending `splitCursor` back as a start
+ * cursor and as an `endCursor`. Both must round-trip through the same prefix as
+ * `continueCursor`, or the second half restarts from the first row.
+ */
+function encodeIndexedPublisherPage<T extends { continueCursor: string; isDone: boolean }>(
+  result: T & { splitCursor?: string | null },
+) {
+  return {
+    ...result,
+    continueCursor: encodePublisherPageCursor("indexed", result.continueCursor, result.isDone),
+    splitCursor: result.splitCursor ? `indexed:${result.splitCursor}` : result.splitCursor,
+  };
+}
+
+function decodeIndexedPublisherEndCursor(endCursor: string | null | undefined) {
+  if (!endCursor) return undefined;
+  return endCursor.startsWith("indexed:") ? endCursor.slice("indexed:".length) : endCursor;
+}
+
+function paginatePublisherItems<T>(
+  items: T[],
+  paginationOpts: { cursor: string | null; numItems: number },
+  mode: Exclude<PublisherPageCursorMode, "indexed">,
+) {
+  const offset = paginationOpts.cursor ? Number(paginationOpts.cursor) : 0;
+  const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.trunc(offset) : 0;
+  const nextOffset = safeOffset + paginationOpts.numItems;
+  const isDone = nextOffset >= items.length;
+  return {
+    page: items.slice(safeOffset, nextOffset),
+    continueCursor: encodePublisherPageCursor(mode, String(nextOffset), isDone),
+    isDone,
+  };
+}
+
+function comparePublisherIndexOrder<T extends { _creationTime: number; updatedAt: number }>(
+  sort: PublisherCatalogSort,
+  readDownloads: (row: T) => number,
+) {
+  return (a: T, b: T) =>
+    sort === "recent"
+      ? b.updatedAt - a.updatedAt || b._creationTime - a._creationTime
+      : readDownloads(b) - readDownloads(a) ||
+        b.updatedAt - a.updatedAt ||
+        b._creationTime - a._creationTime;
+}
+
+function catalogOfficialFields(
+  explicitlyOfficial: boolean,
+  ownerKind: Doc<"publishers">["kind"] | undefined,
+  ownerOfficial: boolean,
+) {
+  return {
+    isOfficial: explicitlyOfficial || (ownerOfficial && ownerKind === "org"),
+    ...(ownerOfficial ? { ownerOfficial: true } : {}),
+  };
+}
+
+function toPublisherSkillCatalogItem(
+  publisher: Doc<"publishers">,
+  skill: Doc<"skills">,
+  publisherOfficial: boolean,
+): PublisherCatalogItem {
+  return {
+    _id: skill._id,
+    kind: "skill",
+    slug: skill.slug,
+    displayName: skill.displayName,
+    summary: skill.summary ?? null,
+    topics: skill.topics,
+    categories: skill.categories,
+    inferredCategories: skill.inferredCategories,
+    latestVersionId: skill.latestVersionId,
+    inferredFromVersionId: skill.inferredFromVersionId,
+    icon: skill.icon ?? null,
+    href: `/${encodeURIComponent(publisher.handle)}/${encodeURIComponent(skill.slug)}`,
+    installs: readCanonicalStat(skill, "installsAllTime"),
+    downloads: readPublicDownloads(skill),
+    stars: readCanonicalStat(skill, "stars"),
+    ...catalogOfficialFields(Boolean(skill.badges?.official), publisher.kind, publisherOfficial),
+    updatedAt: skill.updatedAt,
+    sourceBacked: skill.installKind === "github",
+    sourceId: skill.githubSourceId ?? null,
+    sourceRepo: null,
+    sourcePath: skill.githubPath ?? null,
+  };
+}
+
+function toPublisherPackageCatalogItem(
+  publisher: Pick<Doc<"publishers">, "handle" | "kind">,
+  pkg: Doc<"packages">,
+  publisherOfficial: boolean,
+): PublisherCatalogItem {
+  const isTemplate = pkg.family === "claw";
+  return {
+    _id: pkg._id,
+    kind: isTemplate ? "template" : "plugin",
+    displayName: pkg.displayName,
+    summary: pkg.summary ?? null,
+    topics: pkg.topics,
+    icon:
+      pkg.channel === "private" || isPackageBlockedFromPublic(pkg.scanStatus)
+        ? null
+        : (pkg.icon ?? null),
+    href:
+      (isTemplate ? buildTemplateDetailHref(pkg.name, publisher.handle) : null) ??
+      buildPluginDetailHref(pkg.name, { ownerHandle: publisher.handle }),
+    installs: pkg.stats.installs,
+    downloads: pkg.stats.downloads,
+    stars: pkg.stats.stars,
+    ...catalogOfficialFields(pkg.isOfficial, publisher.kind, publisherOfficial),
+    channel: pkg.channel,
+    updatedAt: pkg.updatedAt,
+  };
+}
+
 function getPublisherCatalogItems(
   publisher: Doc<"publishers">,
   rows: PublisherPublishedRows,
@@ -347,35 +698,8 @@ function getPublisherCatalogItems(
   sort: PublisherCatalogSort = "downloads",
 ): PublisherCatalogItem[] {
   return [
-    ...rows.skills.map((skill) => ({
-      _id: skill._id,
-      kind: "skill" as const,
-      slug: skill.slug,
-      displayName: skill.displayName,
-      summary: skill.summary ?? null,
-      icon: skill.icon ?? null,
-      href: `/${encodeURIComponent(publisher.handle)}/${encodeURIComponent(skill.slug)}`,
-      downloads: readCanonicalStat(skill, "downloads"),
-      stars: readCanonicalStat(skill, "stars"),
-      isOfficial: publisherOfficial || Boolean(skill.badges?.official),
-      updatedAt: skill.updatedAt,
-      sourceBacked: skill.installKind === "github",
-      sourceId: skill.githubSourceId ?? null,
-      sourceRepo: null,
-      sourcePath: skill.githubPath ?? null,
-    })),
-    ...rows.packages.map((pkg) => ({
-      _id: pkg._id,
-      kind: "plugin" as const,
-      displayName: pkg.displayName,
-      summary: pkg.summary ?? null,
-      icon: null,
-      href: buildPluginDetailHref(pkg.name),
-      downloads: pkg.stats.downloads,
-      stars: pkg.stats.stars,
-      isOfficial: publisherOfficial || pkg.isOfficial,
-      updatedAt: pkg.updatedAt,
-    })),
+    ...rows.skills.map((skill) => toPublisherSkillCatalogItem(publisher, skill, publisherOfficial)),
+    ...rows.packages.map((pkg) => toPublisherPackageCatalogItem(publisher, pkg, publisherOfficial)),
   ].sort(comparePublisherCatalogItems(sort));
 }
 
@@ -399,11 +723,20 @@ function toGitHubSkillCatalogItem(
     slug: item.slug ?? null,
     displayName: item.displayName,
     summary: item.summary,
+    categories: item.categories,
+    inferredCategories: item.inferredCategories,
+    latestVersionId: item.latestVersionId ? String(item.latestVersionId) : undefined,
+    inferredFromVersionId: item.inferredFromVersionId
+      ? String(item.inferredFromVersionId)
+      : undefined,
     icon: item.icon,
     href: item.href,
+    installs: item.installs,
     downloads: item.downloads,
     stars: item.stars,
     isOfficial: item.isOfficial,
+    ownerOfficial: item.ownerOfficial,
+    channel: item.channel,
     updatedAt: item.updatedAt,
     sourceBacked: item.sourceBacked ?? false,
     sourceId,
@@ -419,6 +752,7 @@ async function toPublisherListItem(
   options: {
     forceComputedStats?: boolean;
     includePublishedItems?: boolean;
+    includeAllPublishedItems?: boolean;
     includeAffiliations?: boolean;
     includeStarredCount?: boolean;
     visibility?: PublicPublisherVisibility;
@@ -435,13 +769,20 @@ async function toPublisherListItem(
     return publishedRows;
   };
   const getPreviewRows = async () =>
-    publishedRows ?? (await getPublisherPublishedPreviewRows(ctx, publisher._id));
+    // Full rows stay unfiltered for owner inventory and computed counts.
+    // Public previews must not reuse private names from that cache.
+    publishedRows
+      ? withoutPrivatePackages(publishedRows)
+      : await getPublisherPublishedPreviewRows(ctx, publisher._id);
   const stats =
-    !options.forceComputedStats && hasPublisherStats(publisher)
+    !options.forceComputedStats && publisherHasBaseStats(publisher)
       ? getPublisherDenormalizedStats(publisher)
       : getIndexedPublisherStatsFromRows(await getRows());
   const publishedItems = options.includePublishedItems
-    ? getPublisherPublishedItems(await getPreviewRows())
+    ? getPublisherPublishedItems(
+        await (options.includeAllPublishedItems ? getRows() : getPreviewRows()),
+        options.includeAllPublishedItems ? Number.POSITIVE_INFINITY : PUBLISHER_LIST_PREVIEW_LIMIT,
+      )
     : [];
   const visibleUserId = publisher.kind === "user" ? linkedUser?._id : null;
   const affiliations =
@@ -454,6 +795,7 @@ async function toPublisherListItem(
       : undefined;
   return {
     ...publicPublisher,
+    displayName: resolvePublisherDisplayName(publisher, linkedUser),
     image: publicPublisher.image ?? linkedUser?.image,
     bio: publicPublisher.bio ?? linkedUser?.bio,
     stats,
@@ -461,6 +803,11 @@ async function toPublisherListItem(
     ...(starredCount !== undefined ? { starredCount } : {}),
     ...(affiliations ? { affiliations } : {}),
   };
+}
+
+function withoutPublishedItems(item: PublisherListItem) {
+  const { publishedItems: _publishedItems, ...summary } = item;
+  return summary;
 }
 
 function toPublisherListSummary(publisher: Doc<"publishers">): PublisherListSummary | null {
@@ -482,31 +829,123 @@ async function toVisiblePublisherListSummary(
 ): Promise<PublisherListSummary | null> {
   const visibility = await getPublicPublisherVisibility(ctx, publisher);
   if (!visibility) return null;
+  if (!publisherHasBaseStats(visibility.publisher)) {
+    const item = await toPublisherListItem(ctx, visibility.publisher, {
+      forceComputedStats: true,
+      visibility,
+    });
+    return item ? { publisher: visibility.publisher, item, visibility } : null;
+  }
   const summary = toPublisherListSummary(visibility.publisher);
   if (!summary) return null;
-  return { ...summary, visibility };
+  return {
+    ...summary,
+    item: {
+      ...summary.item,
+      displayName: resolvePublisherDisplayName(visibility.publisher, visibility.linkedUser),
+    },
+    visibility,
+  };
+}
+
+async function toHomePublisherSummary(
+  ctx: Pick<QueryCtx, "db">,
+  publisher: Doc<"publishers"> | null,
+) {
+  if (!publisher || !isPublisherActive(publisher) || !publisherHasBaseStats(publisher)) return null;
+  if (publisher.kind === "user" && !publisher.linkedUserId) return null;
+
+  const visibility = await getPublicPublisherVisibility(ctx, publisher);
+  if (!visibility) return null;
+  const publicPublisher = toPublicPublisher(publisher);
+  if (!publicPublisher) return null;
+
+  return {
+    ...publicPublisher,
+    displayName: resolvePublisherDisplayName(publisher, visibility.linkedUser),
+    image: publicPublisher.image ?? visibility.linkedUser?.image,
+    bio: publicPublisher.bio ?? visibility.linkedUser?.bio,
+    stats: getPublisherDenormalizedStats(publisher),
+  };
 }
 
 function hasPublisherListContent(summary: PublisherListSummary) {
-  if (!hasPublisherStats(summary.publisher)) return true;
   return summary.item.stats.skills + summary.item.stats.packages > 0;
+}
+
+function mergePublisherRows(
+  rankedRows: Doc<"publishers">[],
+  legacyRows: Doc<"publishers">[],
+): Doc<"publishers">[] {
+  const rowsById = new Map<Id<"publishers">, Doc<"publishers">>();
+  for (const row of rankedRows) rowsById.set(row._id, row);
+  for (const row of legacyRows) rowsById.set(row._id, row);
+  return [...rowsById.values()];
+}
+
+async function getActivePublisherRowsByDownloads(
+  ctx: Pick<QueryCtx, "db">,
+  kindFilter?: PublicPublisherKindFilter,
+): Promise<Doc<"publishers">[]> {
+  const rankedRows = kindFilter
+    ? await ctx.db
+        .query("publishers")
+        .withIndex("by_active_kind_total_downloads", (q) =>
+          q.eq("deletedAt", undefined).eq("deactivatedAt", undefined).eq("kind", kindFilter),
+        )
+        .order("desc")
+        .take(MAX_PUBLIC_PUBLISHER_LIST_LIMIT)
+    : await ctx.db
+        .query("publishers")
+        .withIndex("by_active_total_downloads", (q) =>
+          q.eq("deletedAt", undefined).eq("deactivatedAt", undefined),
+        )
+        .order("desc")
+        .take(MAX_PUBLIC_PUBLISHER_LIST_LIMIT);
+
+  const legacyRows = kindFilter
+    ? await ctx.db
+        .query("publishers")
+        .withIndex("by_active_kind_total_installs", (q) =>
+          q.eq("deletedAt", undefined).eq("deactivatedAt", undefined).eq("kind", kindFilter),
+        )
+        .order("desc")
+        .take(LEGACY_PUBLISHER_DOWNLOAD_FALLBACK_LIMIT)
+    : await ctx.db
+        .query("publishers")
+        .withIndex("by_active_total_installs", (q) =>
+          q.eq("deletedAt", undefined).eq("deactivatedAt", undefined),
+        )
+        .order("desc")
+        .take(LEGACY_PUBLISHER_DOWNLOAD_FALLBACK_LIMIT);
+
+  return mergePublisherRows(rankedRows, legacyRows);
+}
+
+function shouldIncludePublisherListSummary(
+  summary: PublisherListSummary,
+  options?: { includeEmptyPublishers?: boolean },
+) {
+  return options?.includeEmptyPublishers || hasPublisherListContent(summary);
 }
 
 async function getVisiblePublisherListSummaries(
   ctx: Pick<QueryCtx, "db">,
   publishers: Doc<"publishers">[],
+  options?: { includeEmptyPublishers?: boolean },
 ) {
   const summaries = await Promise.all(
     publishers.map((publisher) => toVisiblePublisherListSummary(ctx, publisher)),
   );
   return summaries
     .filter((summary): summary is PublisherListSummary => Boolean(summary))
-    .filter(hasPublisherListContent);
+    .filter((summary) => shouldIncludePublisherListSummary(summary, options));
 }
 
 async function hydratePublisherListSummaries(
   ctx: Pick<QueryCtx, "db">,
   summaries: PublisherListSummary[],
+  options?: { includeEmptyPublishers?: boolean },
 ) {
   const items = await Promise.all(
     summaries.map((summary) =>
@@ -518,7 +957,9 @@ async function hydratePublisherListSummaries(
   );
   return items
     .filter((item): item is PublisherListItem => Boolean(item))
-    .filter((item) => item.stats.skills + item.stats.packages > 0);
+    .filter(
+      (item) => options?.includeEmptyPublishers || item.stats.skills + item.stats.packages > 0,
+    );
 }
 
 async function getUserStarredCount(ctx: Pick<QueryCtx, "db">, userId: Id<"users">) {
@@ -569,6 +1010,61 @@ async function getUserPublisherAffiliations(
   );
 }
 
+async function getUserPublisherOgAffiliations(
+  ctx: Pick<QueryCtx, "db">,
+  userId: Id<"users">,
+  currentPublisherId: Id<"publishers">,
+) {
+  const affiliations: Array<{
+    publisher: NonNullable<ReturnType<typeof toPublicPublisher>>;
+    role: Doc<"publisherMembers">["role"];
+  }> = [];
+  let cursor: string | null = null;
+  let scannedMemberships = 0;
+
+  while (
+    affiliations.length < PUBLISHER_OG_AFFILIATION_LIMIT &&
+    scannedMemberships < PUBLISHER_OG_MEMBERSHIP_SCAN_LIMIT
+  ) {
+    const page = await ctx.db
+      .query("publisherMembers")
+      .withIndex("by_user", (q) => q.eq("userId", userId))
+      .paginate({
+        cursor,
+        numItems: Math.min(
+          PUBLISHER_OG_MEMBERSHIP_PAGE_SIZE,
+          PUBLISHER_OG_MEMBERSHIP_SCAN_LIMIT - scannedMemberships,
+        ),
+      });
+    scannedMemberships += page.page.length;
+
+    for (const membership of page.page) {
+      if (affiliations.length >= PUBLISHER_OG_AFFILIATION_LIMIT) break;
+      if (membership.publisherId === currentPublisherId) continue;
+      const publisher = await ctx.db.get(membership.publisherId);
+      if (
+        !publisher ||
+        publisher.kind !== "org" ||
+        publisher.deletedAt ||
+        publisher.deactivatedAt
+      ) {
+        continue;
+      }
+      const publicPublisher = await toPublicPublisherWithOfficial(ctx, publisher);
+      if (!publicPublisher) continue;
+      affiliations.push({
+        publisher: publicPublisher,
+        role: membership.role,
+      });
+    }
+
+    if (page.isDone || page.page.length === 0) break;
+    cursor = page.continueCursor;
+  }
+
+  return affiliations;
+}
+
 async function toPublicPublisherWithLinkedImage(
   ctx: Pick<QueryCtx, "db">,
   publisher: Doc<"publishers"> | null,
@@ -596,6 +1092,69 @@ function matchesPublisherQuery(publisher: PublisherListItem, queryText: string) 
   const haystack =
     `${publisher.displayName} ${publisher.handle} ${publisher.bio ?? ""}`.toLowerCase();
   return haystack.includes(queryText);
+}
+
+function resolvePublisherDisplayName(
+  publisher: Pick<Doc<"publishers">, "kind" | "displayName">,
+  linkedUser: Pick<Doc<"users">, "displayName" | "name"> | null | undefined,
+) {
+  if (publisher.kind !== "user") return publisher.displayName;
+  return linkedUser?.displayName?.trim() || linkedUser?.name?.trim() || publisher.displayName;
+}
+
+function publisherHandlePrefixUpperBound(value: string) {
+  return `${value}\uffff`;
+}
+
+async function queryActivePublishersByHandlePrefix(
+  ctx: Pick<QueryCtx, "db">,
+  kind: PublicPublisherKindFilter,
+  handlePrefix: string,
+) {
+  return await ctx.db
+    .query("publishers")
+    .withIndex("by_active_kind_handle", (q) =>
+      q
+        .eq("deletedAt", undefined)
+        .eq("deactivatedAt", undefined)
+        .eq("kind", kind)
+        .gte("handle", handlePrefix)
+        .lt("handle", publisherHandlePrefixUpperBound(handlePrefix)),
+    )
+    .take(MAX_PUBLISHER_HANDLE_PREFIX_CANDIDATES);
+}
+
+async function collectActivePublisherRowsForListPage(
+  ctx: Pick<QueryCtx, "db">,
+  args: {
+    kindFilter?: PublicPublisherKindFilter;
+    queryText?: string;
+    browseRows?: Doc<"publishers">[];
+  },
+) {
+  const browseRows =
+    args.browseRows ?? (await getActivePublisherRowsByDownloads(ctx, args.kindFilter));
+  const normalizedQuery = args.queryText ? normalizePublisherHandle(args.queryText) : undefined;
+  if (!normalizedQuery) return browseRows;
+
+  const kinds: PublicPublisherKindFilter[] = args.kindFilter ? [args.kindFilter] : ["user", "org"];
+  const [exactMatch, ...prefixMatches] = await Promise.all([
+    getPublisherByHandle(ctx, normalizedQuery),
+    ...kinds.map((kind) => queryActivePublishersByHandlePrefix(ctx, kind, normalizedQuery)),
+  ]);
+  const merged = new Map<Id<"publishers">, Doc<"publishers">>();
+  for (const publisher of browseRows) {
+    merged.set(publisher._id, publisher);
+  }
+  if (exactMatch && isPublisherActive(exactMatch)) {
+    merged.set(exactMatch._id, exactMatch);
+  }
+  for (const rows of prefixMatches) {
+    for (const publisher of rows) {
+      merged.set(publisher._id, publisher);
+    }
+  }
+  return [...merged.values()];
 }
 
 function getPublisherListCounts(items: PublisherListItem[]): PublisherListCounts {
@@ -634,6 +1193,13 @@ async function resolveAvailableUserHandle(
   throw new ConvexError(`Unable to find an available fallback handle for "@${baseHandle}"`);
 }
 
+function deriveLegacyOrgFallbackHandle(orgHandle: string, explicitFallbackHandle?: string) {
+  return (
+    explicitFallbackHandle ??
+    (isReservedOpenClawPublisherHandle(orgHandle) ? "user" : `${orgHandle}-user`)
+  );
+}
+
 async function migrateLegacyPublisherHandleToOrgWithActor(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -643,12 +1209,13 @@ async function migrateLegacyPublisherHandleToOrgWithActor(
     displayName?: string;
   },
 ) {
-  const actor = await ctx.db.get(args.actorUserId);
-  if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+  const actor = await requireActiveUserById(ctx, args.actorUserId);
   assertAdmin(actor);
 
-  const orgHandle = validateHandle(args.handle);
-  const fallbackBase = validateHandle(args.fallbackUserHandle ?? `${orgHandle}-user`);
+  const orgHandle = validateHandle(args.handle, { allowReservedOpenClawPublisherHandle: true });
+  const fallbackBase = validateHandle(
+    deriveLegacyOrgFallbackHandle(orgHandle, args.fallbackUserHandle),
+  );
   const now = Date.now();
 
   const handlePublisher = await getPublisherByHandle(ctx, orgHandle);
@@ -802,11 +1369,10 @@ async function ensureOrgPublisherHandleWithActor(
     memberRole?: "owner" | "admin" | "publisher";
   },
 ) {
-  const actor = await ctx.db.get(args.actorUserId);
-  if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+  const actor = await requireActiveUserById(ctx, args.actorUserId);
   assertAdmin(actor);
 
-  const handle = validateHandle(args.handle);
+  const handle = validateHandle(args.handle, { allowReservedOpenClawPublisherHandle: true });
   const now = Date.now();
   const existingPublisher = await getPublisherByHandle(ctx, handle);
   const existingUser = await getUserByHandle(ctx, handle);
@@ -820,6 +1386,9 @@ async function ensureOrgPublisherHandleWithActor(
     });
 
   if (existingPublisher?.kind === "org") {
+    if (existingPublisher.deletedAt || existingPublisher.deactivatedAt) {
+      throw new ConvexError(`Publisher "@${handle}" was deleted and cannot be updated`);
+    }
     await ctx.db.patch(existingPublisher._id, {
       displayName: args.displayName?.trim() || existingPublisher.displayName,
       trustedPublisher: args.trusted ?? existingPublisher.trustedPublisher,
@@ -864,6 +1433,9 @@ async function ensureOrgPublisherHandleWithActor(
 
   if (!normalizePublisherHandle(args.memberHandle)) {
     throw new ConvexError("memberHandle required when creating org publisher");
+  }
+  if (!existingPublisher && !existingUser && isReservedOpenClawExtensionHandle(handle)) {
+    throw new ConvexError(formatReservedPublicOwnerHandleMessage(handle));
   }
 
   const publisherId = await ctx.db.insert("publishers", {
@@ -955,6 +1527,506 @@ async function ensureOrgPublisherMemberWithActor(
   };
 }
 
+function normalizeGitHubProviderAccountId(providerAccountId: string) {
+  const normalized = providerAccountId.trim();
+  if (!/^\d+$/.test(normalized)) {
+    throw new ConvexError("GitHub provider account id must be numeric");
+  }
+  return normalized;
+}
+
+async function getUniqueUserForGitHubProviderAccountId(
+  ctx: Pick<MutationCtx, "db">,
+  providerAccountId: string,
+) {
+  const accounts = await ctx.db
+    .query("authAccounts")
+    .withIndex("providerAndAccountId", (q) =>
+      q.eq("provider", "github").eq("providerAccountId", providerAccountId),
+    )
+    .take(GITHUB_AUTH_ACCOUNT_RECOVERY_MATCH_LIMIT + 1);
+  if (accounts.length === 0) {
+    throw new ConvexError(`No GitHub auth account found for provider id ${providerAccountId}`);
+  }
+  if (accounts.length > GITHUB_AUTH_ACCOUNT_RECOVERY_MATCH_LIMIT) {
+    throw new ConvexError(
+      `Too many GitHub auth accounts match provider id ${providerAccountId}; manual reconciliation required`,
+    );
+  }
+
+  const userId = accounts[0]?.userId;
+  if (!userId || accounts.some((account) => account.userId !== userId)) {
+    throw new ConvexError(
+      `GitHub provider id ${providerAccountId} maps to multiple ClawHub users; manual reconciliation required`,
+    );
+  }
+
+  return {
+    userId,
+    accountCount: accounts.length,
+  };
+}
+
+async function getPublisherResourceCounts(
+  ctx: Pick<MutationCtx, "db">,
+  publisherId: Id<"publishers">,
+) {
+  const [skills, packages, githubSources] = await Promise.all([
+    ctx.db
+      .query("skills")
+      .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+      .take(1),
+    ctx.db
+      .query("packages")
+      .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+      .take(1),
+    ctx.db
+      .query("githubSkillSources")
+      .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+      .take(1),
+  ]);
+  return {
+    skills: skills.length,
+    packages: packages.length,
+    githubSources: githubSources.length,
+    total: skills.length + packages.length + githubSources.length,
+  };
+}
+
+async function getRecoveryPersonalPublisherForUser(
+  ctx: Pick<MutationCtx, "db">,
+  user: Doc<"users">,
+) {
+  if (user.personalPublisherId) {
+    const publisher = await ctx.db.get(user.personalPublisherId);
+    if (publisher) return publisher;
+  }
+  return await getPersonalPublisherForUser(ctx, user._id);
+}
+
+function getUnexpectedRecoveryOwnerRows(
+  table: "skills" | "skillSlugAliases" | "packages" | "packageInspectorWarnings",
+  rows: Array<{ _id: string; ownerUserId: Id<"users"> }>,
+  previousUserId: Id<"users">,
+  nextUserId: Id<"users">,
+) {
+  return rows
+    .filter((row) => row.ownerUserId !== previousUserId && row.ownerUserId !== nextUserId)
+    .map((row) => ({ table, id: row._id, ownerUserId: row.ownerUserId }));
+}
+
+async function getPersonalPublisherRecoveryOwnerMigrationPlan(
+  ctx: MutationCtx,
+  publisherId: Id<"publishers">,
+  publisherHandle: string,
+  previousUserId: Id<"users">,
+  nextUserId: Id<"users">,
+) {
+  const limit = PERSONAL_PUBLISHER_RECOVERY_OWNER_MIGRATION_LIMIT;
+  const takeLimit = limit + 1;
+  const [skills, skillSlugAliases, packages, packageInspectorWarnings, githubSources] =
+    await Promise.all([
+      ctx.db
+        .query("skills")
+        .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+        .take(takeLimit),
+      ctx.db
+        .query("skillSlugAliases")
+        .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+        .take(takeLimit),
+      ctx.db
+        .query("packages")
+        .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+        .take(takeLimit),
+      ctx.db
+        .query("packageInspectorWarnings")
+        .withIndex("by_owner_publisher_created", (q) => q.eq("ownerPublisherId", publisherId))
+        .take(takeLimit),
+      ctx.db
+        .query("githubSkillSources")
+        .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+        .take(takeLimit),
+    ]);
+  const activeHandleReservation = await getLatestActiveReservedHandle(ctx, publisherHandle);
+  const overflowTables = [
+    skills.length > limit ? "skills" : null,
+    skillSlugAliases.length > limit ? "skillSlugAliases" : null,
+    packages.length > limit ? "packages" : null,
+    packageInspectorWarnings.length > limit ? "packageInspectorWarnings" : null,
+    githubSources.length > limit ? "githubSkillSources" : null,
+  ].filter((table): table is string => table !== null);
+  if (overflowTables.length > 0) {
+    throw new ConvexError(
+      `Publisher has more than ${limit} rows in ${overflowTables.join(", ")}; use a resumable owner migration before recovery`,
+    );
+  }
+
+  const unexpectedOwnerRows = [
+    ...getUnexpectedRecoveryOwnerRows("skills", skills, previousUserId, nextUserId),
+    ...getUnexpectedRecoveryOwnerRows(
+      "skillSlugAliases",
+      skillSlugAliases,
+      previousUserId,
+      nextUserId,
+    ),
+    ...getUnexpectedRecoveryOwnerRows("packages", packages, previousUserId, nextUserId),
+    ...getUnexpectedRecoveryOwnerRows(
+      "packageInspectorWarnings",
+      packageInspectorWarnings,
+      previousUserId,
+      nextUserId,
+    ),
+  ];
+  if (unexpectedOwnerRows.length > 0) {
+    const first = unexpectedOwnerRows[0];
+    throw new ConvexError(
+      `Publisher resource ${first.table}:${first.id} belongs to another user; manual reconciliation required`,
+    );
+  }
+  for (const pkg of packages) {
+    if (pkg.family === "code-plugin" && !pkg.softDeletedAt) {
+      // Relinking a personal publisher merges its claims with the destination's legacy namespace.
+      await assertPackageRuntimeIdAvailable(ctx, {
+        ...pkg,
+        ownerUserId: nextUserId,
+        ownerPublisherId: undefined,
+      });
+    }
+  }
+  if (
+    activeHandleReservation &&
+    activeHandleReservation.rightfulOwnerUserId !== previousUserId &&
+    activeHandleReservation.rightfulOwnerUserId !== nextUserId
+  ) {
+    throw new ConvexError(
+      `Handle reservation ${activeHandleReservation._id} belongs to another user; manual reconciliation required`,
+    );
+  }
+
+  return {
+    limitPerTable: limit,
+    skills: skills.filter((row) => row.ownerUserId === previousUserId),
+    skillSlugAliases: skillSlugAliases.filter((row) => row.ownerUserId === previousUserId),
+    packages: packages.filter((row) => row.ownerUserId === previousUserId),
+    packageInspectorWarnings: packageInspectorWarnings.filter(
+      (row) => row.ownerUserId === previousUserId,
+    ),
+    githubSources,
+    activeHandleReservation:
+      activeHandleReservation?.rightfulOwnerUserId === previousUserId
+        ? activeHandleReservation
+        : null,
+  };
+}
+
+async function applyPersonalPublisherRecoveryOwnerMigration(
+  ctx: Pick<MutationCtx, "db">,
+  plan: Awaited<ReturnType<typeof getPersonalPublisherRecoveryOwnerMigrationPlan>>,
+  nextUserId: Id<"users">,
+  now: number,
+) {
+  for (const skill of plan.skills) {
+    const previousSkill = { ...skill };
+    const nextSkill = { ...skill, ownerUserId: nextUserId, updatedAt: now };
+    await ctx.db.patch(skill._id, { ownerUserId: nextUserId, updatedAt: now });
+    await adjustUserSkillStatsForSkillChange(ctx, previousSkill, nextSkill);
+    await syncSkillSearchDigestForSkill(ctx, nextSkill);
+  }
+  for (const alias of plan.skillSlugAliases) {
+    await ctx.db.patch(alias._id, { ownerUserId: nextUserId, updatedAt: now });
+  }
+  for (const pkg of plan.packages) {
+    const nextPackage = { ...pkg, ownerUserId: nextUserId, updatedAt: now };
+    await ctx.db.patch(pkg._id, { ownerUserId: nextUserId, updatedAt: now });
+    const owner = await getOwnerPublisher(ctx, {
+      ownerPublisherId: nextPackage.ownerPublisherId,
+      ownerUserId: nextPackage.ownerUserId,
+    });
+    await upsertPackageSearchDigest(ctx, {
+      ...extractPackageDigestFields(nextPackage),
+      ownerHandle: owner?.handle ?? "",
+      ownerKind: owner?.kind,
+    });
+  }
+  for (const warning of plan.packageInspectorWarnings) {
+    await ctx.db.patch(warning._id, { ownerUserId: nextUserId });
+  }
+  if (plan.activeHandleReservation) {
+    await ctx.db.patch(plan.activeHandleReservation._id, {
+      rightfulOwnerUserId: nextUserId,
+      updatedAt: now,
+    });
+  }
+}
+
+export const recoverPersonalPublisherInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    publisherHandle: v.string(),
+    previousGitHubProviderAccountId: v.string(),
+    nextGitHubProviderAccountId: v.string(),
+    nextUserHandle: v.optional(v.string()),
+    retiredUserHandle: v.optional(v.string()),
+    reason: v.string(),
+    confirmIdentityVerified: v.boolean(),
+    dryRun: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args) => {
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
+    assertAdmin(actor);
+
+    const publisherHandle = validateHandle(args.publisherHandle);
+    const previousGitHubProviderAccountId = normalizeGitHubProviderAccountId(
+      args.previousGitHubProviderAccountId,
+    );
+    const nextGitHubProviderAccountId = normalizeGitHubProviderAccountId(
+      args.nextGitHubProviderAccountId,
+    );
+    if (previousGitHubProviderAccountId === nextGitHubProviderAccountId) {
+      throw new ConvexError("Previous and next GitHub provider ids must differ");
+    }
+
+    const reason = args.reason.trim();
+    if (!reason) throw new ConvexError("Reason required");
+    if (reason.length > 500) throw new ConvexError("Reason too long (max 500 chars)");
+
+    const dryRun = args.dryRun !== false;
+    if (!dryRun && !args.confirmIdentityVerified) {
+      throw new ConvexError("Identity verification confirmation required before applying recovery");
+    }
+
+    const publisher = await getPublisherByHandle(ctx, publisherHandle);
+    if (!publisher || publisher.deletedAt || publisher.deactivatedAt) {
+      throw new ConvexError(`Publisher "@${publisherHandle}" not found`);
+    }
+    if (publisher.kind !== "user") {
+      throw new ConvexError("Only personal publishers can be recovered through this operation");
+    }
+
+    const previousLookup = await getUniqueUserForGitHubProviderAccountId(
+      ctx,
+      previousGitHubProviderAccountId,
+    );
+    const nextLookup = await getUniqueUserForGitHubProviderAccountId(
+      ctx,
+      nextGitHubProviderAccountId,
+    );
+    if (previousLookup.userId === nextLookup.userId) {
+      throw new ConvexError("Previous and next GitHub provider ids resolve to the same user");
+    }
+
+    const previousUser = await ctx.db.get(previousLookup.userId);
+    const nextUser = await ctx.db.get(nextLookup.userId);
+    if (!previousUser || previousUser.deletedAt || previousUser.deactivatedAt) {
+      throw new ConvexError("Previous user must exist and be active before publisher recovery");
+    }
+    if (!nextUser || nextUser.deletedAt || nextUser.deactivatedAt) {
+      throw new ConvexError("Next user must exist and be active before publisher recovery");
+    }
+
+    const expectedNextHandle = normalizePublisherHandle(args.nextUserHandle);
+    if (expectedNextHandle && !publisherHandlesMatch(nextUser.handle, expectedNextHandle)) {
+      throw new ConvexError(`Next GitHub provider id does not belong to @${expectedNextHandle}`);
+    }
+
+    const publisherOwnedByPrevious = publisher.linkedUserId
+      ? publisher.linkedUserId === previousUser._id
+      : previousUser.personalPublisherId === publisher._id;
+    if (!publisherOwnedByPrevious) {
+      throw new ConvexError(
+        `Publisher "@${publisherHandle}" is not currently linked to the previous GitHub principal`,
+      );
+    }
+
+    const userAtRecoveredHandle = await getUserByHandle(ctx, publisher.handle);
+    if (
+      userAtRecoveredHandle &&
+      userAtRecoveredHandle._id !== previousUser._id &&
+      userAtRecoveredHandle._id !== nextUser._id
+    ) {
+      throw new ConvexError(`User handle "@${publisher.handle}" is claimed by another user`);
+    }
+
+    const nextPersonalPublisher = await getRecoveryPersonalPublisherForUser(ctx, nextUser);
+    const retiredPersonalPublisher =
+      nextPersonalPublisher &&
+      nextPersonalPublisher._id !== publisher._id &&
+      isPublisherActive(nextPersonalPublisher)
+        ? nextPersonalPublisher
+        : null;
+    const retiredPersonalPublisherCounts = retiredPersonalPublisher
+      ? await getPublisherResourceCounts(ctx, retiredPersonalPublisher._id)
+      : null;
+    if (retiredPersonalPublisherCounts && retiredPersonalPublisherCounts.total > 0) {
+      throw new ConvexError(
+        `Destination user has resources under @${retiredPersonalPublisher?.handle}; transfer or remove them before recovery`,
+      );
+    }
+    const resourceOwnerMigrationPlan = await getPersonalPublisherRecoveryOwnerMigrationPlan(
+      ctx,
+      publisher._id,
+      publisher.handle,
+      previousUser._id,
+      nextUser._id,
+    );
+    const resourceOwnerMigration = {
+      limitPerTable: resourceOwnerMigrationPlan.limitPerTable,
+      skills: resourceOwnerMigrationPlan.skills.length,
+      skillSlugAliases: resourceOwnerMigrationPlan.skillSlugAliases.length,
+      packages: resourceOwnerMigrationPlan.packages.length,
+      packageInspectorWarnings: resourceOwnerMigrationPlan.packageInspectorWarnings.length,
+      githubSourcesChecked: resourceOwnerMigrationPlan.githubSources.length,
+      handleReservations: resourceOwnerMigrationPlan.activeHandleReservation ? 1 : 0,
+    };
+
+    const retiredHandleBase =
+      normalizePublisherHandle(args.retiredUserHandle) ?? `${publisher.handle}-recovered`;
+    const previousUserHasRecoveredHandle = publisherHandlesMatch(
+      previousUser.handle,
+      publisher.handle,
+    );
+    const previousUserRetiredHandle = previousUserHasRecoveredHandle
+      ? await resolveAvailableUserHandle(ctx, retiredHandleBase, previousUser._id)
+      : undefined;
+    const nextPreviousUserHandle = previousUserHasRecoveredHandle
+      ? previousUserRetiredHandle
+      : (previousUser.handle ?? null);
+    const previousUserNeedsPatch =
+      previousUser.personalPublisherId === publisher._id || previousUserHasRecoveredHandle;
+    const nextUserPreviousHandle = nextUser.handle ?? null;
+
+    if (!dryRun) {
+      const now = Date.now();
+      if (retiredPersonalPublisher) {
+        await ctx.db.patch(retiredPersonalPublisher._id, {
+          linkedUserId: undefined,
+          deactivatedAt: retiredPersonalPublisher.deactivatedAt ?? now,
+          updatedAt: now,
+        });
+      }
+
+      if (previousUserNeedsPatch) {
+        await ctx.db.patch(previousUser._id, {
+          ...(previousUserRetiredHandle ? { handle: previousUserRetiredHandle } : {}),
+          ...(previousUser.personalPublisherId === publisher._id
+            ? { personalPublisherId: undefined }
+            : {}),
+          updatedAt: now,
+        });
+      }
+
+      await ctx.db.patch(nextUser._id, {
+        handle: publisher.handle,
+        personalPublisherId: publisher._id,
+        updatedAt: now,
+      });
+      await ctx.db.patch(publisher._id, {
+        linkedUserId: nextUser._id,
+        updatedAt: now,
+      });
+      await applyPersonalPublisherRecoveryOwnerMigration(
+        ctx,
+        resourceOwnerMigrationPlan,
+        nextUser._id,
+        now,
+      );
+
+      const members = await ctx.db
+        .query("publisherMembers")
+        .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))
+        .take(101);
+      if (members.length > 100) {
+        throw new ConvexError(
+          "Too many personal publisher members; manual reconciliation required",
+        );
+      }
+
+      let ensuredNextOwner = false;
+      for (const member of members) {
+        if (member.userId === nextUser._id) {
+          ensuredNextOwner = true;
+          if (member.role !== "owner") {
+            await ctx.db.patch(member._id, { role: "owner", updatedAt: now });
+          }
+        } else {
+          await ctx.db.delete(member._id);
+        }
+      }
+      if (!ensuredNextOwner) {
+        await ctx.db.insert("publisherMembers", {
+          publisherId: publisher._id,
+          userId: nextUser._id,
+          role: "owner",
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+
+      await ctx.db.insert("auditLogs", {
+        actorUserId: actor._id,
+        action: "publisher.personal.recover",
+        targetType: "publisher",
+        targetId: publisher._id,
+        metadata: {
+          handle: publisher.handle,
+          previousUserId: previousUser._id,
+          nextUserId: nextUser._id,
+          previousGitHubProviderAccountId,
+          nextGitHubProviderAccountId,
+          reason,
+          identityVerified: args.confirmIdentityVerified,
+          previousUserPreviousHandle: previousUser.handle ?? null,
+          previousUserNextHandle: nextPreviousUserHandle,
+          nextUserPreviousHandle,
+          nextUserNextHandle: publisher.handle,
+          resourceOwnerMigration,
+          retiredPersonalPublisher: retiredPersonalPublisher
+            ? {
+                publisherId: retiredPersonalPublisher._id,
+                handle: retiredPersonalPublisher.handle,
+              }
+            : null,
+        },
+        createdAt: now,
+      });
+    }
+
+    return {
+      ok: true as const,
+      dryRun,
+      recovered: !dryRun,
+      publisherId: publisher._id,
+      handle: publisher.handle,
+      previousUser: {
+        userId: previousUser._id,
+        handle: previousUser.handle ?? null,
+        nextHandle: nextPreviousUserHandle,
+        githubProviderAccountId: previousGitHubProviderAccountId,
+        authAccountCount: previousLookup.accountCount,
+      },
+      nextUser: {
+        userId: nextUser._id,
+        handle: nextUser.handle ?? null,
+        nextHandle: publisher.handle,
+        githubProviderAccountId: nextGitHubProviderAccountId,
+        authAccountCount: nextLookup.accountCount,
+      },
+      retiredPersonalPublisher: retiredPersonalPublisher
+        ? {
+            publisherId: retiredPersonalPublisher._id,
+            handle: retiredPersonalPublisher.handle,
+            skills: retiredPersonalPublisherCounts?.skills ?? 0,
+            packages: retiredPersonalPublisherCounts?.packages ?? 0,
+            githubSources: retiredPersonalPublisherCounts?.githubSources ?? 0,
+          }
+        : null,
+      resourceOwnerMigration,
+      identityVerified: args.confirmIdentityVerified,
+      reason,
+    };
+  },
+});
+
 async function createOrgPublisherForUser(
   ctx: MutationCtx,
   args: {
@@ -964,8 +2036,7 @@ async function createOrgPublisherForUser(
     bio?: string;
   },
 ) {
-  const actor = await ctx.db.get(args.actorUserId);
-  if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+  await requireActiveUserById(ctx, args.actorUserId);
 
   const handle = validateHandle(args.handle);
   const existingPublisher = await getPublisherByHandle(ctx, handle);
@@ -981,6 +2052,9 @@ async function createOrgPublisherForUser(
   }
   if (await isHandleReservedForAnotherUser(ctx, handle, args.actorUserId)) {
     throw new ConvexError(`Handle "@${handle}" is reserved for another user`);
+  }
+  if (isReservedOpenClawExtensionHandle(handle)) {
+    throw new ConvexError(formatReservedPublicOwnerHandleMessage(handle));
   }
 
   const now = Date.now();
@@ -1020,6 +2094,77 @@ async function createOrgPublisherForUser(
   };
 }
 
+async function inspectPublisherHardDeleteRows(ctx: MutationCtx, publisherId: Id<"publishers">) {
+  const sources = await ctx.db
+    .query("githubSkillSources")
+    .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", publisherId))
+    .collect();
+  let sourceContents = 0;
+  for (const source of sources) {
+    const contents = await ctx.db
+      .query("githubSkillContents")
+      .withIndex("by_github_source", (q) => q.eq("githubSourceId", source._id))
+      .collect();
+    sourceContents += contents.length;
+  }
+
+  const members = await ctx.db
+    .query("publisherMembers")
+    .withIndex("by_publisher", (q) => q.eq("publisherId", publisherId))
+    .collect();
+
+  const invites = (
+    await Promise.all(
+      (["pending", "accepted", "declined", "revoked"] as const).map((status) =>
+        ctx.db
+          .query("publisherInvites")
+          .withIndex("by_publisher_status_expires", (q) =>
+            q.eq("publisherId", publisherId).eq("status", status),
+          )
+          .collect(),
+      ),
+    )
+  ).flat();
+
+  const official = await ctx.db
+    .query("officialPublishers")
+    .withIndex("by_publisher", (q) => q.eq("publisherId", publisherId))
+    .unique();
+
+  return { sources, sourceContents, members, invites, official };
+}
+
+async function hardDeletePublisherRows(ctx: MutationCtx, publisherId: Id<"publishers">) {
+  const preview = await inspectPublisherHardDeleteRows(ctx, publisherId);
+
+  for (const source of preview.sources) {
+    const contents = await ctx.db
+      .query("githubSkillContents")
+      .withIndex("by_github_source", (q) => q.eq("githubSourceId", source._id))
+      .collect();
+    for (const content of contents) await ctx.db.delete(content._id);
+    await ctx.scheduler.runAfter(0, internal.githubSkillSources.cleanupDeletedSourceScansInternal, {
+      sourceId: source._id,
+    });
+    await ctx.db.delete(source._id);
+  }
+
+  for (const member of preview.members) await ctx.db.delete(member._id);
+  for (const invite of preview.invites) await ctx.db.delete(invite._id);
+
+  if (preview.official) await ctx.db.delete(preview.official._id);
+
+  await ctx.db.delete(publisherId);
+
+  return {
+    sources: preview.sources.length,
+    sourceContents: preview.sourceContents,
+    members: preview.members.length,
+    invites: preview.invites.length,
+    official: Boolean(preview.official),
+  };
+}
+
 async function deleteOrgPublisherForOwner(
   ctx: MutationCtx,
   args: {
@@ -1029,8 +2174,7 @@ async function deleteOrgPublisherForOwner(
     source: "settings" | "account.delete";
   },
 ) {
-  const actor = await ctx.db.get(args.actorUserId);
-  if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+  await requireActiveUserById(ctx, args.actorUserId);
 
   const publisher = await ctx.db.get(args.publisherId);
   if (!publisher || publisher.kind !== "org" || publisher.deletedAt || publisher.deactivatedAt) {
@@ -1082,6 +2226,7 @@ async function deleteOrgPublisherForOwner(
     },
     createdAt: args.deletedAt,
   });
+  const deletedPublisherRows = await hardDeletePublisherRows(ctx, publisher._id);
 
   return {
     ok: true as const,
@@ -1091,6 +2236,7 @@ async function deleteOrgPublisherForOwner(
     deletedPackages: packagesResult.deletedCount ?? 0,
     revokedPackageTokens: packagesResult.revokedTokenCount ?? 0,
     scheduled: Boolean(skillsResult.scheduled) || Boolean(packagesResult.scheduled),
+    deletedPublisherRows,
   };
 }
 
@@ -1152,8 +2298,7 @@ export const resolvePublishTargetForUserInternal = internalMutation({
     ),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     const minimumRole = args.minimumRole ?? "publisher";
     const requestedHandle = normalizePublisherHandle(args.ownerHandle);
     const personal = await ensurePersonalPublisherForUser(ctx, actor, {
@@ -1214,12 +2359,13 @@ export const resolvePublishTargetForUserInternal = internalMutation({
 });
 
 export const listMine = query({
-  args: {},
-  handler: async (ctx) => {
+  args: { includePublishedItems: v.optional(v.boolean()) },
+  handler: async (ctx, args) => {
     const userId = await getOptionalActiveAuthUserId(ctx);
     if (!userId) return [];
     const user = await ctx.db.get(userId);
     if (!user || user.deletedAt || user.deactivatedAt) return [];
+    const includePublishedItems = args.includePublishedItems !== false;
     const memberships = await ctx.db
       .query("publisherMembers")
       .withIndex("by_user", (q) => q.eq("userId", userId))
@@ -1233,36 +2379,135 @@ export const listMine = query({
             !publisher.linkedUserId && user.personalPublisherId === publisher._id;
           if (!isLinkedPersonal && !isLegacyPersonal) return null;
         }
-        const publicPublisher = await toPublicPublisherWithOfficial(ctx, publisher);
+        const publicPublisher = publisher
+          ? await toPublisherListItem(ctx, publisher, {
+              includePublishedItems,
+              includeAllPublishedItems: includePublishedItems,
+            })
+          : null;
         if (!publicPublisher) return null;
         return {
-          publisher: publicPublisher,
+          publisher: {
+            ...(includePublishedItems ? publicPublisher : withoutPublishedItems(publicPublisher)),
+            imageStorageId: publisher?.imageStorageId,
+            githubOrgId: publisher?.githubOrgId,
+          },
           role: publisher?.kind === "user" ? "owner" : membership.role,
         };
       }),
     );
     const visiblePublishers = publishers.filter(
-      (
-        item,
-      ): item is {
-        publisher: NonNullable<ReturnType<typeof toPublicPublisher>>;
-        role: Doc<"publisherMembers">["role"];
-      } => Boolean(item),
+      (item): item is NonNullable<(typeof publishers)[number]> => Boolean(item),
     );
-    const personalPublisher = await toPublicPublisherWithOfficial(
-      ctx,
-      await getPersonalPublisherForUserOrFallback(ctx, user),
-    );
+    const personalPublisherDoc = await getPersonalPublisherForUserOrFallback(ctx, user);
+    const personalPublisher = personalPublisherDoc
+      ? await toPublisherListItem(ctx, personalPublisherDoc, {
+          includePublishedItems,
+          includeAllPublishedItems: includePublishedItems,
+        })
+      : null;
     if (
       personalPublisher &&
       !visiblePublishers.some((entry) => entry.publisher._id === personalPublisher._id)
     ) {
       visiblePublishers.unshift({
-        publisher: personalPublisher,
+        publisher: {
+          ...(includePublishedItems ? personalPublisher : withoutPublishedItems(personalPublisher)),
+          imageStorageId: personalPublisherDoc?.imageStorageId,
+          githubOrgId: personalPublisherDoc?.githubOrgId,
+        },
         role: "owner",
       });
     }
     return visiblePublishers;
+  },
+});
+
+async function toPublisherDeletionInventory(
+  ctx: Pick<QueryCtx, "db">,
+  publisher: Doc<"publishers">,
+) {
+  if (!(await getPublicPublisherVisibility(ctx, publisher))) return null;
+  const rows = await getPublisherPublishedRows(ctx, publisher._id, {
+    includeUnpublishedPackages: true,
+  });
+  const stats = getIndexedPublisherStatsFromRows(rows);
+  return {
+    handle: publisher.handle,
+    stats: { skills: stats.skills, packages: stats.packages },
+    publishedItems: getPublisherPublishedItems(rows, Number.POSITIVE_INFINITY),
+  };
+}
+
+export const getDeletionInventory = query({
+  args: { publisherId: v.optional(v.id("publishers")) },
+  handler: async (ctx, args) => {
+    const userId = await getOptionalActiveAuthUserId(ctx);
+    if (!userId) return [];
+    const user = await ctx.db.get(userId);
+    if (!user || user.deletedAt || user.deactivatedAt) return [];
+
+    if (args.publisherId) {
+      const publisher = await ctx.db.get(args.publisherId);
+      if (!publisher || publisher.kind !== "org") throw new ConvexError("Publisher not found");
+      const membership = await getPublisherMembership(ctx, publisher._id, userId);
+      if (!membership || membership.role !== "owner") throw new ConvexError("Forbidden");
+      const inventory = await toPublisherDeletionInventory(ctx, publisher);
+      return inventory ? [inventory] : [];
+    }
+
+    const memberships = await ctx.db
+      .query("publisherMembers")
+      .withIndex("by_user", (q) => q.eq("userId", userId))
+      .collect();
+    const publishersById = new Map<Id<"publishers">, Doc<"publishers">>();
+    const personalPublisher = await getPersonalPublisherForUserOrFallback(ctx, user);
+    if (personalPublisher) publishersById.set(personalPublisher._id, personalPublisher);
+    for (const membership of memberships) {
+      if (membership.role !== "owner") continue;
+      const publisher = await ctx.db.get(membership.publisherId);
+      if (publisher?.kind === "org" && !publisher.deletedAt && !publisher.deactivatedAt) {
+        publishersById.set(publisher._id, publisher);
+      }
+    }
+
+    const inventories = await Promise.all(
+      [...publishersById.values()].map((publisher) => toPublisherDeletionInventory(ctx, publisher)),
+    );
+    return inventories.filter((inventory): inventory is NonNullable<(typeof inventories)[number]> =>
+      Boolean(inventory),
+    );
+  },
+});
+
+export const getMyProfileHandle = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await getOptionalActiveAuthUserId(ctx);
+    if (!userId) return null;
+    const user = await ctx.db.get(userId);
+    if (!user || user.deletedAt || user.deactivatedAt) return null;
+
+    const getVisiblePersonalPublisher = async (
+      publisher: Doc<"publishers"> | null,
+    ): Promise<Doc<"publishers"> | null> => {
+      const isPersonalPublisher =
+        publisher?.kind === "user" &&
+        (publisher.linkedUserId === userId ||
+          (!publisher.linkedUserId && user.personalPublisherId === publisher._id));
+      if (!isPersonalPublisher) return null;
+
+      const visible = await getPublicPublisherVisibility(ctx, publisher);
+      return visible?.linkedUser?._id === userId ? publisher : null;
+    };
+
+    let publisher = await getVisiblePersonalPublisher(
+      user.personalPublisherId ? await ctx.db.get(user.personalPublisherId) : null,
+    );
+    if (!publisher) {
+      publisher = await getVisiblePersonalPublisher(await getPersonalPublisherForUser(ctx, userId));
+    }
+    return publisher?.handle ?? null;
   },
 });
 
@@ -1277,19 +2522,146 @@ export const getProfileByHandle = query({
   handler: async (ctx, args) => {
     const publisher = await getPublisherByHandle(ctx, args.handle);
     if (!publisher || publisher.deletedAt || publisher.deactivatedAt) return null;
-    return await toPublisherListItem(ctx, publisher, {
-      forceComputedStats: true,
+    const item = await toPublisherListItem(ctx, publisher, {
       includeAffiliations: true,
-      includePublishedItems: true,
-      includeStarredCount: true,
     });
+    if (!item) return null;
+    const templates = await getPublisherTemplateCounts(ctx, publisher);
+    const summary = withoutPublishedItems(item);
+    return {
+      ...summary,
+      stats: {
+        ...summary.stats,
+        // `packages` keeps counting every package family for existing readers.
+        plugins: Math.max(0, summary.stats.packages - templates.published),
+        templates: templates.listed,
+      },
+    };
+  },
+});
+
+export const getHomePublisherSummaries = query({
+  args: { handles: v.array(v.string()) },
+  handler: async (ctx, args) => {
+    if (args.handles.length > MAX_HOME_PUBLISHER_SUMMARIES) {
+      throw new ConvexError(`Expected at most ${MAX_HOME_PUBLISHER_SUMMARIES} publisher handles`);
+    }
+
+    const handles = [
+      ...new Set(
+        args.handles
+          .map((handle) => normalizePublisherHandle(handle))
+          .filter((handle): handle is string => Boolean(handle)),
+      ),
+    ];
+    const summaries = await Promise.all(
+      handles.map(async (handle) =>
+        toHomePublisherSummary(ctx, await getPublisherByHandle(ctx, handle)),
+      ),
+    );
+    return summaries.filter((summary): summary is NonNullable<typeof summary> => Boolean(summary));
+  },
+});
+
+export const getHomeOfficialCreatorSummariesPageInternal = internalQuery({
+  args: { cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, args) => {
+    const page = await ctx.db
+      .query("officialPublishers")
+      .withIndex("by_created", (q) => q)
+      .paginate({ cursor: args.cursor, numItems: HOME_OFFICIAL_CREATOR_PAGE_SIZE });
+    const summaries = (
+      await Promise.all(
+        page.page.map(async (row) =>
+          toHomePublisherSummary(ctx, await ctx.db.get(row.publisherId)),
+        ),
+      )
+    ).filter(
+      (summary): summary is NonNullable<Awaited<ReturnType<typeof toHomePublisherSummary>>> =>
+        Boolean(
+          summary && summary.kind === "org" && summary.stats.skills + summary.stats.packages > 0,
+        ),
+    );
+
+    return {
+      summaries,
+      continueCursor: page.continueCursor,
+      isDone: page.isDone,
+    };
+  },
+});
+
+export const getHomeOfficialCreatorSummaries: ReturnType<typeof action> = action({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const limit = clampInt(
+      args.limit ?? MAX_HOME_OFFICIAL_CREATOR_SUMMARIES,
+      1,
+      MAX_HOME_OFFICIAL_CREATOR_SUMMARIES,
+    );
+    const summaries: Array<NonNullable<Awaited<ReturnType<typeof toHomePublisherSummary>>>> = [];
+    let cursor: string | null = null;
+    let scanned = 0;
+
+    while (scanned < MAX_OFFICIAL_PUBLISHER_COUNT) {
+      const page: {
+        summaries: Array<NonNullable<Awaited<ReturnType<typeof toHomePublisherSummary>>>>;
+        continueCursor: string;
+        isDone: boolean;
+      } = await ctx.runQuery(internal.publishers.getHomeOfficialCreatorSummariesPageInternal, {
+        cursor,
+      });
+      summaries.push(...page.summaries);
+      scanned += HOME_OFFICIAL_CREATOR_PAGE_SIZE;
+      if (page.isDone || page.continueCursor === cursor) break;
+      if (scanned >= MAX_OFFICIAL_PUBLISHER_COUNT) {
+        throw new ConvexError("Official publisher limit exceeded");
+      }
+      cursor = page.continueCursor;
+    }
+
+    return summaries
+      .sort(
+        (left, right) =>
+          right.stats.installs - left.stats.installs || left.handle.localeCompare(right.handle),
+      )
+      .slice(0, limit);
+  },
+});
+
+export const getOgMetaByHandle = query({
+  args: { handle: v.string() },
+  handler: async (ctx, args) => {
+    const visibility = await getPublicPublisherVisibility(
+      ctx,
+      await getPublisherByHandle(ctx, args.handle),
+    );
+    if (!visibility) return null;
+    const publicPublisher = await toPublicPublisherWithOfficial(ctx, visibility.publisher);
+    if (!publicPublisher) return null;
+    const visibleUserId = visibility.publisher.kind === "user" ? visibility.linkedUser?._id : null;
+    const stats = publisherHasBaseStats(visibility.publisher)
+      ? getPublisherDenormalizedStats(visibility.publisher)
+      : getIndexedPublisherStatsFromRows(
+          withoutPrivatePackages(await getPublisherPublishedRows(ctx, visibility.publisher._id)),
+        );
+    return {
+      ...publicPublisher,
+      displayName: resolvePublisherDisplayName(visibility.publisher, visibility.linkedUser),
+      image: publicPublisher.image ?? visibility.linkedUser?.image,
+      bio: publicPublisher.bio ?? visibility.linkedUser?.bio,
+      stats,
+      affiliations: visibleUserId
+        ? await getUserPublisherOgAffiliations(ctx, visibleUserId, visibility.publisher._id)
+        : [],
+    };
   },
 });
 
 export const listStarredPage = query({
   args: {
     handle: v.string(),
-    sort: v.optional(v.union(v.literal("downloads"), v.literal("recent"))),
+    sort: v.optional(v.union(v.literal("installs"), v.literal("recent"), v.literal("downloads"))),
     paginationOpts: paginationOptsValidator,
   },
   handler: async (ctx, args) => {
@@ -1313,7 +2685,7 @@ export const listStarredPage = query({
       await Promise.all(
         starRows.map(async (star): Promise<PublisherCatalogItem | null> => {
           const skill = await ctx.db.get(star.skillId);
-          if (!skill || skill.softDeletedAt) return null;
+          if (!skill || !isPublicPublishedSkill(skill)) return null;
           const ownerPublisher = skill.ownerPublisherId
             ? await ctx.db.get(skill.ownerPublisherId)
             : null;
@@ -1327,18 +2699,27 @@ export const listStarredPage = query({
             kind: "skill" as const,
             displayName: skill.displayName,
             summary: skill.summary ?? null,
+            categories: skill.categories,
+            inferredCategories: skill.inferredCategories,
+            latestVersionId: skill.latestVersionId,
+            inferredFromVersionId: skill.inferredFromVersionId,
             icon: skill.icon ?? null,
             href: `/${encodeURIComponent(ownerHandle)}/${encodeURIComponent(skill.slug)}`,
-            downloads: readCanonicalStat(skill, "downloads"),
+            installs: readCanonicalStat(skill, "installsAllTime"),
+            downloads: readPublicDownloads(skill),
             stars: readCanonicalStat(skill, "stars"),
-            isOfficial: official || Boolean(skill.badges?.official),
+            ...catalogOfficialFields(
+              Boolean(skill.badges?.official),
+              ownerPublisher?.kind,
+              official,
+            ),
             updatedAt: skill.updatedAt,
           };
         }),
       )
     )
       .filter((item): item is PublisherCatalogItem => Boolean(item))
-      .sort(comparePublisherCatalogItems(args.sort ?? "downloads"));
+      .sort(comparePublisherCatalogItems(normalizePublisherCatalogSort(args.sort)));
     const nextOffset = safeOffset + numItems;
     const page = items.slice(safeOffset, nextOffset);
 
@@ -1350,11 +2731,118 @@ export const listStarredPage = query({
   },
 });
 
+// Each pending update may require two near-limit version manifests in addition to the skill rows.
+const PUBLISHER_SKILL_FALLBACKS_PER_TRANSACTION = 5;
+const PUBLISHER_SKILL_SCAN_BYTES = 2 * 1024 * 1024;
+
+type PublisherSkillPosition = { updatedAt: number; creationTime: number; id: string };
+
+function skillPosition(skill: Doc<"skills">): PublisherSkillPosition {
+  return { updatedAt: skill.updatedAt, creationTime: skill._creationTime, id: skill._id };
+}
+
+/** The profile and HTTP API read the same owner index and apply the same public filter. */
+async function readPublicPublisherSkillPage(
+  ctx: QueryCtx,
+  publisherId: Id<"publishers">,
+  index: "by_owner_publisher_active_updated" | "by_owner_publisher_active_downloads",
+  opts: PaginationOptions,
+  apiAfter?: PublisherSkillPosition | null,
+) {
+  const indexed = stream(ctx.db, schema)
+    .query("skills")
+    .withIndex(index, (q) => q.eq("ownerPublisherId", publisherId).eq("softDeletedAt", undefined))
+    .order("desc");
+  // Keep native reactive pagination (including split/end cursors) for the site.
+  // The HTTP pager instead resumes at a public, updated-sort index position.
+  const pageQuery =
+    apiAfter === undefined
+      ? indexed.inner()
+      : apiAfter === null
+        ? indexed
+        : indexed.narrow({
+            lowerBound: [],
+            lowerBoundInclusive: true,
+            upperBound: [
+              publisherId,
+              undefined,
+              apiAfter.updatedAt,
+              apiAfter.creationTime,
+              apiAfter.id,
+            ],
+            upperBoundInclusive: false,
+          });
+  // Let Convex issue the native continuation/split cursors. A client-supplied
+  // endCursor overrides numItems, so also bound the rows and bytes read.
+  const result = await pageQuery.paginate(
+    apiAfter === undefined
+      ? {
+          ...opts,
+          numItems: Math.min(opts.numItems, PUBLISHER_SKILL_FALLBACKS_PER_TRANSACTION),
+          maximumRowsRead: Math.min(
+            opts.maximumRowsRead ?? Infinity,
+            PUBLISHER_SKILL_FALLBACKS_PER_TRANSACTION,
+          ),
+          maximumBytesRead: Math.min(opts.maximumBytesRead ?? Infinity, PUBLISHER_SKILL_SCAN_BYTES),
+        }
+      : opts,
+  );
+  // The HTTP index scan is byte-bounded, but resolving one pending update can
+  // read two additional near-limit version manifests. Keep at most five such
+  // resolutions per transaction without shrinking ordinary public/hidden scans.
+  let pending = 0;
+  const cutoff =
+    apiAfter === undefined
+      ? -1
+      : result.page.findIndex(
+          (skill) =>
+            isPublicSkillDoc(skill) &&
+            isHostedSkillPendingPublicReview(skill) &&
+            ++pending > PUBLISHER_SKILL_FALLBACKS_PER_TRANSACTION,
+        );
+  const rows = cutoff === -1 ? result.page : result.page.slice(0, cutoff);
+  const last = rows.at(-1);
+  return {
+    result: { ...result, page: await publicPublishedSkills(ctx, rows) },
+    scanAfter: (cutoff !== -1 || !result.isDone) && last ? skillPosition(last) : null,
+  };
+}
+
+export const listPublicSkillBatchInternal = internalQuery({
+  args: {
+    handle: v.string(),
+    after: v.union(
+      v.null(),
+      v.object({ updatedAt: v.number(), creationTime: v.number(), id: v.string() }),
+    ),
+    numItems: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const visible = await getPublicPublisherVisibility(
+      ctx,
+      await getPublisherByHandle(ctx, args.handle),
+    );
+    if (!visible) return { skills: [], scanAfter: null };
+    const { result, scanAfter } = await readPublicPublisherSkillPage(
+      ctx,
+      visible.publisher._id,
+      "by_owner_publisher_active_updated",
+      {
+        cursor: null,
+        numItems: clampInt(args.numItems, 32, 128),
+        maximumBytesRead: PUBLISHER_SKILL_SCAN_BYTES,
+      },
+      args.after,
+    );
+    return { skills: result.page.map((skill) => toPublicSkill(skill)!), scanAfter };
+  },
+});
+
 export const listPublishedPage = query({
   args: {
     handle: v.string(),
-    kind: v.optional(v.union(v.literal("skill"), v.literal("plugin"))),
-    sort: v.optional(v.union(v.literal("downloads"), v.literal("recent"))),
+    kind: v.optional(v.union(v.literal("skill"), v.literal("plugin"), v.literal("template"))),
+    sort: v.optional(v.union(v.literal("installs"), v.literal("recent"), v.literal("downloads"))),
     paginationOpts: paginationOptsValidator,
   },
   handler: async (ctx, args) => {
@@ -1365,22 +2853,155 @@ export const listPublishedPage = query({
     }
     const visiblePublisher = visible.publisher;
 
-    const numItems = clampInt(args.paginationOpts.numItems, 1, 24);
-    const offset = args.paginationOpts.cursor ? Number(args.paginationOpts.cursor) : 0;
-    const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.trunc(offset) : 0;
-    const items = getPublisherCatalogItems(
-      visiblePublisher,
-      await getPublisherPublishedRows(ctx, visiblePublisher._id),
-      await isOfficialPublisher(ctx, visiblePublisher),
-      args.sort ?? "downloads",
-    ).filter((item) => !args.kind || item.kind === args.kind);
-    const nextOffset = safeOffset + numItems;
-    const page = items.slice(safeOffset, nextOffset);
+    const paginationOpts = {
+      ...args.paginationOpts,
+      numItems: clampInt(args.paginationOpts.numItems, 1, 24),
+    };
+    const sort = normalizePublisherCatalogSort(args.sort);
+    const publisherOfficial = await isOfficialPublisher(ctx, visiblePublisher);
 
+    if (!args.kind) {
+      const offset = args.paginationOpts.cursor ? Number(args.paginationOpts.cursor) : 0;
+      const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.trunc(offset) : 0;
+      const items = getPublisherCatalogItems(
+        visiblePublisher,
+        withoutPrivatePackages(await getPublisherPublishedRows(ctx, visiblePublisher._id)),
+        publisherOfficial,
+        sort,
+      );
+      const nextOffset = safeOffset + paginationOpts.numItems;
+      return {
+        page: items.slice(safeOffset, nextOffset),
+        continueCursor: nextOffset < items.length ? String(nextOffset) : "",
+        isDone: nextOffset >= items.length,
+      };
+    }
+
+    const index =
+      sort === "recent"
+        ? "by_owner_publisher_active_updated"
+        : "by_owner_publisher_active_downloads";
+
+    if (args.kind === "skill") {
+      const cursorState = parsePublisherPageCursor(paginationOpts.cursor);
+      let cursorMode: PublisherPageCursorMode = cursorState.mode ?? "indexed";
+      if (sort === "downloads" && cursorState.mode === null) {
+        // Legacy rows can lack the indexed field while retaining canonical nested downloads.
+        const legacySkill = await ctx.db
+          .query("skills")
+          .withIndex("by_owner_publisher_active_downloads", (q) =>
+            q
+              .eq("ownerPublisherId", visiblePublisher._id)
+              .eq("softDeletedAt", undefined)
+              .eq("statsDownloads", undefined),
+          )
+          .first();
+        if (legacySkill) cursorMode = "legacy";
+      }
+
+      if (cursorMode !== "indexed") {
+        const skills = (
+          await ctx.db
+            .query("skills")
+            .withIndex("by_owner_publisher_active_updated", (q) =>
+              q.eq("ownerPublisherId", visiblePublisher._id).eq("softDeletedAt", undefined),
+            )
+            .collect()
+        ).filter(isPublicPublishedSkill);
+        const catalogItem = (skill: Doc<"skills">) =>
+          toPublisherSkillCatalogItem(visiblePublisher, skill, publisherOfficial);
+        const compareItems = comparePublisherCatalogItems(sort);
+        const ordered =
+          cursorMode === "preindex"
+            ? skills
+                .map((skill) => ({ skill, item: catalogItem(skill) }))
+                .sort((a, b) => compareItems(a.item, b.item))
+                .map(({ skill }) => skill)
+            : skills.sort(
+                comparePublisherIndexOrder(sort, (skill) => readCanonicalStat(skill, "downloads")),
+              );
+        // Legacy offsets refer to the original catalog order. Slice that order
+        // before checking versions so the rest of the publisher costs no manifest reads.
+        const page = paginatePublisherItems(
+          ordered,
+          {
+            cursor: cursorState.cursor,
+            numItems: Math.min(paginationOpts.numItems, PUBLISHER_SKILL_FALLBACKS_PER_TRANSACTION),
+          },
+          cursorMode,
+        );
+        return { ...page, page: (await publicPublishedSkills(ctx, page.page)).map(catalogItem) };
+      }
+
+      const { result } = await readPublicPublisherSkillPage(ctx, visiblePublisher._id, index, {
+        ...paginationOpts,
+        cursor: cursorState.cursor,
+        endCursor: decodeIndexedPublisherEndCursor(paginationOpts.endCursor),
+      });
+      return {
+        ...encodeIndexedPublisherPage(result),
+        page: result.page.map((skill) =>
+          toPublisherSkillCatalogItem(visiblePublisher, skill, publisherOfficial),
+        ),
+      };
+    }
+
+    // Templates are stored as packages, but the profile lists them on their own tab.
+    const wantsTemplates = args.kind === "template";
+    const cursorState = parsePublisherPageCursor(paginationOpts.cursor);
+    if (cursorState.mode === "legacy" || cursorState.mode === "preindex") {
+      const packages = (
+        await ctx.db
+          .query("packages")
+          .withIndex("by_owner_publisher_active_updated", (q) =>
+            q.eq("ownerPublisherId", visiblePublisher._id).eq("softDeletedAt", undefined),
+          )
+          .collect()
+      )
+        .filter(isPublicPublisherCatalogPackage)
+        .filter((pkg) => (pkg.family === "claw") === wantsTemplates);
+      const items =
+        cursorState.mode === "preindex"
+          ? packages
+              .map((pkg) => toPublisherPackageCatalogItem(visiblePublisher, pkg, publisherOfficial))
+              .sort(comparePublisherCatalogItems(sort))
+          : packages
+              .sort(comparePublisherIndexOrder(sort, (pkg) => pkg.stats.downloads))
+              .map((pkg) =>
+                toPublisherPackageCatalogItem(visiblePublisher, pkg, publisherOfficial),
+              );
+      return paginatePublisherItems(
+        items,
+        {
+          cursor: cursorState.cursor,
+          numItems: paginationOpts.numItems,
+        },
+        cursorState.mode,
+      );
+    }
+
+    const result = await ctx.db
+      .query("packages")
+      .withIndex(index, (q) =>
+        q.eq("ownerPublisherId", visiblePublisher._id).eq("softDeletedAt", undefined),
+      )
+      .order("desc")
+      // The family test runs inside the paginated scan, so a publisher with both
+      // kinds still gets full pages. The index range already limits the scan to
+      // this publisher's packages.
+      .filter((q) =>
+        wantsTemplates ? q.eq(q.field("family"), "claw") : q.neq(q.field("family"), "claw"),
+      )
+      .paginate({
+        ...paginationOpts,
+        cursor: cursorState.cursor,
+        endCursor: decodeIndexedPublisherEndCursor(paginationOpts.endCursor),
+      });
     return {
-      page,
-      continueCursor: nextOffset < items.length ? String(nextOffset) : "",
-      isDone: nextOffset >= items.length,
+      ...encodeIndexedPublisherPage(result),
+      page: result.page
+        .filter(isPublicPublisherCatalogPackage)
+        .map((pkg) => toPublisherPackageCatalogItem(visiblePublisher, pkg, publisherOfficial)),
     };
   },
 });
@@ -1389,7 +3010,7 @@ export const getPublishedDisplayManifest = query({
   args: {
     handle: v.string(),
     kind: v.optional(v.union(v.literal("skill"), v.literal("plugin"))),
-    sort: v.optional(v.union(v.literal("downloads"), v.literal("recent"))),
+    sort: v.optional(v.union(v.literal("installs"), v.literal("recent"), v.literal("downloads"))),
   },
   handler: async (ctx, args): Promise<GitHubSkillCatalogDisplay | null> => {
     if (args.kind === "plugin") return null;
@@ -1403,20 +3024,37 @@ export const getPublishedDisplayManifest = query({
       .query("githubSkillSources")
       .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", visiblePublisher._id))
       .collect();
-    if (sources.length === 0) return null;
+    if (!sources.some(hasRenderableDisplayManifest)) return null;
 
-    const rows = await getPublisherPublishedRows(ctx, visiblePublisher._id);
-    if (!args.kind && rows.packages.length > 0) return null;
+    // A mixed catalog cannot use a skill manifest. A private or unreleased
+    // package does not disqualify it, and the Skills tab needs no package reads.
+    if (!args.kind) {
+      const packages = ctx.db
+        .query("packages")
+        .withIndex("by_owner_publisher_active_updated", (q) =>
+          q.eq("ownerPublisherId", visiblePublisher._id).eq("softDeletedAt", undefined),
+        );
+      for await (const pkg of packages) {
+        if (isPublicPublisherCatalogPackage(pkg)) return null;
+      }
+    }
+
+    // A manifest includes every public skill, even when it is not named by any
+    // group. Taking a fixed prefix would silently truncate the Other skills section.
+    const skills = await ctx.db
+      .query("skills")
+      .withIndex("by_owner_publisher_active_updated", (q) =>
+        q.eq("ownerPublisherId", visiblePublisher._id).eq("softDeletedAt", undefined),
+      )
+      .collect();
 
     const sourceById = new Map(sources.map((source) => [String(source._id), source]));
     const items = getPublisherCatalogItems(
       visiblePublisher,
-      rows,
+      { skills: skills.filter(isPublicPublishedSkill), packages: [] },
       await isOfficialPublisher(ctx, visiblePublisher),
-      args.sort ?? "downloads",
-    )
-      .filter((item) => !args.kind || item.kind === args.kind)
-      .map((item) => toGitHubSkillCatalogItem(item, sourceById));
+      normalizePublisherCatalogSort(args.sort),
+    ).map((item) => toGitHubSkillCatalogItem(item, sourceById));
 
     return buildGitHubSkillCatalogDisplay({
       sources: sources.map(toGitHubSkillCatalogSource),
@@ -1472,9 +3110,37 @@ export const listPublic = query({
   },
 });
 
+export const listOfficialOrganizations = query({
+  args: {},
+  handler: async (ctx) => {
+    // The staff-curated membership table is bounded on write. Read the whole set
+    // rather than truncating it or scanning all publishers for membership.
+    const members = await ctx.db.query("officialPublishers").collect();
+    const publisherIds = [...new Set(members.map((member) => member.publisherId))];
+    const publishers = await Promise.all(publisherIds.map((id) => ctx.db.get(id)));
+    const summaries = await getVisiblePublisherListSummaries(
+      ctx,
+      publishers.filter((publisher): publisher is Doc<"publishers"> => publisher?.kind === "org"),
+      { includeEmptyPublishers: true },
+    );
+    return summaries
+      .sort((a, b) => comparePublisherListItems(a.item, b.item))
+      .map(({ item: { _id, kind, handle, displayName, bio, image, stats } }) => ({
+        _id,
+        kind,
+        handle,
+        displayName,
+        bio,
+        image,
+        stats: { skills: stats.skills, packages: stats.packages, downloads: stats.downloads },
+      }));
+  },
+});
+
 export const listPublicPage = query({
   args: {
     kind: v.optional(v.union(v.literal("user"), v.literal("org"))),
+    official: v.optional(v.boolean()),
     query: v.optional(v.string()),
     paginationOpts: paginationOptsValidator,
   },
@@ -1484,22 +3150,35 @@ export const listPublicPage = query({
     const queryText = args.query?.trim();
     const offset = args.paginationOpts.cursor ? Number(args.paginationOpts.cursor) : 0;
     const safeOffset = Number.isFinite(offset) && offset > 0 ? Math.trunc(offset) : 0;
-    const activeRows = kindFilter
-      ? await ctx.db
-          .query("publishers")
-          .withIndex("by_active_kind_total_downloads", (q) =>
-            q.eq("deletedAt", undefined).eq("deactivatedAt", undefined).eq("kind", kindFilter),
+    const officialRows = args.official
+      ? (
+          await Promise.all(
+            (
+              await ctx.db
+                .query("officialPublishers")
+                .withIndex("by_created")
+                .order("desc")
+                .take(MAX_PUBLIC_PUBLISHER_LIST_LIMIT)
+            ).map((row) => ctx.db.get(row.publisherId)),
           )
-          .order("desc")
-          .take(MAX_PUBLIC_PUBLISHER_LIST_LIMIT)
-      : await ctx.db
-          .query("publishers")
-          .withIndex("by_active_total_downloads", (q) =>
-            q.eq("deletedAt", undefined).eq("deactivatedAt", undefined),
-          )
-          .order("desc")
-          .take(MAX_PUBLIC_PUBLISHER_LIST_LIMIT);
-    const publisherSummaries = await getVisiblePublisherListSummaries(ctx, activeRows);
+        ).filter((publisher): publisher is Doc<"publishers"> =>
+          Boolean(publisher && !publisher.deletedAt && !publisher.deactivatedAt),
+        )
+      : undefined;
+    const browseRows = officialRows
+      ? officialRows.filter((publisher) => !kindFilter || publisher.kind === kindFilter)
+      : await getActivePublisherRowsByDownloads(ctx, kindFilter);
+    const activeRows = queryText
+      ? await collectActivePublisherRowsForListPage(ctx, {
+          kindFilter,
+          queryText,
+          browseRows,
+        })
+      : browseRows;
+    const includeEmptyPublishers = Boolean(queryText);
+    const publisherSummaries = await getVisiblePublisherListSummaries(ctx, activeRows, {
+      includeEmptyPublishers,
+    });
     const itemSummaries = publisherSummaries
       .filter(
         (summary) =>
@@ -1508,16 +3187,9 @@ export const listPublicPage = query({
       )
       .sort((a, b) => comparePublisherListItems(a.item, b.item));
     const globalPublisherSummaries = kindFilter
-      ? await getVisiblePublisherListSummaries(
-          ctx,
-          await ctx.db
-            .query("publishers")
-            .withIndex("by_active_total_downloads", (q) =>
-              q.eq("deletedAt", undefined).eq("deactivatedAt", undefined),
-            )
-            .order("desc")
-            .take(MAX_PUBLIC_PUBLISHER_LIST_LIMIT),
-        )
+      ? officialRows
+        ? await getVisiblePublisherListSummaries(ctx, officialRows)
+        : await getVisiblePublisherListSummaries(ctx, await getActivePublisherRowsByDownloads(ctx))
       : publisherSummaries;
     const globalCounts = getPublisherListSummaryCounts(globalPublisherSummaries);
     const counts = queryText ? getPublisherListSummaryCounts(itemSummaries) : globalCounts;
@@ -1525,6 +3197,7 @@ export const listPublicPage = query({
     const page = await hydratePublisherListSummaries(
       ctx,
       itemSummaries.slice(safeOffset, nextOffset),
+      { includeEmptyPublishers },
     );
 
     return {
@@ -1557,6 +3230,7 @@ export const listMembers = query({
           user: {
             _id: user._id,
             handle: user.handle ?? null,
+            personalPublisherHandle: memberPublisher?.handle ?? null,
             displayName: user.displayName ?? user.name ?? null,
             image: user.image ?? null,
             official: await isOfficialPublisher(ctx, memberPublisher),
@@ -1566,8 +3240,71 @@ export const listMembers = query({
     );
     return {
       publisher: await toPublicPublisherWithOfficial(ctx, visible.publisher),
-      members: items.filter(Boolean),
+      members: items.filter((item): item is NonNullable<typeof item> => Boolean(item)),
     };
+  },
+});
+
+export const listInvitesForPublisher = query({
+  args: { publisherId: v.id("publishers") },
+  handler: async (ctx, args) => {
+    const { userId } = await requireUser(ctx);
+    await requireOrgMembershipManager(ctx, args.publisherId, userId);
+    const now = Date.now();
+    const invites = await ctx.db
+      .query("publisherInvites")
+      .withIndex("by_publisher_status_expires", (q) =>
+        q.eq("publisherId", args.publisherId).eq("status", "pending").gte("expiresAt", now),
+      )
+      .take(MAX_PENDING_PUBLISHER_INVITES);
+    const hydrated = await Promise.all(
+      invites.map((invite) => hydratePublisherInvite(ctx, invite)),
+    );
+    return hydrated.filter((invite) => invite !== null);
+  },
+});
+
+export const listMyInvites = query({
+  args: {},
+  handler: async (ctx) => {
+    const { user, userId } = await requireUser(ctx);
+    const now = Date.now();
+    const inviteById = new Map<Id<"publisherInvites">, Doc<"publisherInvites">>();
+    const targetHandles = new Set<string>();
+    const userHandle = normalizePublisherHandle(user.handle);
+    if (userHandle) targetHandles.add(userHandle);
+    const personalPublisher = await getPersonalPublisherForUser(ctx, userId);
+    const personalHandle = normalizePublisherHandle(personalPublisher?.handle);
+    if (personalHandle) targetHandles.add(personalHandle);
+
+    for (const targetHandle of targetHandles) {
+      const invites = await ctx.db
+        .query("publisherInvites")
+        .withIndex("by_target_handle_status_expires", (q) =>
+          q.eq("targetHandle", targetHandle).eq("status", "pending").gte("expiresAt", now),
+        )
+        .take(MAX_PENDING_PUBLISHER_INVITES);
+      for (const invite of invites) {
+        if (invite.targetUserId && invite.targetUserId !== userId) continue;
+        inviteById.set(invite._id, invite);
+      }
+    }
+
+    const directInvites = await ctx.db
+      .query("publisherInvites")
+      .withIndex("by_target_user_status_expires", (q) =>
+        q.eq("targetUserId", userId).eq("status", "pending").gte("expiresAt", now),
+      )
+      .take(MAX_PENDING_PUBLISHER_INVITES);
+    for (const invite of directInvites) inviteById.set(invite._id, invite);
+
+    const hydrated = await Promise.all(
+      [...inviteById.values()].map((invite) => hydratePublisherInvite(ctx, invite)),
+    );
+    return hydrated
+      .filter((invite) => invite !== null)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, MAX_PENDING_PUBLISHER_INVITES);
   },
 });
 
@@ -1611,12 +3348,55 @@ export const deleteOrg = mutation({
   },
 });
 
+export const createImageUpload = mutation({
+  args: {
+    publisherId: v.id("publishers"),
+  },
+  handler: async (ctx, args) => {
+    const { userId } = await requireUser(ctx);
+    const publisher = await ctx.db.get(args.publisherId);
+    if (!publisher || publisher.deletedAt || publisher.deactivatedAt) {
+      throw new ConvexError("Publisher not found");
+    }
+    if (publisher.kind !== "org") {
+      throw new ConvexError("Only org publishers can have a logo");
+    }
+
+    const membership = await getPublisherMembership(ctx, publisher._id, userId);
+    if (!membership || !isPublisherRoleAllowed(membership.role, ["admin"])) {
+      throw new ConvexError("Forbidden");
+    }
+
+    const now = Date.now();
+    const uploadTicket = await ctx.db.insert("publisherImageUploadTickets", {
+      publisherId: publisher._id,
+      userId,
+      createdAt: now,
+      expiresAt: now + PUBLISHER_IMAGE_UPLOAD_TTL_MS,
+    });
+    return {
+      uploadUrl: await ctx.storage.generateUploadUrl(),
+      uploadTicket,
+    };
+  },
+});
+
+export const hardDeletePublisherRowsInternal = internalMutation({
+  args: { publisherId: v.id("publishers") },
+  handler: async (ctx, args) => {
+    return await hardDeletePublisherRows(ctx, args.publisherId);
+  },
+});
+
 export const updateProfile = mutation({
   args: {
     publisherId: v.id("publishers"),
     displayName: v.string(),
     bio: v.optional(v.string()),
     image: v.optional(v.string()),
+    imageStorageId: v.optional(v.id("_storage")),
+    imageUploadTicket: v.optional(v.id("publisherImageUploadTickets")),
+    githubOrgId: v.optional(v.union(v.string(), v.null())),
   },
   handler: async (ctx, args) => {
     const { userId } = await requireUser(ctx);
@@ -1636,10 +3416,61 @@ export const updateProfile = mutation({
     const displayName = args.displayName.trim() || publisher.handle;
     const bio = args.bio?.trim() || undefined;
     const image = args.image?.trim() || undefined;
-    if (image) {
+    const hasImageUpload = Boolean(args.imageUploadTicket);
+    if (hasImageUpload && !args.imageStorageId) {
+      throw new ConvexError("Image upload is incomplete");
+    }
+    if (!hasImageUpload && args.image !== undefined && image !== publisher.image) {
+      throw new ConvexError("Logo changes require an uploaded image");
+    }
+    let imageStorageId = args.imageStorageId;
+    if (
+      !hasImageUpload &&
+      !imageStorageId &&
+      image &&
+      image === publisher.image &&
+      publisher.imageStorageId
+    ) {
+      imageStorageId = publisher.imageStorageId;
+    }
+    let imageUrl = image;
+    if (hasImageUpload) {
+      const ticket = await ctx.db.get(args.imageUploadTicket!);
+      if (
+        !ticket ||
+        ticket.publisherId !== publisher._id ||
+        ticket.userId !== userId ||
+        ticket.usedAt ||
+        ticket.expiresAt <= Date.now()
+      ) {
+        throw new ConvexError("Image upload is missing or expired");
+      }
+      const metadata = await ctx.db.system.get("_storage", args.imageStorageId!);
+      if (
+        !metadata ||
+        metadata._creationTime < ticket.createdAt ||
+        metadata.size > PUBLISHER_IMAGE_MAX_BYTES ||
+        !metadata.contentType ||
+        !PUBLISHER_IMAGE_CONTENT_TYPES.has(metadata.contentType)
+      ) {
+        throw new ConvexError("Logo must be a PNG, JPEG, or WebP image smaller than 2 MB");
+      }
+      const uploadedImageUrl = await ctx.storage.getUrl(args.imageStorageId!);
+      if (!uploadedImageUrl) throw new ConvexError("Uploaded logo is no longer available");
+      imageUrl = uploadedImageUrl;
+      await ctx.db.patch(ticket._id, {
+        usedAt: Date.now(),
+        storageId: args.imageStorageId,
+      });
+    } else if (imageStorageId && imageStorageId !== publisher.imageStorageId) {
+      throw new ConvexError("Image storage does not belong to this publisher");
+    } else if (imageStorageId) {
+      imageUrl = publisher.image;
+    }
+    if (imageUrl) {
       let parsed: URL;
       try {
-        parsed = new URL(image);
+        parsed = new URL(imageUrl);
       } catch {
         throw new ConvexError("Image must be a valid URL");
       }
@@ -1649,12 +3480,68 @@ export const updateProfile = mutation({
     }
 
     const now = Date.now();
+    let githubPatch:
+      | {
+          githubHandle: string;
+          githubOrgId: string;
+          githubVerifiedAt: number;
+          githubVerifiedByUserId: Id<"users">;
+        }
+      | {
+          githubHandle: undefined;
+          githubOrgId: undefined;
+          githubVerifiedAt: undefined;
+          githubVerifiedByUserId: undefined;
+        }
+      | undefined;
+    if (args.githubOrgId === null) {
+      githubPatch = {
+        githubHandle: undefined,
+        githubOrgId: undefined,
+        githubVerifiedAt: undefined,
+        githubVerifiedByUserId: undefined,
+      };
+    } else if (args.githubOrgId !== undefined) {
+      const githubOrgId = args.githubOrgId.trim();
+      if (!/^[1-9]\d*$/.test(githubOrgId)) {
+        throw new ConvexError("Select a GitHub organization from your connected account");
+      }
+      const githubMembership = await ctx.db
+        .query("githubOrgMemberships")
+        .withIndex("by_user_and_github_org", (q) =>
+          q.eq("userId", userId).eq("githubOrgId", githubOrgId),
+        )
+        .unique();
+      if (
+        !githubMembership ||
+        now - githubMembership.syncedAt > GITHUB_ORG_MEMBERSHIP_VERIFICATION_MAX_AGE_MS
+      ) {
+        throw new ConvexError("Reconnect GitHub to verify your organization membership");
+      }
+      githubPatch = {
+        githubHandle: githubMembership.login,
+        githubOrgId: githubMembership.githubOrgId,
+        githubVerifiedAt: now,
+        githubVerifiedByUserId: userId,
+      };
+    }
+    const nextGithubHandle = githubPatch ? githubPatch.githubHandle : publisher.githubHandle;
+    const nextGithubOrgId = githubPatch ? githubPatch.githubOrgId : publisher.githubOrgId;
     await ctx.db.patch(publisher._id, {
       displayName,
       bio,
-      image,
+      image: imageUrl,
+      imageStorageId,
+      ...githubPatch,
       updatedAt: now,
     });
+    if (
+      publisher.imageStorageId &&
+      publisher.imageStorageId !== imageStorageId &&
+      publisher.imageStorageId !== args.imageStorageId
+    ) {
+      await ctx.storage.delete(publisher.imageStorageId);
+    }
     await ctx.db.insert("auditLogs", {
       actorUserId: userId,
       action: "publisher.profile.update",
@@ -1663,7 +3550,10 @@ export const updateProfile = mutation({
       metadata: {
         displayName,
         bio,
-        image,
+        image: imageUrl,
+        imageStorageId,
+        githubHandle: nextGithubHandle,
+        githubOrgId: nextGithubOrgId,
       },
       createdAt: now,
     });
@@ -1703,6 +3593,94 @@ export const ensureOrgPublisherHandleInternal = internalMutation({
   handler: async (ctx, args) => await ensureOrgPublisherHandleWithActor(ctx, args),
 });
 
+export const updateOrgPublisherProfileInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    handle: v.string(),
+    bio: v.optional(v.string()),
+    imageStorageId: v.optional(v.id("_storage")),
+    reason: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
+    assertAdmin(actor);
+
+    const handle = normalizePublisherHandle(args.handle);
+    if (!handle || !PUBLISHER_HANDLE_PATTERN.test(handle)) {
+      throw new ConvexError(PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE);
+    }
+    const reason = args.reason.trim();
+    if (!reason) throw new ConvexError("Reason required");
+    if (reason.length > 500) throw new ConvexError("Reason too long (max 500 chars)");
+    if (args.bio === undefined && args.imageStorageId === undefined) {
+      throw new ConvexError("Bio or logo required");
+    }
+
+    const publisher = await getPublisherByHandle(ctx, handle);
+    if (!publisher || publisher.kind !== "org" || publisher.deletedAt || publisher.deactivatedAt) {
+      throw new ConvexError("Publisher not found");
+    }
+
+    const bioUpdated = args.bio !== undefined;
+    const nextBio = bioUpdated ? args.bio?.trim() || undefined : publisher.bio;
+    let nextImage = publisher.image;
+    if (args.imageStorageId) {
+      const metadata = await ctx.db.system.get("_storage", args.imageStorageId);
+      if (
+        !metadata ||
+        metadata.size <= 0 ||
+        metadata.size > PUBLISHER_IMAGE_MAX_BYTES ||
+        !metadata.contentType ||
+        !PUBLISHER_IMAGE_CONTENT_TYPES.has(metadata.contentType)
+      ) {
+        throw new ConvexError("Logo must be a PNG, JPEG, or WebP image smaller than 2 MB");
+      }
+      const uploadedImageUrl = await ctx.storage.getUrl(args.imageStorageId);
+      if (!uploadedImageUrl) throw new ConvexError("Uploaded logo is no longer available");
+      nextImage = uploadedImageUrl;
+    }
+
+    const now = Date.now();
+    await ctx.db.patch(publisher._id, {
+      ...(bioUpdated ? { bio: nextBio } : {}),
+      ...(args.imageStorageId ? { image: nextImage, imageStorageId: args.imageStorageId } : {}),
+      updatedAt: now,
+    });
+    if (
+      args.imageStorageId &&
+      publisher.imageStorageId &&
+      publisher.imageStorageId !== args.imageStorageId
+    ) {
+      await ctx.storage.delete(publisher.imageStorageId);
+    }
+    await ctx.db.insert("auditLogs", {
+      actorUserId: args.actorUserId,
+      action: "publisher.profile.update",
+      targetType: "publisher",
+      targetId: publisher._id,
+      metadata: {
+        source: "publisher.org.admin",
+        reason,
+        bioUpdated,
+        logoUpdated: Boolean(args.imageStorageId),
+        ...(bioUpdated ? { bio: nextBio ?? null } : {}),
+        ...(args.imageStorageId ? { imageStorageId: args.imageStorageId } : {}),
+      },
+      createdAt: now,
+    });
+
+    return {
+      ok: true as const,
+      publisherId: publisher._id,
+      handle,
+      bio: nextBio ?? null,
+      image: nextImage ?? null,
+      bioUpdated,
+      logoUpdated: Boolean(args.imageStorageId),
+    };
+  },
+});
+
 export const removeOrgPublisherMemberInternal = internalMutation({
   args: {
     actorUserId: v.id("users"),
@@ -1710,13 +3688,12 @@ export const removeOrgPublisherMemberInternal = internalMutation({
     memberHandle: v.string(),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertAdmin(actor);
 
     const handle = normalizePublisherHandle(args.handle);
     if (!handle || !PUBLISHER_HANDLE_PATTERN.test(handle)) {
-      throw new ConvexError("Handle must be lowercase, url-safe, and 2-40 characters");
+      throw new ConvexError(PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE);
     }
     const memberHandle = normalizePublisherHandle(args.memberHandle);
     if (!memberHandle) throw new ConvexError("memberHandle is required");
@@ -1750,11 +3727,7 @@ export const removeOrgPublisherMemberInternal = internalMutation({
         .query("publisherMembers")
         .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))
         .collect();
-      const remainingOwners = members.filter(
-        (publisherMember) =>
-          publisherMember.role === "owner" && publisherMember.userId !== targetUser._id,
-      );
-      if (remainingOwners.length === 0) {
+      if (!(await hasActiveOwnerExcept(ctx, members, targetUser._id))) {
         throw new ConvexError("Publisher must have at least one owner");
       }
     }
@@ -1784,13 +3757,219 @@ export const removeOrgPublisherMemberInternal = internalMutation({
   },
 });
 
+export const deleteEmptyOrgPublisherInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    handle: v.string(),
+    reason: v.string(),
+    dryRun: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args) => {
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
+    assertAdmin(actor);
+
+    const handle = normalizePublisherHandle(args.handle);
+    if (!handle || !PUBLISHER_HANDLE_PATTERN.test(handle)) {
+      throw new ConvexError(PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE);
+    }
+    const reason = args.reason.trim();
+    if (!reason) throw new ConvexError("Reason is required");
+    if (reason.length > 500) throw new ConvexError("Reason too long (max 500 chars)");
+
+    const publisher = await getPublisherByHandle(ctx, handle);
+    if (!publisher || publisher.kind !== "org" || publisher.deletedAt || publisher.deactivatedAt) {
+      throw new ConvexError("Publisher not found");
+    }
+
+    const [activeSkills, activePackages, members] = await Promise.all([
+      ctx.db
+        .query("skills")
+        .withIndex("by_owner_publisher_active_updated", (q) =>
+          q.eq("ownerPublisherId", publisher._id).eq("softDeletedAt", undefined),
+        )
+        .take(1),
+      ctx.db
+        .query("packages")
+        .withIndex("by_owner_publisher_active_updated", (q) =>
+          q.eq("ownerPublisherId", publisher._id).eq("softDeletedAt", undefined),
+        )
+        .take(1),
+      ctx.db
+        .query("publisherMembers")
+        .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))
+        .collect(),
+    ]);
+
+    if (activeSkills.length > 0 || activePackages.length > 0) {
+      throw new ConvexError(
+        `Publisher has active skills or packages and cannot be deleted with this empty-org command`,
+      );
+    }
+
+    const dryRun = args.dryRun !== false;
+    if (dryRun) {
+      return {
+        ok: true as const,
+        publisherId: publisher._id,
+        handle,
+        dryRun: true,
+        deleted: false,
+        activeSkills: activeSkills.length,
+        activePackages: activePackages.length,
+        memberCount: members.length,
+      };
+    }
+
+    const now = Date.now();
+    await ctx.db.insert("auditLogs", {
+      actorUserId: args.actorUserId,
+      action: "publisher.org.delete_empty",
+      targetType: "publisher",
+      targetId: publisher._id,
+      metadata: {
+        handle,
+        reason,
+        memberCount: members.length,
+        source: "publisher.org.mod",
+      },
+      createdAt: now,
+    });
+    await ctx.db.patch(publisher._id, {
+      deletedAt: now,
+      deactivatedAt: now,
+      updatedAt: now,
+    });
+
+    return {
+      ok: true as const,
+      publisherId: publisher._id,
+      handle,
+      dryRun: false,
+      deleted: true,
+      activeSkills: 0,
+      activePackages: 0,
+      memberCount: members.length,
+    };
+  },
+});
+
+export const reclaimDeletedOrgHandleInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    handle: v.string(),
+    reason: v.string(),
+    dryRun: v.optional(v.boolean()),
+    confirmationToken: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
+    assertAdmin(actor);
+
+    const handle = normalizePublisherHandle(args.handle);
+    if (!handle || !PUBLISHER_HANDLE_PATTERN.test(handle)) {
+      throw new ConvexError(PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE);
+    }
+    const reason = args.reason.trim();
+    if (!reason) throw new ConvexError("Reason is required");
+    if (reason.length > 500) throw new ConvexError("Reason too long (max 500 chars)");
+
+    const publisher = await getPublisherByHandle(ctx, handle);
+    if (!publisher) throw new ConvexError("Publisher not found");
+    if (publisher.kind !== "org") throw new ConvexError("Publisher is not an org");
+    if (!publisher.deletedAt && !publisher.deactivatedAt) {
+      throw new ConvexError("Publisher is active; use org delete before reclaiming the handle");
+    }
+
+    const [activeSkills, activePackages, preview] = await Promise.all([
+      ctx.db
+        .query("skills")
+        .withIndex("by_owner_publisher_active_updated", (q) =>
+          q.eq("ownerPublisherId", publisher._id).eq("softDeletedAt", undefined),
+        )
+        .take(1),
+      ctx.db
+        .query("packages")
+        .withIndex("by_owner_publisher_active_updated", (q) =>
+          q.eq("ownerPublisherId", publisher._id).eq("softDeletedAt", undefined),
+        )
+        .take(1),
+      inspectPublisherHardDeleteRows(ctx, publisher._id),
+    ]);
+
+    if (activeSkills.length > 0 || activePackages.length > 0) {
+      throw new ConvexError(
+        `Publisher has active skills or packages and cannot be reclaimed with this command`,
+      );
+    }
+
+    const confirmationToken = `reclaim-deleted-org:${handle}`;
+    const dryRun = args.dryRun !== false;
+    const baseResult = {
+      ok: true as const,
+      publisherId: publisher._id,
+      handle,
+      activeSkills: activeSkills.length,
+      activePackages: activePackages.length,
+      memberCount: preview.members.length,
+      inviteCount: preview.invites.length,
+      githubSources: preview.sources.length,
+      githubSourceContents: preview.sourceContents,
+      officialPublisher: Boolean(preview.official),
+      confirmationToken,
+    };
+    if (dryRun) {
+      return {
+        ...baseResult,
+        dryRun: true,
+        hardDeleted: false,
+      };
+    }
+
+    if (args.confirmationToken !== confirmationToken) {
+      throw new ConvexError(`Confirmation token must be "${confirmationToken}"`);
+    }
+
+    const now = Date.now();
+    await ctx.db.insert("auditLogs", {
+      actorUserId: args.actorUserId,
+      action: "publisher.org.reclaim_deleted_handle",
+      targetType: "publisher",
+      targetId: publisher._id,
+      metadata: {
+        handle,
+        reason,
+        deletedAt: publisher.deletedAt,
+        deactivatedAt: publisher.deactivatedAt,
+        memberCount: preview.members.length,
+        inviteCount: preview.invites.length,
+        githubSources: preview.sources.length,
+        githubSourceContents: preview.sourceContents,
+        officialPublisher: Boolean(preview.official),
+        source: "publisher.org.admin_reclaim",
+      },
+      createdAt: now,
+    });
+    const deletedRows = await hardDeletePublisherRows(ctx, publisher._id);
+
+    return {
+      ...baseResult,
+      dryRun: false,
+      hardDeleted: true,
+      memberCount: deletedRows.members,
+      inviteCount: deletedRows.invites,
+      githubSources: deletedRows.sources,
+      githubSourceContents: deletedRows.sourceContents,
+      officialPublisher: deletedRows.official,
+    };
+  },
+});
+
 export const listOfficialPublishersInternal = internalQuery({
   args: {
     actorUserId: v.id("users"),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertAdmin(actor);
 
     const rows = await ctx.db
@@ -1830,8 +4009,7 @@ export const addOfficialPublisherInternal = internalMutation({
     reason: v.string(),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertAdmin(actor);
 
     const handle = normalizePublisherHandle(args.handle);
@@ -1843,9 +4021,6 @@ export const addOfficialPublisherInternal = internalMutation({
     const publisher = await getPublisherByHandle(ctx, handle);
     if (!publisher || publisher.deletedAt || publisher.deactivatedAt) {
       throw new ConvexError(`Publisher "@${handle}" not found`);
-    }
-    if (publisher.kind !== "org") {
-      throw new ConvexError("Only org publishers can be marked official");
     }
 
     const existing = await ctx.db
@@ -1860,6 +4035,14 @@ export const addOfficialPublisherInternal = internalMutation({
         handle: publisher.handle,
         officialPublisherId: existing._id,
       };
+    }
+
+    const officialPublisherLimitProbe = await ctx.db
+      .query("officialPublishers")
+      .withIndex("by_created", (q) => q)
+      .take(MAX_OFFICIAL_PUBLISHER_COUNT);
+    if (officialPublisherLimitProbe.length >= MAX_OFFICIAL_PUBLISHER_COUNT) {
+      throw new ConvexError(`Official publisher limit reached (${MAX_OFFICIAL_PUBLISHER_COUNT})`);
     }
 
     const now = Date.now();
@@ -1899,8 +4082,7 @@ export const removeOfficialPublisherInternal = internalMutation({
     reason: v.string(),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertAdmin(actor);
 
     const handle = normalizePublisherHandle(args.handle);
@@ -1961,13 +4143,13 @@ export const createOrgPublisherForUserInternal = internalMutation({
   handler: async (ctx, args) => await createOrgPublisherForUser(ctx, args),
 });
 
-async function hasOtherActiveOwner(
+async function hasActiveOwnerExcept(
   ctx: MutationCtx,
   members: Array<Doc<"publisherMembers">>,
-  actorUserId: Id<"users">,
+  excludedUserId: Id<"users">,
 ) {
   for (const member of members) {
-    if (member.role !== "owner" || member.userId === actorUserId) continue;
+    if (member.role !== "owner" || member.userId === excludedUserId) continue;
     const user = await ctx.db.get(member.userId);
     if (user && !user.deletedAt && !user.deactivatedAt) return true;
   }
@@ -2003,7 +4185,7 @@ export const deleteSoleOwnerOrgsForAccountDeletionInternal = internalMutation({
         .query("publisherMembers")
         .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))
         .collect();
-      if (await hasOtherActiveOwner(ctx, members, args.actorUserId)) continue;
+      if (await hasActiveOwnerExcept(ctx, members, args.actorUserId)) continue;
 
       const result = await deleteOrgPublisherForOwner(ctx, {
         actorUserId: args.actorUserId,
@@ -2017,6 +4199,209 @@ export const deleteSoleOwnerOrgsForAccountDeletionInternal = internalMutation({
     }
 
     return { ok: true as const, deletedOrgs, hiddenSkills, deletedPackages };
+  },
+});
+
+export const createMemberInvite = mutation({
+  args: {
+    publisherId: v.id("publishers"),
+    userHandle: v.string(),
+    role: publisherRoleValidator,
+  },
+  handler: async (ctx, args) => {
+    const { userId } = await requireUser(ctx);
+    const { publisher, membership } = await requireOrgMembershipManager(
+      ctx,
+      args.publisherId,
+      userId,
+    );
+    if (args.role === "owner" && membership.role !== "owner") {
+      throw new ConvexError("Only org owners can invite new owners");
+    }
+    const targetHandle = normalizePublisherHandle(args.userHandle);
+    if (!targetHandle) throw new ConvexError("User handle is required");
+    const now = Date.now();
+    const targetUser = await getActiveUserByHandleOrPersonalPublisher(ctx, targetHandle);
+    if (!targetUser) {
+      throw new ConvexError(`User "@${targetHandle}" not found`);
+    }
+    const existing = await getPublisherMembership(ctx, publisher._id, targetUser._id);
+    if (existing) throw new ConvexError(`@${targetHandle} is already a member`);
+
+    const activePendingForHandle = await ctx.db
+      .query("publisherInvites")
+      .withIndex("by_publisher_target_status_expires", (q) =>
+        q
+          .eq("publisherId", publisher._id)
+          .eq("targetHandle", targetHandle)
+          .eq("status", "pending")
+          .gte("expiresAt", now),
+      )
+      .take(MAX_PENDING_PUBLISHER_INVITES);
+    const activePending = activePendingForHandle.find(
+      (invite) => !invite.targetUserId || invite.targetUserId === targetUser._id,
+    );
+    if (activePending) {
+      throw new ConvexError(`@${targetHandle} already has a pending invitation`);
+    }
+    const activePendingForUser = await ctx.db
+      .query("publisherInvites")
+      .withIndex("by_publisher_target_user_status_expires", (q) =>
+        q
+          .eq("publisherId", publisher._id)
+          .eq("targetUserId", targetUser._id)
+          .eq("status", "pending")
+          .gte("expiresAt", now),
+      )
+      .take(1);
+    if (activePendingForUser.length > 0) {
+      throw new ConvexError(`@${targetHandle} already has a pending invitation`);
+    }
+
+    const inviteId = await ctx.db.insert("publisherInvites", {
+      publisherId: publisher._id,
+      inviterUserId: userId,
+      targetHandle,
+      targetUserId: targetUser._id,
+      role: args.role,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: now + PUBLISHER_INVITE_TTL_MS,
+    });
+    await ctx.db.insert("auditLogs", {
+      actorUserId: userId,
+      action: "publisher.member.invite.create",
+      targetType: "publisher",
+      targetId: publisher._id,
+      metadata: {
+        inviteId,
+        targetHandle,
+        targetUserId: targetUser._id,
+        role: args.role,
+      },
+      createdAt: now,
+    });
+    return { ok: true as const, inviteId };
+  },
+});
+
+export const revokeMemberInvite = mutation({
+  args: { inviteId: v.id("publisherInvites") },
+  handler: async (ctx, args) => {
+    const { userId } = await requireUser(ctx);
+    const invite = await ctx.db.get(args.inviteId);
+    if (!invite || invite.status !== "pending") return { ok: true as const };
+    const { publisher, membership } = await requireOrgMembershipManager(
+      ctx,
+      invite.publisherId,
+      userId,
+    );
+    if (invite.role === "owner" && membership.role !== "owner") {
+      throw new ConvexError("Only org owners can revoke owner invitations");
+    }
+    const now = Date.now();
+    await ctx.db.patch(invite._id, {
+      status: "revoked",
+      revokedAt: now,
+      revokedByUserId: userId,
+      updatedAt: now,
+    });
+    await ctx.db.insert("auditLogs", {
+      actorUserId: userId,
+      action: "publisher.member.invite.revoke",
+      targetType: "publisher",
+      targetId: publisher._id,
+      metadata: {
+        inviteId: invite._id,
+        targetHandle: invite.targetHandle,
+        targetUserId: invite.targetUserId,
+        role: invite.role,
+      },
+      createdAt: now,
+    });
+    return { ok: true as const };
+  },
+});
+
+export const declineMemberInvite = mutation({
+  args: { inviteId: v.id("publisherInvites") },
+  handler: async (ctx, args) => {
+    const { user, userId } = await requireUser(ctx);
+    const invite = await ctx.db.get(args.inviteId);
+    if (!invite || invite.status !== "pending") return { ok: true as const };
+    if (!(await publisherInviteMatchesUser(ctx, invite, user))) throw new ConvexError("Forbidden");
+    const now = Date.now();
+    await ctx.db.patch(invite._id, {
+      status: "declined",
+      declinedAt: now,
+      declinedByUserId: userId,
+      targetUserId: invite.targetUserId ?? userId,
+      updatedAt: now,
+    });
+    await ctx.db.insert("auditLogs", {
+      actorUserId: userId,
+      action: "publisher.member.invite.decline",
+      targetType: "publisher",
+      targetId: invite.publisherId,
+      metadata: {
+        inviteId: invite._id,
+        targetHandle: invite.targetHandle,
+        role: invite.role,
+      },
+      createdAt: now,
+    });
+    return { ok: true as const };
+  },
+});
+
+export const acceptMemberInvite = mutation({
+  args: { inviteId: v.id("publisherInvites") },
+  handler: async (ctx, args) => {
+    const { user, userId } = await requireUser(ctx);
+    const invite = await ctx.db.get(args.inviteId);
+    if (!invite || invite.status !== "pending") {
+      throw new ConvexError("Invitation not found");
+    }
+    const now = Date.now();
+    if (invite.expiresAt <= now) throw new ConvexError("Invitation has expired");
+    if (!(await publisherInviteMatchesUser(ctx, invite, user))) throw new ConvexError("Forbidden");
+    const publisher = await ctx.db.get(invite.publisherId);
+    if (!publisher || publisher.deletedAt || publisher.deactivatedAt) {
+      throw new ConvexError("Publisher not found");
+    }
+    assertOrgPublisherMembershipManagement(publisher);
+    const existing = await getPublisherMembership(ctx, publisher._id, userId);
+    if (!existing) {
+      await ctx.db.insert("publisherMembers", {
+        publisherId: publisher._id,
+        userId,
+        role: invite.role,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    await ctx.db.patch(invite._id, {
+      status: "accepted",
+      acceptedAt: now,
+      acceptedByUserId: userId,
+      targetUserId: invite.targetUserId ?? userId,
+      updatedAt: now,
+    });
+    await ctx.db.insert("auditLogs", {
+      actorUserId: userId,
+      action: "publisher.member.invite.accept",
+      targetType: "publisher",
+      targetId: publisher._id,
+      metadata: {
+        inviteId: invite._id,
+        memberUserId: userId,
+        targetHandle: invite.targetHandle,
+        role: invite.role,
+      },
+      createdAt: now,
+    });
+    return { ok: true as const };
   },
 });
 
@@ -2047,40 +4432,25 @@ export const addMember = mutation({
       throw new ConvexError(`User "@${handle}" not found`);
     }
     const existing = await getPublisherMembership(ctx, publisher._id, targetUser._id);
-    if (existing?.role === "owner" && args.role !== "owner") {
+    if (!existing) {
+      throw new ConvexError(
+        "New organization members must accept an invitation before they can be added",
+      );
+    }
+    if (existing.role === "owner" && args.role !== "owner") {
       if (membership.role !== "owner") {
         throw new ConvexError("Only org owners can demote owners");
       }
-      // Check the current membership set in this mutation before removing owner authority.
-      let hasOtherOwner = false;
-      for await (const member of ctx.db
+      const members = await ctx.db
         .query("publisherMembers")
-        .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))) {
-        if (member.role === "owner" && member.userId !== targetUser._id) {
-          hasOtherOwner = true;
-          break;
-        }
-      }
-      if (!hasOtherOwner) {
+        .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))
+        .collect();
+      if (!(await hasActiveOwnerExcept(ctx, members, targetUser._id))) {
         throw new ConvexError("Publisher must have at least one owner");
       }
     }
-    await ensurePersonalPublisherForUser(ctx, targetUser, {
-      actorUserId: userId,
-      source: "publisher.member.upsert",
-    });
     const now = Date.now();
-    if (existing) {
-      await ctx.db.patch(existing._id, { role: args.role, updatedAt: now });
-    } else {
-      await ctx.db.insert("publisherMembers", {
-        publisherId: publisher._id,
-        userId: targetUser._id,
-        role: args.role,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+    await ctx.db.patch(existing._id, { role: args.role, updatedAt: now });
     await ctx.db.insert("auditLogs", {
       actorUserId: userId,
       action: "publisher.member.upsert",
@@ -2146,10 +4516,7 @@ export const removeMember = mutation({
         .query("publisherMembers")
         .withIndex("by_publisher", (q) => q.eq("publisherId", publisher._id))
         .collect();
-      const remainingOwners = members.filter(
-        (member) => member.role === "owner" && member.userId !== args.userId,
-      );
-      if (remainingOwners.length === 0) {
+      if (!(await hasActiveOwnerExcept(ctx, members, args.userId))) {
         throw new ConvexError("Publisher must have at least one owner");
       }
     }
@@ -2173,8 +4540,7 @@ export const setTrustedPublisherInternal = internalMutation({
     trustedPublisher: v.boolean(),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertAdmin(actor);
     const publisher = await ctx.db.get(args.publisherId);
     const now = Date.now();

@@ -1,75 +1,118 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
-import { isPluginCategorySlug } from "clawhub-schema";
-import { PackageSearch, Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { BrowseSidebar } from "../../components/BrowseSidebar";
-import { PluginListItem } from "../../components/PluginListItem";
+import { createFileRoute, Link, redirect } from "@tanstack/react-router";
+import { isPluginCategorySlug } from "clawhub-schema/catalogMetadata";
+import { type RequestForQueries, useQueries, useQuery } from "convex/react";
+import { PackageSearch, Plus } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../../../convex/_generated/api";
+import {
+  BrowseCategorySelect,
+  BrowseCategorySidebar,
+  BrowseControls,
+  BrowseSearchInput,
+  BrowseTopicChips,
+} from "../../components/BrowseControls";
+import { PluginResultItems } from "../../components/PluginListItem";
 import { BrowseResultsSkeleton } from "../../components/skeletons/BrowseResultsSkeleton";
 import { Button } from "../../components/ui/button";
-import { PLUGIN_CATEGORIES } from "../../lib/categories";
+import { analyticsSearchFilter } from "../../lib/analyticsEvents";
+import { emitPublicSearchSubmission } from "../../lib/analyticsEvents";
+import { formatBrowseCount } from "../../lib/browseCount";
+import {
+  parseBrowseTopicFromSearchInput,
+  sanitizeBrowseTopicSearch,
+} from "../../lib/browseTopicSearch";
+import { PLUGIN_CATEGORIES, resolvePluginBrowseCategorySlug } from "../../lib/categories";
+import { formatRetryDelay } from "../../lib/formatRetryDelay";
 import {
   fetchPluginCatalog,
   isRateLimitedPackageApiError,
   type PackageListItem,
 } from "../../lib/packageApi";
+import { useAnalyticsSearchResults } from "../../lib/useAnalyticsSearchResults";
+import { useBrowseTopicSearch } from "../../lib/useBrowseTopicSearch";
+import { useLoadMoreObserver } from "../../lib/useLoadMoreObserver";
 
-type PluginSort = "relevance" | "updated" | "downloads" | "newest" | "name";
+type VisiblePluginSort = "recommended" | "updated" | "downloads" | "trending";
+type PluginSort = VisiblePluginSort | "relevance";
+type LegacyPluginSort = PluginSort | "newest" | "name" | "installs";
 
-const PLUGINS_PAGE_SIZE = 100;
+const PLUGINS_PAGE_SIZE = 25;
+// Remember only page counts, not catalog records; Back/Forward refetch current public data.
+// This bounded browser-only history cache never receives writes during SSR.
+const pluginHistoryPages = new Map<string, number>();
+// Healthy production catalog reads can exceed five seconds. Keep a bounded
+// request budget without discarding their response as a catalog outage.
+const PLUGIN_CATALOG_REQUEST_TIMEOUT_MS = 10_000;
+
+// One navigation's input intent, never URL/history state. Reloads and preloads
+// cannot recreate it; the loader consumes it before dispatch so retries are unmarked.
+const manualSearchNavigation: { pending: { query: string } | null } = { pending: null };
 
 type PluginSearchState = {
   q?: string;
   category?: string;
+  topic?: string;
   cursor?: string;
   family?: undefined;
   featured?: boolean;
+  new?: boolean;
   official?: boolean;
-  executesCode?: boolean;
-  sort?: PluginSort;
-  view?: LegacyPluginView;
+  sort?: LegacyPluginSort;
+  view?: "list" | "grid" | "cards";
 };
-
-type PluginView = "list" | "grid";
-type LegacyPluginView = PluginView | "cards";
-
-function normalizePluginView(value: unknown): PluginView | undefined {
-  if (value === "list") return "list";
-  if (value === "grid" || value === "cards") return "grid";
-  return undefined;
-}
 
 type PluginsLoaderData = {
   items: PackageListItem[];
   nextCursor: string | null;
   rateLimited: boolean;
   retryAfterSeconds: number | null;
+  totalCount?: number | null;
+  isLoading?: boolean;
   apiError?: boolean;
+  loadedPages?: number;
+  loadMoreError?: string | null;
 };
 
-function formatRetryDelay(retryAfterSeconds: number | null) {
-  if (!retryAfterSeconds || retryAfterSeconds <= 0) return "in a moment";
-  if (retryAfterSeconds < 60) {
-    return `in about ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}`;
-  }
-  const minutes = Math.ceil(retryAfterSeconds / 60);
-  return `in about ${minutes} minute${minutes === 1 ? "" : "s"}`;
+type PluginsPageDataRequest = {
+  q?: string;
+  searchSource?: "clawhub-web";
+  category?: string;
+  topic?: string;
+  cursor?: string;
+  sort?: PluginSort;
+  signal?: AbortSignal;
+};
+
+function createPluginsLoadingData(): PluginsLoaderData {
+  return {
+    items: [],
+    nextCursor: null,
+    rateLimited: false,
+    retryAfterSeconds: null,
+    totalCount: null,
+    isLoading: true,
+    apiError: false,
+  };
 }
 
-function parsePluginSort(value: unknown): PluginSort | undefined {
+function parsePluginSort(value: unknown): LegacyPluginSort | undefined {
   if (
+    value === "recommended" ||
     value === "relevance" ||
     value === "updated" ||
     value === "downloads" ||
+    value === "trending" ||
+    value === "installs" ||
     value === "newest" ||
     value === "name"
   ) {
-    return value;
+    return value === "installs" ? "downloads" : value;
   }
   return undefined;
 }
 
 function sortPluginSearchItems(items: PackageListItem[], sort: PluginSort) {
-  if (sort === "relevance") return items;
+  if (sort === "recommended" || sort === "relevance") return items;
   const sorted = [...items];
   sorted.sort((a, b) => {
     const tieBreak = () =>
@@ -77,23 +120,6 @@ function sortPluginSearchItems(items: PackageListItem[], sort: PluginSort) {
       b.createdAt - a.createdAt ||
       a.family.localeCompare(b.family) ||
       a.name.localeCompare(b.name);
-
-    if (sort === "name") {
-      return (
-        a.displayName.localeCompare(b.displayName) ||
-        a.name.localeCompare(b.name) ||
-        a.family.localeCompare(b.family)
-      );
-    }
-
-    if (sort === "newest") {
-      return (
-        b.createdAt - a.createdAt ||
-        b.updatedAt - a.updatedAt ||
-        a.family.localeCompare(b.family) ||
-        a.name.localeCompare(b.name)
-      );
-    }
 
     if (sort === "downloads") {
       return (b.stats?.downloads ?? 0) - (a.stats?.downloads ?? 0) || tieBreak();
@@ -104,162 +130,240 @@ function sortPluginSearchItems(items: PackageListItem[], sort: PluginSort) {
   return sorted;
 }
 
-function formatPluginHeadingCount(count: number, hasNextPage: boolean, hasPreviousPage: boolean) {
-  if (hasPreviousPage) return `${count} shown`;
-  if (hasNextPage) return `${count}+`;
-  return String(count);
+function normalizeActivePluginSort(sort: LegacyPluginSort | undefined): PluginSort | undefined {
+  if (sort === "newest" || sort === "name" || sort === "installs") return undefined;
+  return sort;
 }
 
-function formatPluginResultsCount(count: number, hasNextPage: boolean, hasPreviousPage: boolean) {
-  if (hasPreviousPage) return `${count} result${count === 1 ? "" : "s"} shown`;
-  if (hasNextPage) return `${count}+ results`;
-  return `${count} result${count === 1 ? "" : "s"}`;
+function isNavigationAbortError(signal?: AbortSignal) {
+  return Boolean(signal?.aborted);
+}
+
+export async function loadPluginsPageData(
+  args: PluginsPageDataRequest,
+): Promise<PluginsLoaderData> {
+  const requestController = new AbortController();
+  const abortFromNavigation = () => requestController.abort(args.signal?.reason);
+  if (args.signal?.aborted) {
+    abortFromNavigation();
+  } else {
+    args.signal?.addEventListener("abort", abortFromNavigation, { once: true });
+  }
+  const timeoutId = setTimeout(() => {
+    requestController.abort(new DOMException("Plugin catalog request timed out", "TimeoutError"));
+  }, PLUGIN_CATALOG_REQUEST_TIMEOUT_MS);
+
+  try {
+    const data = await fetchPluginCatalog({
+      q: args.q,
+      ...(args.searchSource ? { searchSource: args.searchSource } : {}),
+      category: args.category,
+      topic: args.topic,
+      curated: Boolean(
+        args.category &&
+        args.category !== "other" &&
+        !args.q &&
+        (!args.sort || args.sort === "recommended" || args.sort === "downloads"),
+      ),
+      cursor: args.q ? undefined : args.cursor,
+      ...(!args.q &&
+      (args.sort === "downloads" ||
+        args.sort === "updated" ||
+        args.sort === "trending" ||
+        !args.sort ||
+        args.sort === "recommended")
+        ? {
+            sort:
+              args.category && (!args.sort || args.sort === "recommended")
+                ? "downloads"
+                : (args.sort ?? "recommended"),
+          }
+        : {}),
+      limit: PLUGINS_PAGE_SIZE,
+      signal: requestController.signal,
+      // Public browse SSR must not serialize request-scoped private package visibility.
+      viewerMode: "anonymous",
+    });
+
+    return {
+      items: data?.items ?? [],
+      nextCursor: data?.nextCursor ?? null,
+      totalCount: data?.totalCount ?? null,
+      rateLimited: false,
+      retryAfterSeconds: null,
+      isLoading: false,
+      apiError: false,
+    };
+  } catch (error) {
+    if (isNavigationAbortError(args.signal)) throw error;
+    if (isRateLimitedPackageApiError(error)) {
+      return {
+        items: [],
+        nextCursor: null,
+        rateLimited: true,
+        retryAfterSeconds: error.retryAfterSeconds,
+        totalCount: null,
+        isLoading: false,
+        apiError: false,
+      };
+    }
+
+    return {
+      items: [],
+      nextCursor: null,
+      rateLimited: false,
+      retryAfterSeconds: null,
+      totalCount: null,
+      isLoading: false,
+      apiError: true,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+    args.signal?.removeEventListener("abort", abortFromNavigation);
+  }
 }
 
 export const Route = createFileRoute("/plugins/")({
   pendingComponent: PluginsIndexPending,
-  validateSearch: (search): PluginSearchState => ({
-    q: typeof search.q === "string" && search.q.trim() ? search.q.trim() : undefined,
-    category:
-      typeof search.category === "string" && isPluginCategorySlug(search.category)
-        ? search.category
-        : undefined,
-    cursor: typeof search.cursor === "string" && search.cursor ? search.cursor : undefined,
-    featured:
-      search.featured === true || search.featured === "true" || search.featured === "1"
-        ? true
-        : undefined,
-    official:
-      search.official === true ||
-      search.official === "true" ||
-      search.official === "1" ||
-      search.verified === true ||
-      search.verified === "true" ||
-      search.verified === "1"
-        ? true
-        : undefined,
-    executesCode:
-      search.executesCode === true || search.executesCode === "true" || search.executesCode === "1"
-        ? true
-        : undefined,
-    sort: parsePluginSort(search.sort),
-    view: normalizePluginView(search.view),
-  }),
+  validateSearch: (search): PluginSearchState => {
+    const q = typeof search.q === "string" && search.q.trim() ? search.q.trim() : undefined;
+    const category =
+      typeof search.category === "string"
+        ? resolvePluginBrowseCategorySlug(search.category)
+        : undefined;
+    // Retired feed links must not keep filtering the category catalog or reuse feed cursors.
+    const legacyFeed =
+      ["featured", "highlighted", "official", "verified", "new", "tab"].some(
+        (key) => search[key] !== undefined,
+      ) || search.sort === "trending";
+    const legacyInstallSort = search.sort === "installs";
+    const noExplicitSort = search.sort === undefined;
+    const staleImplicitFilteredCursor = noExplicitSort && !q && Boolean(category);
+    return {
+      q,
+      category,
+      topic: parseBrowseTopicFromSearchInput(search as Record<string, unknown>),
+      cursor:
+        !legacyFeed &&
+        !legacyInstallSort &&
+        !staleImplicitFilteredCursor &&
+        typeof search.cursor === "string" &&
+        search.cursor
+          ? search.cursor
+          : undefined,
+      sort: search.sort === "trending" ? undefined : parsePluginSort(search.sort),
+    };
+  },
   beforeLoad: ({ search }) => {
     const hasQuery = Boolean(search.q?.trim());
     const incompatibleSort =
-      !hasQuery && search.sort && search.sort !== "updated" && search.sort !== "downloads";
-    const browseOnlyFeatured = hasQuery && search.featured;
-    const invalidCategory = Boolean(search.category && !isPluginCategorySlug(search.category));
-    if (incompatibleSort || browseOnlyFeatured || invalidCategory) {
+      search.sort &&
+      search.sort !== "recommended" &&
+      search.sort !== "updated" &&
+      search.sort !== "downloads" &&
+      search.sort !== "trending" &&
+      !(hasQuery && search.sort === "relevance");
+    if (incompatibleSort) {
       throw redirect({
         to: "/plugins",
         search: {
           ...search,
-          category: invalidCategory ? undefined : search.category,
-          featured: browseOnlyFeatured ? undefined : search.featured,
           sort: incompatibleSort ? undefined : search.sort,
         },
         replace: true,
       });
     }
   },
-  loaderDeps: ({ search }) => ({
-    q: search.q,
-    category: search.category,
-    cursor: search.cursor,
-    featured: search.featured,
-    official: search.official,
-    executesCode: search.executesCode,
-    sort: search.sort,
-  }),
-  loader: async ({ deps }): Promise<PluginsLoaderData> => {
-    try {
-      const data = await fetchPluginCatalog({
-        q: deps.q,
-        category: deps.category,
-        cursor: deps.q ? undefined : deps.cursor,
-        featured: deps.featured,
-        isOfficial: deps.official,
-        executesCode: deps.executesCode,
-        ...(!deps.q && deps.sort === "downloads" ? { sort: deps.sort } : {}),
-        limit: PLUGINS_PAGE_SIZE,
+  loaderDeps: ({ search }) => {
+    const hasQuery = Boolean(search.q);
+    return {
+      q: search.q,
+      category: search.category,
+      topic: search.topic,
+      cursor: hasQuery ? undefined : search.cursor,
+      sort: hasQuery ? undefined : normalizeActivePluginSort(search.sort),
+    };
+  },
+  shouldReload: ({ deps, preload }) =>
+    !preload && manualSearchNavigation.pending && manualSearchNavigation.pending.query === deps.q
+      ? true
+      : undefined,
+  loader: {
+    // Scroll restoration needs the full list height, not a stale first-page render.
+    staleReloadMode: "blocking",
+    handler: async ({ deps, abortController, preload, location }): Promise<PluginsLoaderData> => {
+      const isManual = Boolean(
+        !preload &&
+        !abortController.signal.aborted &&
+        manualSearchNavigation.pending &&
+        manualSearchNavigation.pending.query === deps.q,
+      );
+      if (isManual) manualSearchNavigation.pending = null;
+      let data = await loadPluginsPageData({
+        ...deps,
+        ...(isManual ? { searchSource: "clawhub-web" as const } : {}),
+        signal: abortController.signal,
       });
-
-      return {
-        items: data?.items ?? [],
-        nextCursor: data?.nextCursor ?? null,
-        rateLimited: false,
-        retryAfterSeconds: null,
-        apiError: false,
-      };
-    } catch (error) {
-      if (isRateLimitedPackageApiError(error)) {
-        return {
-          items: [],
-          nextCursor: null,
-          rateLimited: true,
-          retryAfterSeconds: error.retryAfterSeconds,
-          apiError: false,
-        };
+      const pages =
+        !preload && !deps.q ? (pluginHistoryPages.get(location.state.__TSR_key ?? "") ?? 1) : 1;
+      let loadedPages = 1;
+      while (loadedPages < pages && data.nextCursor) {
+        const next = await loadPluginsPageData({
+          ...deps,
+          cursor: data.nextCursor,
+          signal: abortController.signal,
+        });
+        const loadMoreError = getLoadMoreError(next);
+        if (loadMoreError) return { ...data, loadedPages, loadMoreError };
+        data = { ...next, items: [...data.items, ...next.items] };
+        loadedPages++;
       }
-
-      return {
-        items: [],
-        nextCursor: null,
-        rateLimited: false,
-        retryAfterSeconds: null,
-        apiError: true,
-      };
-    }
+      return { ...data, loadedPages };
+    },
   },
   component: PluginsIndex,
 });
 
+function getLoadMoreError(data: PluginsLoaderData) {
+  return data.rateLimited
+    ? `Too many requests. Try again ${formatRetryDelay(data.retryAfterSeconds)}.`
+    : data.apiError
+      ? "Unable to load more plugins."
+      : null;
+}
+
 function PluginsIndexPending() {
   return (
-    <main className="browse-page">
+    <main className="browse-page browse-page-borderless-header plugins-browse-page catalog-browse-page">
       <div className="browse-page-header">
-        <button className="browse-sidebar-toggle" type="button" disabled>
-          Filters
-        </button>
         <h1 className="browse-title">Plugins</h1>
       </div>
-      <div className="browse-page-search">
-        <Search size={15} className="navbar-search-icon" aria-hidden="true" />
-        <input className="browse-search-input" placeholder="Search plugins..." disabled />
-      </div>
-      <div className="browse-layout">
-        <BrowseSidebar
+      <BrowseControls>
+        <BrowseSearchInput
+          label="plugin search"
+          placeholder="Search plugins..."
+          value=""
+          onChange={() => {}}
+          onClear={() => {}}
+          disabled
+        />
+        <BrowseCategorySelect
           categories={PLUGIN_CATEGORIES}
-          activeCategory={undefined}
-          onCategoryChange={() => {}}
-          sortOptions={[
-            { value: "featured", label: "Featured" },
-            { value: "downloads", label: "Most downloaded" },
-            { value: "updated", label: "Recently updated" },
-          ]}
-          activeSort="updated"
-          onSortChange={() => {}}
-          filters={[
-            { key: "official", label: "Official only", active: false },
-            { key: "executesCode", label: "Executes code", active: false },
-          ]}
-          onFilterToggle={() => {}}
+          value={undefined}
+          onChange={() => {}}
+          responsive
+        />
+      </BrowseControls>
+      <div className="browse-layout browse-layout-with-sidebar">
+        <BrowseCategorySidebar
+          ariaLabel="Plugin categories"
+          categories={PLUGIN_CATEGORIES}
+          value={undefined}
+          onChange={() => {}}
+          disabled
         />
         <div className="browse-results">
-          <div className="browse-results-toolbar">
-            <span className="browse-results-count">Loading results</span>
-            <div className="browse-view-toggle">
-              <button className="browse-view-btn is-active" type="button" disabled>
-                List
-              </button>
-              <button className="browse-view-btn" type="button" disabled>
-                Grid
-              </button>
-            </div>
-          </div>
-          <BrowseResultsSkeleton />
+          <BrowseResultsSkeleton showCategoryColumn={false} />
         </div>
       </div>
     </main>
@@ -267,121 +371,106 @@ function PluginsIndexPending() {
 }
 
 function PluginsIndex() {
-  const search = Route.useSearch();
+  const routeSearch = Route.useSearch();
   const navigate = Route.useNavigate();
-  const loaderData = Route.useLoaderData() as PluginsLoaderData | undefined;
+  const { search, activeTopic } = useBrowseTopicSearch(routeSearch, navigate);
+  const initialLoaderData = Route.useLoaderData() as PluginsLoaderData | undefined;
+  const [catalogState, setCatalogState] = useState(() => ({
+    loaderData: initialLoaderData,
+    data: initialLoaderData ?? createPluginsLoadingData(),
+    loadMoreError: initialLoaderData?.loadMoreError ?? null,
+  }));
+  const catalogData =
+    catalogState.loaderData === initialLoaderData
+      ? catalogState.data
+      : (initialLoaderData ?? catalogState.data);
+
+  const loadMoreError =
+    catalogState.loaderData === initialLoaderData
+      ? catalogState.loadMoreError
+      : (initialLoaderData?.loadMoreError ?? null);
 
   // Defensive handling for when loader data is unavailable (SSR errors, etc.)
-  const items = loaderData?.items ?? [];
-  const nextCursor = loaderData?.nextCursor ?? null;
-  const rateLimited = loaderData?.rateLimited ?? false;
-  const retryAfterSeconds = loaderData?.retryAfterSeconds ?? null;
-  const apiError = loaderData?.apiError ?? !loaderData;
-  const view = normalizePluginView(search.view) ?? "list";
+  const items = catalogData.items;
+  const nextCursor = catalogData.nextCursor;
+  const rateLimited = catalogData.rateLimited;
+  const retryAfterSeconds = catalogData.retryAfterSeconds;
+  const isLoading = catalogData.isLoading ?? false;
+  const apiError = catalogData.apiError ?? false;
 
   const [query, setQuery] = useState(search.q ?? "");
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const loadMoreInFlightRef = useRef(false);
+  const loadMoreAbortControllerRef = useRef<AbortController | null>(null);
+  const searchNavigateTimer = useRef<number>(0);
+  const lastManualQueryRef = useRef<string | null>(null);
 
   useEffect(() => {
-    setQuery(search.q ?? "");
+    // An older navigation must not overwrite text queued for the next search.
+    if (!searchNavigateTimer.current) setQuery(search.q ?? "");
   }, [search.q]);
 
   const hasQuery = Boolean(search.q?.trim());
+  const hasActiveFilters = hasQuery || Boolean(search.category) || Boolean(activeTopic);
+  const shouldResolveTotalCount =
+    !hasActiveFilters && !search.cursor && catalogData.totalCount == null;
+  const totalCountQueries = useMemo(() => {
+    const queries: RequestForQueries = {};
+    if (shouldResolveTotalCount) {
+      queries.totalPluginsCount = { query: api.packages.countPublicPlugins, args: {} };
+    }
+    return queries;
+  }, [shouldResolveTotalCount]);
+  const { totalPluginsCount } = useQueries(totalCountQueries);
+  const totalCount =
+    catalogData.totalCount ?? (typeof totalPluginsCount === "number" ? totalPluginsCount : null);
+  const formattedCount = !hasActiveFilters && !search.cursor ? formatBrowseCount(totalCount) : null;
+
+  useEffect(() => {
+    if (initialLoaderData) {
+      loadMoreAbortControllerRef.current?.abort();
+      loadMoreAbortControllerRef.current = null;
+      setIsLoadingMore(false);
+      loadMoreInFlightRef.current = false;
+      setCatalogState({
+        loaderData: initialLoaderData,
+        data: initialLoaderData,
+        loadMoreError: initialLoaderData.loadMoreError ?? null,
+      });
+    }
+    return () => loadMoreAbortControllerRef.current?.abort();
+  }, [initialLoaderData]);
 
   const activeCategory = search.category;
-
-  const activeSort = hasQuery
-    ? (search.sort ?? "relevance")
-    : search.featured
-      ? "featured"
-      : (search.sort ?? "updated");
-  const visibleItems = useMemo(
-    () => (hasQuery ? sortPluginSearchItems(items, activeSort as PluginSort) : items),
-    [activeSort, hasQuery, items],
+  const categoryTopics = useQuery(
+    api.catalogTopics.listTopByCategory,
+    activeCategory
+      ? {
+          kind: "plugin",
+          category: activeCategory,
+        }
+      : "skip",
   );
-  const hasPreviousPage = Boolean(!hasQuery && search.cursor);
-  const hasNextPage = Boolean(!hasQuery && nextCursor);
-  const headingCount = formatPluginHeadingCount(visibleItems.length, hasNextPage, hasPreviousPage);
-  const resultsCount = formatPluginResultsCount(visibleItems.length, hasNextPage, hasPreviousPage);
 
-  const sortOptions = useMemo(() => {
-    if (hasQuery) {
-      return [
-        { value: "relevance", label: "Relevance" },
-        { value: "downloads", label: "Most downloaded" },
-        { value: "updated", label: "Recently updated" },
-        { value: "newest", label: "Newest" },
-        { value: "name", label: "Name" },
-      ];
-    }
-    return [
-      { value: "featured", label: "Featured" },
-      { value: "downloads", label: "Most downloaded" },
-      { value: "updated", label: "Recently updated" },
-    ];
-  }, [hasQuery]);
-
-  const handleFilterToggle = (key: string) => {
-    if (key === "official") {
-      void navigate({
-        search: (prev: PluginSearchState) => ({
-          ...prev,
-          cursor: undefined,
-          official: prev.official ? undefined : true,
-        }),
-      });
-    } else if (key === "executesCode") {
-      void navigate({
-        search: (prev: PluginSearchState) => ({
-          ...prev,
-          cursor: undefined,
-          executesCode: prev.executesCode ? undefined : true,
-        }),
-      });
-    }
-  };
-
-  const handleSortChange = (value: string) => {
-    if (value === "featured") {
-      void navigate({
-        search: (prev: PluginSearchState) => ({
-          ...prev,
-          cursor: undefined,
-          featured: true,
-          family: undefined,
-          q: undefined,
-          sort: undefined,
-        }),
-      });
-      return;
-    }
-
-    if (hasQuery) {
-      void navigate({
-        search: (prev: PluginSearchState) => ({
-          ...prev,
-          cursor: undefined,
-          family: undefined,
-          featured: undefined,
-          sort: parsePluginSort(value) === "relevance" ? undefined : parsePluginSort(value),
-        }),
-        replace: true,
-      });
-      return;
-    }
-
-    void navigate({
-      search: (prev: PluginSearchState) => ({
-        ...prev,
-        cursor: undefined,
-        family: undefined,
-        featured: undefined,
-        sort: parsePluginSort(value) === "updated" ? undefined : parsePluginSort(value),
-      }),
-      replace: true,
-    });
-  };
-
+  const activeSort: PluginSort =
+    search.sort === "installs"
+      ? "downloads"
+      : search.sort === "relevance" || search.sort === "newest" || search.sort === "name"
+        ? "recommended"
+        : (search.sort ?? "recommended");
+  useAnalyticsSearchResults({
+    filter: analyticsSearchFilter(search),
+    query: search.q,
+    count: items.length,
+    loading: isLoading,
+    failed: apiError || rateLimited,
+    context: "plugins",
+    complete: !nextCursor && items.length < PLUGINS_PAGE_SIZE,
+  });
+  const visibleItems = useMemo(() => {
+    return hasQuery ? sortPluginSearchItems(items, activeSort) : items;
+  }, [activeSort, hasQuery, items]);
   const handleCategoryChange = (slug: string | undefined) => {
     const category = slug && isPluginCategorySlug(slug) ? slug : undefined;
     void navigate({
@@ -390,126 +479,216 @@ function PluginsIndex() {
         cursor: undefined,
         family: undefined,
         category,
-        featured: undefined,
-        sort: undefined,
+        topic: undefined,
       }),
       replace: true,
     });
   };
 
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleTopicChange = (topic: string | undefined) => {
     void navigate({
-      search: (prev: PluginSearchState) => ({
-        ...prev,
-        cursor: undefined,
-        family: undefined,
-        q: query.trim() || undefined,
-        featured: undefined,
-        sort: undefined,
-      }),
-    });
-  };
-
-  const handleToggleView = () => {
-    void navigate({
-      search: (prev: PluginSearchState) => ({
-        ...prev,
-        view: normalizePluginView(prev.view) === "grid" ? undefined : "grid",
-      }),
+      search: (prev: PluginSearchState) =>
+        sanitizeBrowseTopicSearch(
+          {
+            ...prev,
+            cursor: undefined,
+            family: undefined,
+          },
+          topic ?? null,
+        ),
       replace: true,
     });
   };
 
-  const handleClear = () => {
-    void navigate({
-      search: (prev: PluginSearchState) => ({
-        ...prev,
-        cursor: undefined,
-        family: undefined,
-        q: undefined,
-        category: undefined,
-        official: undefined,
-        executesCode: undefined,
-        featured: undefined,
-        sort: undefined,
-      }),
-      replace: true,
-    });
+  useEffect(() => {
+    return () => window.clearTimeout(searchNavigateTimer.current);
+  }, []);
+
+  const navigateToPluginSearch = useCallback(
+    (next: string, replace: boolean) => {
+      const trimmed = next.trim();
+      const intent = trimmed && lastManualQueryRef.current !== trimmed ? { query: trimmed } : null;
+      manualSearchNavigation.pending = intent;
+      lastManualQueryRef.current = trimmed || null;
+      void navigate({
+        search: (prev: PluginSearchState) => ({
+          ...prev,
+          cursor: undefined,
+          family: undefined,
+          q: trimmed ? next : undefined,
+          new: undefined,
+          featured: undefined,
+          sort: undefined,
+        }),
+        replace,
+      }).finally(() => {
+        if (manualSearchNavigation.pending === intent) manualSearchNavigation.pending = null;
+      });
+    },
+    [navigate],
+  );
+
+  const handleQueryChange = useCallback(
+    (next: string) => {
+      setQuery(next);
+      window.clearTimeout(searchNavigateTimer.current);
+      searchNavigateTimer.current = window.setTimeout(() => {
+        searchNavigateTimer.current = 0;
+        navigateToPluginSearch(next, true);
+      }, 250);
+    },
+    [navigateToPluginSearch],
+  );
+
+  const handleSearchSubmit = () => {
+    emitPublicSearchSubmission(query, "plugins", "catalog");
+    window.clearTimeout(searchNavigateTimer.current);
+    searchNavigateTimer.current = 0;
+    navigateToPluginSearch(query, false);
+  };
+
+  const handleClearSearch = () => {
+    window.clearTimeout(searchNavigateTimer.current);
+    searchNavigateTimer.current = 0;
+    lastManualQueryRef.current = null;
+    manualSearchNavigation.pending = null;
     setQuery("");
+    searchInputRef.current?.focus();
+    void navigate({
+      search: (prev: PluginSearchState) => ({
+        ...prev,
+        q: undefined,
+        cursor: undefined,
+        sort: undefined,
+        featured: undefined,
+      }),
+      replace: true,
+    });
   };
+  const canLoadMore =
+    !hasQuery &&
+    !isLoading &&
+    !apiError &&
+    !rateLimited &&
+    !loadMoreError &&
+    Boolean(nextCursor) &&
+    !isLoadingMore;
+
+  const loadMore = useCallback(async () => {
+    if (!nextCursor || loadMoreInFlightRef.current) return;
+    const controller = new AbortController();
+    const historyKey = window.history.state?.__TSR_key as string | undefined;
+    loadMoreAbortControllerRef.current = controller;
+    loadMoreInFlightRef.current = true;
+    setIsLoadingMore(true);
+    try {
+      const data = await loadPluginsPageData({
+        q: search.q,
+        category: search.category,
+        topic: search.topic,
+        cursor: nextCursor,
+        sort: normalizeActivePluginSort(search.sort),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const loadedPages = (catalogData.loadedPages ?? 1) + 1;
+      if (historyKey && !getLoadMoreError(data)) {
+        pluginHistoryPages.delete(historyKey);
+        pluginHistoryPages.set(historyKey, loadedPages);
+        if (pluginHistoryPages.size > 20) {
+          pluginHistoryPages.delete(pluginHistoryPages.keys().next().value!);
+        }
+      }
+      setCatalogState((previous) => {
+        if (previous.loaderData !== initialLoaderData) return previous;
+        // A failed later page must not hide loaded rows or discard their retry cursor.
+        if (data.apiError || data.rateLimited) {
+          return {
+            ...previous,
+            loadMoreError: getLoadMoreError(data),
+          };
+        }
+        return {
+          ...previous,
+          loadMoreError: null,
+          data: {
+            ...data,
+            loadedPages,
+            items: [...previous.data.items, ...data.items],
+          },
+        };
+      });
+    } catch (error) {
+      if (!isNavigationAbortError(controller.signal)) throw error;
+    } finally {
+      if (loadMoreAbortControllerRef.current === controller) {
+        loadMoreAbortControllerRef.current = null;
+        setIsLoadingMore(false);
+        loadMoreInFlightRef.current = false;
+      }
+    }
+  }, [
+    catalogData.loadedPages,
+    initialLoaderData,
+    nextCursor,
+    search.category,
+    search.q,
+    search.sort,
+    search.topic,
+  ]);
+
+  const loadMoreRef = useLoadMoreObserver(canLoadMore, loadMore);
 
   return (
-    <main className="browse-page">
+    <main className="browse-page browse-page-borderless-header plugins-browse-page catalog-browse-page">
       <div className="browse-page-header">
-        <button
-          className="browse-sidebar-toggle"
-          type="button"
-          onClick={() => setSidebarOpen(!sidebarOpen)}
-          aria-label="Toggle filters"
-        >
-          Filters
-        </button>
-        <h1 className="browse-title">
-          Plugins <span className="browse-count">{headingCount}</span>
-        </h1>
+        <div className="browse-page-header-main">
+          <h1 className="browse-title">
+            Plugins
+            {formattedCount ? (
+              <>
+                {" "}
+                <span className="browse-count">{formattedCount}</span>
+              </>
+            ) : null}
+          </h1>
+        </div>
       </div>
-      <form className="browse-page-search" onSubmit={handleSearch}>
-        <Search size={15} className="navbar-search-icon" aria-hidden="true" />
-        <input
-          className="browse-search-input"
+      <BrowseControls>
+        <BrowseSearchInput
+          inputRef={searchInputRef}
+          focusShortcut
+          label="plugin search"
           placeholder="Search plugins..."
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={handleQueryChange}
+          onClear={handleClearSearch}
+          onSubmit={handleSearchSubmit}
         />
-      </form>
-      <div className={`browse-layout${sidebarOpen ? " sidebar-open" : ""}`}>
-        <BrowseSidebar
+        <BrowseCategorySelect
           categories={PLUGIN_CATEGORIES}
-          activeCategory={activeCategory}
-          onCategoryChange={handleCategoryChange}
-          sortOptions={sortOptions}
-          activeSort={activeSort}
-          onSortChange={handleSortChange}
-          filters={[
-            { key: "official", label: "Official only", active: search.official ?? false },
-            { key: "executesCode", label: "Executes code", active: search.executesCode ?? false },
-          ]}
-          onFilterToggle={handleFilterToggle}
+          value={activeCategory}
+          onChange={handleCategoryChange}
+          responsive
+        />
+        <BrowseTopicChips
+          topics={categoryTopics ?? []}
+          activeTopic={activeTopic}
+          onChange={handleTopicChange}
+          loading={Boolean(activeCategory && categoryTopics === undefined)}
+        />
+      </BrowseControls>
+      <div className="browse-layout browse-layout-with-sidebar">
+        <BrowseCategorySidebar
+          ariaLabel="Plugin categories"
+          categories={PLUGIN_CATEGORIES}
+          value={activeCategory}
+          onChange={handleCategoryChange}
         />
         <div className="browse-results">
-          <div className="browse-results-toolbar">
-            <span className="browse-results-count">
-              {resultsCount}
-              {hasQuery ||
-              search.category ||
-              search.official ||
-              search.executesCode ||
-              search.featured ? (
-                <button className="browse-clear-btn" type="button" onClick={handleClear}>
-                  Clear
-                </button>
-              ) : null}
-            </span>
-            <div className="browse-view-toggle">
-              <button
-                className={`browse-view-btn${view === "list" ? " is-active" : ""}`}
-                type="button"
-                onClick={view === "grid" ? handleToggleView : undefined}
-              >
-                List
-              </button>
-              <button
-                className={`browse-view-btn${view === "grid" ? " is-active" : ""}`}
-                type="button"
-                onClick={view === "list" ? handleToggleView : undefined}
-              >
-                Grid
-              </button>
-            </div>
-          </div>
-
-          {apiError ? (
+          {isLoading ? (
+            <BrowseResultsSkeleton showCategoryColumn={false} />
+          ) : apiError ? (
             <div className="empty-state">
               <PackageSearch size={22} className="empty-state-icon" aria-hidden="true" />
               <p className="empty-state-title">Unable to load plugins</p>
@@ -527,46 +706,30 @@ function PluginsIndex() {
             <div className="empty-state">
               <p className="empty-state-title">No plugins found</p>
               <p className="empty-state-body">Try a different search term or remove filters.</p>
+              <Button asChild size="sm" className="mt-4">
+                <Link
+                  to="/add"
+                  search={{ kind: "plugin", ownerHandle: undefined, method: undefined }}
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  Add a plugin
+                </Link>
+              </Button>
             </div>
           ) : (
-            <div className={view === "grid" ? "grid" : "results-list"}>
-              {visibleItems.map((item) => (
-                <PluginListItem
-                  key={item.name}
-                  item={item}
-                  variant={view === "grid" ? "card" : "list"}
-                />
-              ))}
+            <div className="browse-list-stack">
+              <div className="results-list">
+                <PluginResultItems items={visibleItems} />
+              </div>
             </div>
           )}
 
-          {!hasQuery && (search.cursor || nextCursor) ? (
-            <div className="mt-5 flex justify-center gap-3">
-              {search.cursor ? (
-                <Button
-                  type="button"
-                  onClick={() => {
-                    void navigate({
-                      search: (prev: PluginSearchState) => ({ ...prev, cursor: undefined }),
-                    });
-                  }}
-                >
-                  First page
-                </Button>
-              ) : null}
-              {nextCursor ? (
-                <Button
-                  variant="primary"
-                  type="button"
-                  onClick={() => {
-                    void navigate({
-                      search: (prev: PluginSearchState) => ({ ...prev, cursor: nextCursor }),
-                    });
-                  }}
-                >
-                  Next page
-                </Button>
-              ) : null}
+          {!isLoading && !hasQuery && (nextCursor || isLoadingMore) ? (
+            <div ref={loadMoreRef} className="mt-5 flex flex-col items-center gap-3">
+              {loadMoreError ? <p role="status">{loadMoreError}</p> : null}
+              <Button variant="primary" type="button" onClick={loadMore} disabled={isLoadingMore}>
+                {isLoadingMore ? "Loading..." : loadMoreError ? "Try again" : "Load more"}
+              </Button>
             </div>
           ) : null}
         </div>

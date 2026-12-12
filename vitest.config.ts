@@ -3,8 +3,10 @@ import { defineConfig } from "vitest/config";
 
 const require = createRequire(import.meta.url);
 const testingLibraryRequire = createRequire(require.resolve("@testing-library/react"));
+const recordCiObservations = process.env.CLAWHUB_CI_TEST_OBSERVATIONS === "1";
 
 export default defineConfig({
+  ...(recordCiObservations ? { cacheDir: ".artifacts/ci-test-observations/cache" } : {}),
   resolve: {
     dedupe: ["react", "react-dom"],
     alias: [
@@ -17,11 +19,18 @@ export default defineConfig({
         replacement: testingLibraryRequire.resolve("react/jsx-runtime"),
       },
       { find: "react-dom/client", replacement: testingLibraryRequire.resolve("react-dom/client") },
+      { find: "react-dom/server", replacement: testingLibraryRequire.resolve("react-dom/server") },
       { find: "react-dom", replacement: testingLibraryRequire.resolve("react-dom") },
       { find: "react", replacement: testingLibraryRequire.resolve("react") },
     ],
   },
   test: {
+    ...(recordCiObservations
+      ? {
+          experimental: { recordDependencies: true },
+          reporters: ["default", "./scripts/ci-test-observations.mjs"],
+        }
+      : {}),
     environment: "jsdom",
     environmentOptions: {
       jsdom: {
@@ -34,13 +43,17 @@ export default defineConfig({
     hookTimeout: 15_000,
     exclude: [
       "**/node_modules/**",
+      "**/.artifacts/**",
+      "artifacts/**",
       "**/.vercel/output/**",
       "**/.output/**",
       "**/.nitro/**",
       "**/dist/**",
       "**/coverage/**",
       "**/convex/_generated/**",
+      ".github/scripts/catalog-feed-schema-version-guard.test.cjs",
       "packages/clawhub/**",
+      "packages/clawhub-admin/**",
       "e2e/**",
       "**/*.e2e.test.ts",
     ],
@@ -63,6 +76,7 @@ export default defineConfig({
       ],
       exclude: [
         "node_modules/",
+        ".artifacts/",
         ".vercel/output/",
         ".output/",
         ".nitro/",

@@ -1,7 +1,7 @@
 ---
 summary: "How ClawHub reports, moderation holds, hidden listings, bans, and account standing work."
 read_when:
-  - Reporting a skill, plugin, package, or comment
+  - Reporting a skill, plugin, or package
   - Recovering from a held, hidden, or blocked listing
   - Understanding ClawHub moderation, bans, or account standing
 title: "Moderation and Account Safety"
@@ -19,11 +19,13 @@ This page covers moderation and account standing. For audit labels such as
 `Pass`, `Review`, `Warn`, `Malicious`, and risk level, see
 [Security Audits](./security-audits.md).
 
-See also [Acceptable usage](./acceptable-usage.md).
+See also [Security](./security.md) and
+[Acceptable usage](./acceptable-usage.md). For copyright or other content
+rights concerns, use [Content Rights Requests](./content-rights.md).
 
 ## Reports
 
-Signed-in users can report skills, plugins, packages, and comments.
+Signed-in users can report skills, plugins, and packages.
 
 Use ClawHub reports only for unsafe marketplace content, such as:
 
@@ -31,7 +33,7 @@ Use ClawHub reports only for unsafe marketplace content, such as:
 - misleading metadata
 - undeclared credentials or permission requirements
 - suspicious install instructions
-- scam comments or impersonation
+- impersonation
 - bad-faith registrations or trademark misuse
 - content that violates [Acceptable usage](./acceptable-usage.md)
 
@@ -50,6 +52,18 @@ advisories for vulnerabilities in third-party skills or plugins.
 
 Good reports are specific and actionable. Abuse of reporting can itself lead to
 account action.
+
+## Org and namespace claims
+
+Org, brand, package-scope, owner-handle, or namespace ownership disputes should
+use the [Org and Namespace Claims](./namespace-claims.md) process, not the
+in-product report flow or the account appeal form.
+
+Use that process when you need ClawHub staff to review non-sensitive proof that a
+namespace should be reserved, transferred, renamed, hidden, quarantined, aliased,
+or otherwise reviewed. Do not include secrets, private documents, private legal
+files, personal identity documents, API tokens, or DNS challenge tokens in a
+public issue.
 
 ## Moderation holds
 
@@ -76,12 +90,23 @@ listing can return to public surfaces.
 
 Accounts that violate ClawHub policy may lose publishing access. Severe abuse can
 result in account bans, token revocation, hidden content, or removed listings.
+Publisher abuse pressure signals are checked daily. Signals that reach
+ClawHub's potential-ban threshold can trigger an automatic warning. If the next
+eligible scan after the warning deadline still places the publisher in the
+potential-ban threshold, ClawHub may apply the account action automatically.
+Lower-confidence and bounded temporal review signals stay out of automatic
+enforcement.
 
 Deleted, banned, or disabled accounts cannot use ClawHub API tokens. If CLI auth
 starts failing after account action, sign in to the web UI to review account
-state. If sign-in or normal CLI access is blocked,
-[open a GitHub issue](https://github.com/openclaw/clawhub/issues/new) for
-recovery review.
+state. If sign-in or normal CLI access is blocked by a ban or disabled account,
+use the [ClawHub appeal form](https://appeals.openclaw.ai/) for recovery review.
+
+If a scanner-triggered email names a skill or plugin version as malicious,
+download the stored scan results for the blocked submitted version:
+`clawhub scan download <slug> --version <version>`. For plugins, add
+`--kind plugin`. Review the scan output, fix the listing, increment the version
+number, and upload the fixed version.
 
 ## Publisher guidance
 

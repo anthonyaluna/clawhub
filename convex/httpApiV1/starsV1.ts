@@ -1,7 +1,14 @@
+import { ConvexError } from "convex/values";
 import { internal } from "../_generated/api";
 import type { ActionCtx } from "../_generated/server";
 import { applyRateLimit } from "../lib/httpRateLimit";
 import { getPathSegments, json, requireApiTokenUserOrResponse, text } from "./shared";
+
+function getOwnerHandleParam(request: Request) {
+  const url = new URL(request.url);
+  const value = url.searchParams.get("ownerHandle") ?? url.searchParams.get("owner");
+  return value?.trim().replace(/^@+/, "") || undefined;
+}
 
 export async function starsPostRouterV1Handler(ctx: ActionCtx, request: Request) {
   const rate = await applyRateLimit(ctx, request, "write");
@@ -15,7 +22,11 @@ export async function starsPostRouterV1Handler(ctx: ActionCtx, request: Request)
   if (!auth.ok) return auth.response;
 
   try {
-    const skill = await ctx.runQuery(internal.skills.getSkillBySlugInternal, { slug });
+    const ownerHandle = getOwnerHandleParam(request);
+    const skill = await ctx.runQuery(internal.skills.getSkillBySlugInternal, {
+      slug,
+      ...(ownerHandle ? { ownerHandle } : {}),
+    });
     if (!skill) return text("Skill not found", 404, rate.headers);
 
     const result = await ctx.runMutation(internal.stars.addStarInternal, {
@@ -24,7 +35,11 @@ export async function starsPostRouterV1Handler(ctx: ActionCtx, request: Request)
     });
     return json(result, 200, rate.headers);
   } catch (e) {
-    if (e instanceof Error && e.message === "Skill not found") {
+    // Convex preserves application error data across the mutation RPC boundary.
+    if (
+      (e instanceof ConvexError && e.data === "Skill not found") ||
+      (e instanceof Error && e.message === "Skill not found")
+    ) {
       return text("Skill not found", 404, rate.headers);
     }
     return text(errorMessage(e, "Unable to star skill."), 400, rate.headers);
@@ -43,7 +58,11 @@ export async function starsDeleteRouterV1Handler(ctx: ActionCtx, request: Reques
   if (!auth.ok) return auth.response;
 
   try {
-    const skill = await ctx.runQuery(internal.skills.getSkillBySlugInternal, { slug });
+    const ownerHandle = getOwnerHandleParam(request);
+    const skill = await ctx.runQuery(internal.skills.getSkillBySlugInternal, {
+      slug,
+      ...(ownerHandle ? { ownerHandle } : {}),
+    });
     if (!skill) return text("Skill not found", 404, rate.headers);
 
     const result = await ctx.runMutation(internal.stars.removeStarInternal, {

@@ -1,6 +1,11 @@
 /* @vitest-environment node */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+// Route behavior assumes verified ingress; trust validation is covered by httpRateLimit.edge.test.ts.
+vi.mock("./lib/verifiedClientIp", () => ({
+  getVerifiedClientIp: async () => "203.0.113.1",
+}));
+
 vi.mock("./lib/apiTokenAuth", () => ({
   getOptionalApiTokenUser: vi.fn(),
   requireApiTokenUser: vi.fn(),
@@ -15,10 +20,25 @@ const { getOptionalApiTokenUser, requireApiTokenUser, requirePackagePublishAuth 
   await import("./lib/apiTokenAuth");
 const { publishVersionForUser } = await import("./skills");
 const { __handlers } = await import("./httpApi");
-const { hashSkillFiles } = await import("./lib/skills");
+const { hashSkillFiles } = await import("./lib/skills/fileHash");
 
 function makeCtx(partial: Record<string, unknown>) {
-  return partial as unknown as import("./_generated/server").ActionCtx;
+  const partialRunMutation =
+    typeof partial.runMutation === "function"
+      ? (partial.runMutation as (mutation: unknown, args: Record<string, unknown>) => unknown)
+      : null;
+  const runMutation = vi.fn(async (mutation: unknown, args: Record<string, unknown>) => {
+    if (
+      typeof args.name === "string" &&
+      typeof args.key === "string" &&
+      typeof args.ttlMs === "number" &&
+      !("config" in args)
+    ) {
+      return { action: "retained" };
+    }
+    return partialRunMutation ? await partialRunMutation(mutation, args) : null;
+  });
+  return { ...partial, runMutation } as unknown as import("./_generated/server").ActionCtx;
 }
 
 describe("httpApi handlers", () => {
@@ -43,6 +63,7 @@ describe("httpApi handlers", () => {
       {
         score: 1,
         skill: { slug: "a", displayName: "A", summary: null, updatedAt: 1 },
+        ownerHandle: "openclaw",
         version: null,
       },
     ]);
@@ -59,6 +80,7 @@ describe("httpApi handlers", () => {
     expect(response.status).toBe(200);
     const json = await response.json();
     expect(json.results[0].slug).toBe("a");
+    expect(json.results[0].ownerHandle).toBe("openclaw");
   });
 
   it("searchSkillsHttp forwards highlightedOnly", async () => {
@@ -72,6 +94,31 @@ describe("httpApi handlers", () => {
       limit: undefined,
       highlightedOnly: true,
       nonSuspiciousOnly: undefined,
+    });
+  });
+
+  it("searchSkillsHttp preserves canonical mixed action shape and order", async () => {
+    const ordered = [
+      {
+        id: "skills-sh:acme/skills/calendar",
+        source: "skills-sh",
+        slug: "calendar",
+        canonicalUrl: "/skills-sh/acme/skills/calendar",
+      },
+      {
+        id: "clawhub:skills:calendar",
+        source: "clawhub",
+        slug: "calendar-native",
+        canonicalUrl: "/openclaw/skills/calendar-native",
+      },
+    ];
+    const response = await __handlers.searchSkillsHandler(
+      makeCtx({ runAction: vi.fn().mockResolvedValue(ordered) }),
+      new Request("https://example.com/api/search?q=calendar"),
+    );
+
+    await expect(response.json()).resolves.toEqual({
+      results: [ordered[0], { ...ordered[1], owner: null }],
     });
   });
 
@@ -146,6 +193,19 @@ describe("httpApi handlers", () => {
       new Request("https://example.com/api/skill?slug=missing"),
     );
     expect(response.status).toBe(404);
+  });
+
+  it("getSkillHttp returns ownerHandle guidance when the slug is ambiguous", async () => {
+    const runQuery = vi.fn().mockResolvedValue({ skill: null, ambiguous: true });
+    const response = await __handlers.getSkillHandler(
+      makeCtx({ runQuery }),
+      new Request("https://example.com/api/skill?slug=demo"),
+    );
+
+    expect(response.status).toBe(409);
+    const body = await response.text();
+    expect(body).toContain('Ambiguous skill slug "demo"');
+    expect(body).toContain("/api/skill?slug=demo&ownerHandle=<owner>");
   });
 
   it("getSkillHttp returns payload with owner and latestVersion", async () => {
@@ -223,6 +283,24 @@ describe("httpApi handlers", () => {
     expect(response.status).toBe(404);
   });
 
+  it("resolveSkillVersionHttp returns ownerHandle guidance when the slug is ambiguous", async () => {
+    const hash = "a".repeat(64);
+    const runQuery = vi.fn().mockResolvedValue({
+      match: null,
+      latestVersion: null,
+      ambiguous: true,
+    });
+    const response = await __handlers.resolveSkillVersionHandler(
+      makeCtx({ runQuery }),
+      new Request(`https://example.com/api/skill/resolve?slug=demo&hash=${hash}`),
+    );
+
+    expect(response.status).toBe(409);
+    const body = await response.text();
+    expect(body).toContain('Ambiguous skill slug "demo"');
+    expect(body).toContain(`/api/skill/resolve?slug=demo&ownerHandle=<owner>&hash=${hash}`);
+  });
+
   it("resolveSkillVersionHttp returns match and latestVersion", async () => {
     const matchHash = await hashSkillFiles([{ path: "SKILL.md", sha256: "abc" }]);
     const runQuery = vi.fn().mockResolvedValueOnce({
@@ -267,7 +345,111 @@ describe("httpApi handlers", () => {
     expect(json.user.handle).toBe("p");
   });
 
-  it("cliTelemetryInstallHttp forwards roots and returns ok", async () => {
+  it("cliTelemetryInstallHttp forwards one install event and returns ok", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
+    const runMutation = vi.fn().mockResolvedValue(null);
+    const response = await __handlers.cliTelemetryInstallHandler(
+      makeCtx({ runMutation }),
+      new Request("https://x/api/cli/telemetry/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event: "install",
+          slug: "weather",
+          ownerHandle: "openclaw",
+          sourceRef: "skills-sh:openclaw/skills/weather",
+          sourceKind: "skills-sh",
+          sourceRepository: "openclaw/skills",
+          sourcePath: "skills/weather",
+          sourceUrl: "https://github.com/openclaw/skills/tree/abc/skills/weather",
+          canonicalRef: "@openclaw/weather",
+          clawhubScan: "scanned",
+          trustLabel: "Scanned by ClawHub",
+          version: "1.0.0",
+          rootId: "abc",
+          rootLabel: "~/skills",
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+      userId: "users:1",
+      slug: "weather",
+      ownerHandle: "openclaw",
+      sourceRef: "skills-sh:openclaw/skills/weather",
+      sourceKind: "skills-sh",
+      sourceRepository: "openclaw/skills",
+      sourcePath: "skills/weather",
+      sourceUrl: "https://github.com/openclaw/skills/tree/abc/skills/weather",
+      canonicalRef: "@openclaw/weather",
+      clawhubScan: "scanned",
+      trustLabel: "Scanned by ClawHub",
+      version: "1.0.0",
+    });
+  });
+
+  it("cliTelemetryInstallHttp forwards a successful plugin install", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
+    const runMutation = vi.fn().mockResolvedValue(null);
+    const response = await __handlers.cliTelemetryInstallHandler(
+      makeCtx({ runMutation }),
+      new Request("https://x/api/cli/telemetry/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event: "plugin_install",
+          packageName: "@openclaw/voice-call",
+          version: "2026.7.23",
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+      userId: "users:1",
+      packageName: "@openclaw/voice-call",
+      version: "2026.7.23",
+    });
+  });
+
+  it("cliTelemetryInstallHttp rejects malformed plugin install reports", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
+    const runMutation = vi.fn();
+    const response = await __handlers.cliTelemetryInstallHandler(
+      makeCtx({ runMutation }),
+      new Request("https://x/api/cli/telemetry/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event: "plugin_install", version: "2026.7.23" }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("cliTelemetryInstallHttp accepts unknown plugin packages as telemetry no-ops", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
+    const runMutation = vi.fn().mockResolvedValue(null);
+    const response = await __handlers.cliTelemetryInstallHandler(
+      makeCtx({ runMutation }),
+      new Request("https://x/api/cli/telemetry/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event: "plugin_install",
+          packageName: "@missing/plugin",
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
+  it("cliTelemetryInstallHttp accepts legacy roots snapshots", async () => {
     vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
     const runMutation = vi.fn().mockResolvedValue(null);
     const response = await __handlers.cliTelemetryInstallHandler(
@@ -280,90 +462,56 @@ describe("httpApi handlers", () => {
             {
               rootId: "abc",
               label: "~/skills",
-              skills: [{ slug: "weather", version: null }],
+              skills: [
+                { slug: "weather", version: "1.0.0" },
+                { slug: "calendar", version: null },
+              ],
             },
           ],
         }),
-      }),
-    );
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true });
-    expect(runMutation).toHaveBeenCalledTimes(1);
-  });
-
-  it("cliTelemetrySyncHttp remains a backwards-compatible alias", async () => {
-    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
-    const runMutation = vi.fn().mockResolvedValue(null);
-    const response = await __handlers.cliTelemetrySyncHandler(
-      makeCtx({ runMutation }),
-      new Request("https://x/api/cli/telemetry/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roots: [] }),
       }),
     );
 
     expect(response.status).toBe(200);
-    expect(runMutation).toHaveBeenCalledTimes(1);
-  });
-
-  it("cliTelemetrySyncHttp returns 400 on invalid payload", async () => {
-    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
-    const response = await __handlers.cliTelemetrySyncHandler(
-      makeCtx({ runMutation: vi.fn() }),
-      new Request("https://x/api/cli/telemetry/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roots: "nope" }),
-      }),
-    );
-    expect(response.status).toBe(400);
-  });
-
-  it("cliTelemetrySyncHttp forwards skill versions when provided", async () => {
-    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
-    const runMutation = vi.fn().mockResolvedValue(null);
-    await __handlers.cliTelemetrySyncHandler(
-      makeCtx({ runMutation }),
-      new Request("https://x/api/cli/telemetry/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          roots: [
-            {
-              rootId: "abc",
-              label: "~/skills",
-              skills: [{ slug: "weather", version: "1.0.0" }],
-            },
-          ],
-        }),
-      }),
-    );
-    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+    expect(await response.json()).toEqual({ ok: true });
+    expect(runMutation.mock.calls[0]?.[1]).toEqual({
       userId: "users:1",
-      roots: [
-        { rootId: "abc", label: "~/skills", skills: [{ slug: "weather", version: "1.0.0" }] },
+      skills: [
+        { slug: "weather", version: "1.0.0" },
+        { slug: "calendar", version: undefined },
       ],
     });
   });
 
-  it("cliTelemetrySyncHttp returns 400 on invalid json", async () => {
-    const request = new Request("https://x/api/cli/telemetry/sync", { method: "POST", body: "{" });
-    const response = await __handlers.cliTelemetrySyncHandler(makeCtx({}), request);
-    expect(response.status).toBe(400);
-  });
+  it("cliTelemetryInstallHttp chunks large legacy roots snapshots", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "users:1" } as never);
+    const runMutation = vi.fn().mockResolvedValue(null);
+    const skills = Array.from({ length: 101 }, (_, index) => ({
+      slug: `skill-${index}`,
+      version: "1.0.0",
+    }));
 
-  it("cliTelemetrySyncHttp returns 401 when unauthorized", async () => {
-    vi.mocked(requireApiTokenUser).mockRejectedValueOnce(new Error("Unauthorized"));
-    const response = await __handlers.cliTelemetrySyncHandler(
-      makeCtx({}),
-      new Request("https://x/api/cli/telemetry/sync", {
+    const response = await __handlers.cliTelemetryInstallHandler(
+      makeCtx({ runMutation }),
+      new Request("https://x/api/cli/telemetry/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roots: [] }),
+        body: JSON.stringify({
+          roots: [{ rootId: "abc", label: "~/skills", skills }],
+        }),
       }),
     );
-    expect(response.status).toBe(401);
+
+    expect(response.status).toBe(200);
+    expect(runMutation).toHaveBeenCalledTimes(2);
+    expect(runMutation.mock.calls[0]?.[1]).toMatchObject({
+      userId: "users:1",
+      skills: skills.slice(0, 100),
+    });
+    expect(runMutation.mock.calls[1]?.[1]).toMatchObject({
+      userId: "users:1",
+      skills: skills.slice(100),
+    });
   });
 
   it("cliDeviceCodeHttp rate limits and creates a device code", async () => {
@@ -371,20 +519,12 @@ describe("httpApi handlers", () => {
     const result = {
       device_code: "device",
       user_code: "ABCD-2345",
-      verification_uri: "https://clawhub.ai/cli/device?code=ABCD-2345",
+      verification_uri: "https://clawhub.ai/cli/device?user_code=ABCD-2345",
       expires_in: 900,
       interval: 5,
     };
-    const runQuery = vi.fn().mockResolvedValue({
-      allowed: true,
-      remaining: 300,
-      limit: 300,
-      resetAt: Date.now() + 60_000,
-    });
-    const runMutation = vi
-      .fn()
-      .mockResolvedValueOnce({ allowed: true, remaining: 299 })
-      .mockResolvedValueOnce(result);
+    const runQuery = vi.fn();
+    const runMutation = vi.fn().mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(result);
 
     const response = await __handlers.cliDeviceCodeHandler(
       makeCtx({ runQuery, runMutation }),
@@ -400,7 +540,12 @@ describe("httpApi handlers", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("RateLimit-Limit")).toBe("300");
+    expect(runMutation.mock.calls[0]?.[1]).toMatchObject({
+      name: "writeIp",
+      config: expect.objectContaining({ rate: 300 }),
+    });
+    // Admitted requests carry no rate-limit headers.
+    expect(response.headers.get("RateLimit-Limit")).toBeNull();
     expect(await response.json()).toEqual(result);
     expect(runMutation).toHaveBeenLastCalledWith(expect.anything(), {
       scope: "read write",
@@ -409,15 +554,31 @@ describe("httpApi handlers", () => {
     });
   });
 
+  it("cliDeviceCodeHttp rejects a narrower device scope", async () => {
+    vi.mocked(getOptionalApiTokenUser).mockResolvedValueOnce(null);
+    const runQuery = vi.fn();
+    const runMutation = vi.fn().mockResolvedValueOnce({ ok: true });
+
+    const response = await __handlers.cliDeviceCodeHandler(
+      makeCtx({ runQuery, runMutation }),
+      new Request("https://x/api/cli/device/code", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "read" }),
+      }),
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe(
+      "Device login creates a full API token. Omit scope or request read write.",
+    );
+    expect(runMutation).toHaveBeenCalledTimes(1);
+  });
+
   it("cliDeviceTokenHttp requires the device grant type", async () => {
     vi.mocked(getOptionalApiTokenUser).mockResolvedValueOnce(null);
-    const runQuery = vi.fn().mockResolvedValue({
-      allowed: true,
-      remaining: 300,
-      limit: 300,
-      resetAt: Date.now() + 60_000,
-    });
-    const runMutation = vi.fn().mockResolvedValueOnce({ allowed: true, remaining: 299 });
+    const runQuery = vi.fn();
+    const runMutation = vi.fn().mockResolvedValueOnce({ ok: true });
 
     const response = await __handlers.cliDeviceTokenHandler(
       makeCtx({ runQuery, runMutation }),
@@ -435,15 +596,10 @@ describe("httpApi handlers", () => {
 
   it("cliDeviceTokenHttp returns pending as retryable", async () => {
     vi.mocked(getOptionalApiTokenUser).mockResolvedValueOnce(null);
-    const runQuery = vi.fn().mockResolvedValue({
-      allowed: true,
-      remaining: 300,
-      limit: 300,
-      resetAt: Date.now() + 60_000,
-    });
+    const runQuery = vi.fn();
     const runMutation = vi
       .fn()
-      .mockResolvedValueOnce({ allowed: true, remaining: 299 })
+      .mockResolvedValueOnce({ ok: true })
       .mockResolvedValueOnce({ error: "authorization_pending" });
 
     const response = await __handlers.cliDeviceTokenHandler(
@@ -541,14 +697,108 @@ describe("httpApi handlers", () => {
       body: JSON.stringify({
         slug: "cool-skill",
         displayName: "Cool Skill",
+        ownerHandle: "me",
         version: "1.2.3",
         changelog: "c",
         acceptLicenseTerms: true,
+        forkOf: { slug: "upstream", ownerHandle: "@openclaw", version: "1.0.0" },
         files: [{ path: "SKILL.md", size: 1, storageId: "id", sha256: "a" }],
       }),
     });
-    const response = await __handlers.cliPublishHandler(makeCtx({}), request);
+    const response = await __handlers.cliPublishHandler(
+      makeCtx({ runMutation: vi.fn().mockResolvedValue({ publisherId: "publishers:me" }) }),
+      request,
+    );
     expect(response.status).toBe(400);
+  });
+
+  const legacyPublishBody = () =>
+    JSON.stringify({
+      slug: "cool-skill",
+      displayName: "Cool Skill",
+      version: "1.2.3",
+      changelog: "c",
+      acceptLicenseTerms: true,
+      files: [{ path: "SKILL.md", size: 1, storageId: "id", sha256: "a" }],
+    });
+
+  it.each([
+    "[Request ID: 0123456789abcdef] Server Error\nUncaught Error: InternalServerError: Transient error while running mutation",
+    "Your request couldn't be completed. Try again later.",
+    "CommitterFullError: Too many writes in a short period of time. (reset in 12s)",
+  ])("cliPublishHttp maps a transient Convex failure to a retryable 503: %s", async (message) => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "user1" } as never);
+    vi.mocked(publishVersionForUser).mockRejectedValueOnce(new Error(message));
+    const response = await __handlers.cliPublishHandler(
+      makeCtx({}),
+      new Request("https://x/api/cli/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: legacyPublishBody(),
+      }),
+    );
+    expect(response.status).toBe(503);
+    expect(Number(response.headers.get("Retry-After"))).toBeGreaterThanOrEqual(2);
+    expect(response.headers.get("RateLimit-Reset")).toBeNull();
+    expect(await response.text()).toMatch(/^ClawHub backend is temporarily unavailable\./);
+  });
+
+  it("cliPublishHttp answers 409 when the failure follows persisted files", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "user1" } as never);
+    vi.mocked(publishVersionForUser).mockImplementationOnce(
+      async (_ctx, _userId, _args, options) => {
+        options?.onFilesPersisted?.();
+        throw new Error("Your request couldn't be completed. Try again later.");
+      },
+    );
+    const response = await __handlers.cliPublishHandler(
+      makeCtx({}),
+      new Request("https://x/api/cli/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: legacyPublishBody(),
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(response.headers.get("Retry-After")).toBeNull();
+    expect(await response.text()).toContain("cannot be retried");
+  });
+
+  it("cliPublishHttp keeps an application error quoting platform text as 400", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "user1" } as never);
+    const { ConvexError } = await import("convex/values");
+    vi.mocked(publishVersionForUser).mockRejectedValueOnce(
+      new ConvexError("Skill file InternalServerError: notes.md is not allowed"),
+    );
+    const response = await __handlers.cliPublishHandler(
+      makeCtx({}),
+      new Request("https://x/api/cli/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: legacyPublishBody(),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(response.headers.get("Retry-After")).toBeNull();
+  });
+
+  it("cliUploadUrlHttp reports a transient Convex failure as 503, not 401", async () => {
+    vi.mocked(requirePackagePublishAuth).mockResolvedValueOnce({
+      kind: "user",
+      userId: "user1",
+    } as never);
+    const runMutation = vi
+      .fn()
+      .mockRejectedValue(
+        new Error("InternalServerError: Transient error while running generate upload url"),
+      );
+    const response = await __handlers.cliUploadUrlHandler(
+      makeCtx({ runMutation }),
+      new Request("https://x/api/cli/upload-url", { method: "POST" }),
+    );
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Retry-After")).toBe("2");
+    expect(await response.text()).not.toMatch(/unauthorized/i);
   });
 
   it("cliPublishHttp returns 200 on success", async () => {
@@ -564,17 +814,109 @@ describe("httpApi handlers", () => {
       body: JSON.stringify({
         slug: "cool-skill",
         displayName: "Cool Skill",
+        ownerHandle: "me",
+        version: "1.2.3",
+        changelog: "c",
+        acceptLicenseTerms: true,
+        forkOf: { slug: "upstream", ownerHandle: "@openclaw", version: "1.0.0" },
+        files: [{ path: "SKILL.md", size: 1, storageId: "id", sha256: "a" }],
+      }),
+    });
+    const response = await __handlers.cliPublishHandler(
+      makeCtx({ runMutation: vi.fn().mockResolvedValue({ publisherId: "publishers:me" }) }),
+      request,
+    );
+    if (response.status !== 200) throw new Error(await response.text());
+    expect(response.status).toBe(200);
+    const json = await response.json();
+    expect(json.ok).toBe(true);
+    expect(json.skillId).toBe("s");
+    expect(publishVersionForUser).toHaveBeenCalledWith(
+      expect.anything(),
+      "user1",
+      expect.objectContaining({
+        forkOf: { slug: "upstream", ownerHandle: "openclaw", version: "1.0.0" },
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("cliPublishHttp defaults omitted ownerHandle to personal publish scope", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "user1" } as never);
+    vi.mocked(publishVersionForUser).mockResolvedValueOnce({
+      skillId: "s",
+      versionId: "v",
+      embeddingId: "e",
+    } as never);
+    const runMutation = vi.fn();
+    const request = new Request("https://x/api/cli/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: "cool-skill",
+        displayName: "Cool Skill",
+        version: "1.2.3",
+        changelog: "c",
+        acceptLicenseTerms: true,
+        migrateOwner: true,
+        sourceOwnerHandle: "org",
+        files: [{ path: "SKILL.md", size: 1, storageId: "id", sha256: "a" }],
+      }),
+    });
+    const response = await __handlers.cliPublishHandler(makeCtx({ runMutation }), request);
+    if (response.status !== 200) throw new Error(await response.text());
+    expect(response.status).toBe(200);
+    expect(runMutation).not.toHaveBeenCalled();
+    expect(publishVersionForUser).toHaveBeenCalledWith(
+      expect.anything(),
+      "user1",
+      expect.not.objectContaining({ ownerHandle: expect.anything() }),
+      expect.not.objectContaining({ ownerPublisherId: expect.anything() }),
+    );
+    expect(vi.mocked(publishVersionForUser).mock.calls[0]?.[3]).not.toHaveProperty(
+      "ownerPublisherId",
+    );
+    expect(vi.mocked(publishVersionForUser).mock.calls[0]?.[3]).not.toHaveProperty(
+      "sourceOwnerPublisherId",
+    );
+    expect(vi.mocked(publishVersionForUser).mock.calls[0]?.[3]).not.toHaveProperty("migrateOwner");
+  });
+
+  it("cliPublishHttp treats same source and target owner as a normal owner-scoped publish", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "user1" } as never);
+    vi.mocked(publishVersionForUser).mockResolvedValueOnce({
+      skillId: "s",
+      versionId: "v",
+      embeddingId: "e",
+    } as never);
+    const runMutation = vi.fn(async (_mutation: unknown, args: Record<string, unknown>) => {
+      if (args.ownerHandle === "openclaw") return { publisherId: "publishers:openclaw" };
+      return null;
+    });
+    const request = new Request("https://x/api/cli/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: "cool-skill",
+        displayName: "Cool Skill",
+        ownerHandle: "openclaw",
+        sourceOwnerHandle: "openclaw",
+        migrateOwner: true,
         version: "1.2.3",
         changelog: "c",
         acceptLicenseTerms: true,
         files: [{ path: "SKILL.md", size: 1, storageId: "id", sha256: "a" }],
       }),
     });
-    const response = await __handlers.cliPublishHandler(makeCtx({}), request);
+    const response = await __handlers.cliPublishHandler(makeCtx({ runMutation }), request);
+    if (response.status !== 200) throw new Error(await response.text());
     expect(response.status).toBe(200);
-    const json = await response.json();
-    expect(json.ok).toBe(true);
-    expect(json.skillId).toBe("s");
+    expect(publishVersionForUser).toHaveBeenCalledWith(
+      expect.anything(),
+      "user1",
+      expect.not.objectContaining({ ownerHandle: expect.anything() }),
+      { ownerPublisherId: "publishers:openclaw", onFilesPersisted: expect.any(Function) },
+    );
   });
 
   it("cliPublishHttp rejects omitted license terms", async () => {
@@ -585,6 +927,7 @@ describe("httpApi handlers", () => {
       body: JSON.stringify({
         slug: "cool-skill",
         displayName: "Cool Skill",
+        ownerHandle: "me",
         version: "1.2.3",
         changelog: "c",
         files: [{ path: "SKILL.md", size: 1, storageId: "id", sha256: "a" }],
@@ -604,6 +947,7 @@ describe("httpApi handlers", () => {
       body: JSON.stringify({
         slug: "cool-skill",
         displayName: "Cool Skill",
+        ownerHandle: "me",
         version: "1.2.3",
         changelog: "c",
         acceptLicenseTerms: false,
@@ -646,6 +990,26 @@ describe("httpApi handlers", () => {
       deleted: true,
     });
     expect(await response.json()).toEqual({ ok: true });
+  });
+
+  it("cliSkillDeleteHandler rejects a version instead of deleting the whole skill", async () => {
+    vi.mocked(requireApiTokenUser).mockResolvedValueOnce({ userId: "user1" } as never);
+    const runMutation = vi.fn().mockResolvedValue({ ok: true });
+    const request = new Request("https://x/api/cli/skill/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: "demo", version: "1.2.3" }),
+    });
+
+    const response = await __handlers.cliSkillDeleteHandler(
+      makeCtx({ runMutation }),
+      request,
+      true,
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.text()).toMatch(/legacy skill delete does not support versions/i);
+    expect(runMutation).not.toHaveBeenCalled();
   });
 
   it("cliSkillDeleteHandler supports undelete", async () => {

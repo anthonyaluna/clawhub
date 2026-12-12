@@ -1,0 +1,315 @@
+/* @vitest-environment node */
+import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createTestTempDirectories } from "../lib/testTempDirectories";
+import { runEndorPluginScan, type EndorCommandDiagnostic } from "./run-endor-plugin-scan";
+
+const tempDirs = createTestTempDirectories("clawhub-endor-plugin-test-");
+const claimedRelease = {
+  package: { name: "@openclaw/fixture-plugin" },
+  release: { version: "1.0.0" },
+};
+
+afterEach(tempDirs.cleanup);
+
+async function tempDir() {
+  const workspace = await tempDirs.create();
+  const bin = join(workspace, "bin");
+  await mkdir(bin);
+  const docker = join(bin, "docker");
+  await writeFile(
+    docker,
+    `#!/usr/bin/env bash
+set -eo pipefail
+root=$PWD
+case "$1" in
+  run)
+    printf '%s\\n' "$@" > "$root/docker-run-args"
+    printf '%s|%s|%s|%s|%s|%s|%s\\n' "$ENDOR_NAMESPACE" "$ENDOR_TOKEN" "$OPENAI_API_KEY" "$SECURITY_SCAN_WORKER_TOKEN" "$HOME" "$DOCKER_CONFIG" "$DOCKER_HOST" > "$root/docker-run-env"
+    if [[ -f "$root/docker-run-sleep" ]]; then sleep 2; fi
+    if [[ -f "$root/docker-run-stdout" ]]; then cat "$root/docker-run-stdout"; fi
+    if [[ -f "$root/docker-run-stderr" ]]; then cat "$root/docker-run-stderr" >&2; fi
+    if [[ -f "$root/docker-run-exit" ]]; then exit "$(cat "$root/docker-run-exit")"; fi
+    ;;
+  rm)
+    printf '%s\\n' "$@" > "$root/docker-rm-args"
+    if [[ -f "$root/docker-rm-stderr" ]]; then cat "$root/docker-rm-stderr" >&2; exit 1; fi
+    ;;
+  *) echo "unexpected docker command: $*" >&2; exit 99 ;;
+esac
+`,
+  );
+  await chmod(docker, 0o755);
+  return workspace;
+}
+
+function env(workspace: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    CODEX_SECURITY_SCAN_ENDOR_IMAGE: "clawscan-endor:test",
+    PATH: `${join(workspace, "bin")}:${process.env.PATH ?? ""}`,
+    ...extra,
+  };
+}
+
+async function packageRoot(workspace: string) {
+  const root = join(workspace, "artifact", "package");
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, "package.json"), '{"name":"fixture"}\n');
+  return root;
+}
+
+function report(allFindings: unknown[] = []) {
+  return JSON.stringify({ all_findings: allFindings });
+}
+
+function runScan(
+  workspace: string,
+  extraEnv: NodeJS.ProcessEnv = {},
+  onDiagnostic?: (diagnostic: Partial<EndorCommandDiagnostic>) => void,
+  packageRelease: Parameters<typeof runEndorPluginScan>[0]["packageRelease"] = claimedRelease,
+) {
+  return runEndorPluginScan({
+    workspace,
+    env: env(workspace, extraEnv),
+    onDiagnostic,
+    packageRelease,
+  });
+}
+
+async function dockerRunArgs(workspace: string) {
+  return (await readFile(join(workspace, "docker-run-args"), "utf8")).trim().split("\n");
+}
+
+// Read the name from the reported command: a timed-out fake may not have run yet.
+async function expectContainerForceRemoved(
+  workspace: string,
+  diagnostics: Array<Partial<EndorCommandDiagnostic>>,
+) {
+  const runArgs = diagnostics[0]?.args ?? [];
+  const containerName = runArgs[runArgs.indexOf("--name") + 1];
+  expect(containerName).toMatch(/^clawhub-endor-/);
+  expect((await readFile(join(workspace, "docker-rm-args"), "utf8")).trim().split("\n")).toEqual([
+    "rm",
+    "--force",
+    containerName,
+  ]);
+}
+
+describe("runEndorPluginScan", () => {
+  it("scans a normalized disposable package and retains only exact reachable functions", async () => {
+    const workspace = await tempDir();
+    const root = await packageRoot(workspace);
+    await writeFile(
+      join(root, "package.json"),
+      `${JSON.stringify({
+        name: "fixture-plugin",
+        dependencies: { "runtime-workspace": "workspace:*", lodash: "4.17.20" },
+        devDependencies: { "dev-workspace": "workspace:^", typescript: "6.0.3" },
+        packageManager: "pnpm@10.33.2",
+      })}\n`,
+    );
+    await writeFile(join(root, "npm-shrinkwrap.json"), '{"lockfileVersion":3}\n');
+    await writeFile(join(root, "pnpm-workspace.yaml"), "allowBuilds:\n  esbuild: true\n");
+    await writeFile(
+      join(workspace, "docker-run-stdout"),
+      report([
+        {
+          spec: {
+            finding_tags: ["FINDING_TAGS_REACHABLE_FUNCTION"],
+            level: "FINDING_LEVEL_HIGH",
+            summary: "Reachable lodash function is vulnerable",
+          },
+        },
+        { spec: { finding_tags: ["FINDING_TAGS_POTENTIALLY_REACHABLE_FUNCTION"] } },
+        { spec: { finding_tags: ["FINDING_TAGS_REACHABLE_DEPENDENCY"] } },
+      ]),
+    );
+    const diagnostics: Array<Partial<EndorCommandDiagnostic>> = [];
+    const before = Date.now();
+    const result = await runScan(
+      workspace,
+      {
+        DOCKER_CONFIG: "/tmp/fixture-docker-config",
+        DOCKER_HOST: "must-not-reach-endor",
+        ENDOR_NAMESPACE: "fixture-namespace",
+        ENDOR_TOKEN: "fixture-token",
+        HOME: "/tmp/fixture-home",
+        OPENAI_API_KEY: "must-not-reach-endor",
+        SECURITY_SCAN_WORKER_TOKEN: "must-not-reach-endor",
+      },
+      (next) => diagnostics.push(next),
+      {
+        package: { name: "@openclaw/claimed-bundle" },
+        release: { version: "2026-10,stable" },
+      },
+    );
+
+    expect(result).toMatchObject({
+      status: "completed",
+      reachableFunctionCount: 1,
+      findings: [{ severity: "high", summary: "Reachable lodash function is vulnerable" }],
+    });
+    expect(result.checkedAt).toBeGreaterThanOrEqual(before);
+    expect(
+      JSON.parse(await readFile(join(workspace, "endor-artifact", "package.json"), "utf8")),
+    ).toEqual({
+      name: "fixture-plugin",
+      dependencies: { "runtime-workspace": "workspace:*", lodash: "4.17.20" },
+      devDependencies: { typescript: "6.0.3" },
+    });
+    await expect(
+      readFile(join(workspace, "endor-artifact", "package-lock.json"), "utf8"),
+    ).resolves.toContain('"lockfileVersion":3');
+    // Either pnpm marker makes endorctl demand the pnpm binary.
+    await expect(
+      stat(join(workspace, "endor-artifact", "pnpm-workspace.yaml")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    // The uploaded artifact stays untouched.
+    await expect(readFile(join(root, "npm-shrinkwrap.json"), "utf8")).resolves.toContain(
+      '"lockfileVersion":3',
+    );
+    const runArgs = await dockerRunArgs(workspace);
+    expect(runArgs).toContain("--rm");
+    // Without a cap, concurrent large scans exhaust the hosted runner's memory;
+    // a swap limit equal to the memory limit keeps the container off swap.
+    expect(runArgs).toEqual(expect.arrayContaining(["--memory", "--memory-swap"]));
+    const memory = runArgs[runArgs.indexOf("--memory") + 1];
+    expect(memory).toMatch(/^\d+g$/);
+    expect(runArgs[runArgs.indexOf("--memory-swap") + 1]).toBe(memory);
+    expect(runArgs).toContain(
+      `type=bind,source=${join(workspace, "endor-artifact")},target=/workspace,readonly`,
+    );
+    expect(runArgs.slice(-2)).toEqual([
+      "https://clawhub.ai/api/v1/packages/%40openclaw/claimed-bundle/versions/2026-10%2Cstable/artifact/download",
+      "plugin:@openclaw/claimed-bundle,version:2026-10%2Cstable",
+    ]);
+    // Only Endor credentials and the Docker CLI context reach Docker.
+    expect(await readFile(join(workspace, "docker-run-env"), "utf8")).toBe(
+      "fixture-namespace|fixture-token|||/tmp/fixture-home|/tmp/fixture-docker-config|\n",
+    );
+    await expect(readFile(join(workspace, "docker-rm-args"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(Object.assign({}, ...diagnostics)).toMatchObject({ exitCode: 0 });
+    expect(JSON.stringify(diagnostics)).not.toContain("fixture-token");
+  });
+
+  it("bounds the summary without losing the total reachable-function count", async () => {
+    const workspace = await tempDir();
+    await packageRoot(workspace);
+    await writeFile(
+      join(workspace, "docker-run-stdout"),
+      report(
+        Array.from({ length: 52 }, (_, index) => ({
+          spec: {
+            finding_tags: ["FINDING_TAGS_REACHABLE_FUNCTION"],
+            summary: `${index}-${"x".repeat(2_100)}`,
+          },
+        })),
+      ),
+    );
+    const result = await runScan(workspace);
+    expect(result).toMatchObject({ status: "completed", reachableFunctionCount: 52 });
+    if (result.status !== "completed") throw new Error("expected completed Endor analysis");
+    expect(result.findings).toHaveLength(50);
+    expect(result.findings[0]?.summary).toHaveLength(2_000);
+  });
+
+  it("reports a nonzero scanner exit with redacted diagnostics and removes the container", async () => {
+    const workspace = await tempDir();
+    await packageRoot(workspace);
+    await writeFile(join(workspace, "docker-run-stdout"), '{"detail":"fixture-token"}');
+    await writeFile(join(workspace, "docker-run-stderr"), "ENDOR_TOKEN=fixture-token\n");
+    await writeFile(join(workspace, "docker-run-exit"), "17");
+    const diagnostics: Array<Partial<EndorCommandDiagnostic>> = [];
+    await expect(
+      runScan(workspace, { ENDOR_TOKEN: "fixture-token" }, (next) => diagnostics.push(next)),
+    ).rejects.toThrow("Endor scan exited 17");
+    expect(Object.assign({}, ...diagnostics)).toMatchObject({
+      exitCode: 17,
+      stderr: "ENDOR_TOKEN=[redacted-secret]\n",
+      stdout: '{"detail":"[redacted-secret]"}',
+      timedOut: false,
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain("fixture-token");
+    await expectContainerForceRemoved(workspace, diagnostics);
+  });
+
+  it("removes the still-running container when the scan times out", async () => {
+    const workspace = await tempDir();
+    await packageRoot(workspace);
+    await writeFile(join(workspace, "docker-run-sleep"), "");
+    const diagnostics: Array<Partial<EndorCommandDiagnostic>> = [];
+    await expect(
+      runScan(workspace, { CODEX_SECURITY_SCAN_ENDOR_TIMEOUT_MS: "500" }, (next) =>
+        diagnostics.push(next),
+      ),
+    ).rejects.toMatchObject({ timedOut: true });
+    await expectContainerForceRemoved(workspace, diagnostics);
+  });
+
+  it.each([
+    {
+      removal: "already removed by --rm",
+      stderr: "Error response from daemon: No such container: x\n",
+      recorded: false,
+    },
+    {
+      removal: "failing",
+      stderr: "Error response from daemon: cannot remove container: daemon busy\n",
+      recorded: true,
+    },
+  ])("records only real removal failures when the container is $removal", async (scenario) => {
+    const workspace = await tempDir();
+    await packageRoot(workspace);
+    await writeFile(join(workspace, "docker-run-exit"), "17");
+    await writeFile(join(workspace, "docker-rm-stderr"), scenario.stderr);
+    const error = await runScan(workspace).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("Endor scan exited 17");
+    expect(message.includes("Endor container removal also failed")).toBe(scenario.recorded);
+  });
+
+  it("lets the container user read files the artifact stored as owner-only", async () => {
+    const workspace = await tempDir();
+    const root = await packageRoot(workspace);
+    await mkdir(join(root, "private-dir"));
+    await writeFile(join(root, "private-dir", "openclaw.plugin.json"), '{"id":"fixture"}\n');
+    await chmod(join(root, "private-dir", "openclaw.plugin.json"), 0o600);
+    await chmod(join(root, "private-dir"), 0o700);
+    await writeFile(join(workspace, "docker-run-stdout"), report());
+
+    await expect(runScan(workspace)).resolves.toMatchObject({ status: "completed" });
+    const copied = join(workspace, "endor-artifact", "private-dir");
+    expect((await stat(copied)).mode & 0o555).toBe(0o555);
+    expect((await stat(join(copied, "openclaw.plugin.json"))).mode & 0o444).toBe(0o444);
+  });
+
+  it("skips pnpm packages, which the scanner image cannot resolve", async () => {
+    const workspace = await tempDir();
+    const root = await packageRoot(workspace);
+    await writeFile(join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    await expect(runScan(workspace)).resolves.toMatchObject({
+      status: "skipped",
+      reason:
+        "Endor cannot scan pnpm packages yet. No action is needed: this does not affect publication, and a rescan will also be skipped.",
+    });
+    await expect(readFile(join(workspace, "docker-run-args"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("skips artifacts without a package manifest instead of reporting a clean scan", async () => {
+    const workspace = await tempDir();
+    await mkdir(join(workspace, "artifact"), { recursive: true });
+    await expect(runScan(workspace)).resolves.toMatchObject({
+      status: "skipped",
+      reason: "Endor requires package.json at the package artifact root.",
+    });
+    await expect(readFile(join(workspace, "docker-run-args"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+});

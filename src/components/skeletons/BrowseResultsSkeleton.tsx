@@ -2,74 +2,62 @@ import { Skeleton } from "../ui/skeleton";
 
 type BrowseResultsSkeletonProps = {
   count?: number;
-  variant?: "list" | "grid";
+  showIcon?: boolean;
+  showCategoryColumn?: boolean;
+  downloadsOnly?: boolean;
+  /** Set false where the loaded rows show no download count, so loading matches them. */
+  showStats?: boolean;
 };
 
-export function BrowseResultsSkeleton({ count = 6, variant = "list" }: BrowseResultsSkeletonProps) {
-  if (variant === "grid") {
-    return (
-      <div className="grid" role="status" aria-label="Loading results">
+export function BrowseResultsSkeleton({
+  count = 6,
+  showIcon = true,
+  showCategoryColumn = true,
+  downloadsOnly = false,
+  showStats = true,
+}: BrowseResultsSkeletonProps) {
+  return (
+    <div className="browse-list-stack" role="status" aria-label="Loading results">
+      <div className="results-list">
         {Array.from({ length: count }, (_, i) => (
           <div
             // biome-ignore lint/suspicious/noArrayIndexKey: static skeleton placeholder count
             key={i}
-            className="card skill-card skill-card-spaced-footer"
+            className={`skill-list-item browse-results-skeleton-row${
+              showCategoryColumn ? " skill-list-item-has-creator" : ""
+            }${showIcon ? "" : showCategoryColumn ? " skill-list-item-no-icon" : " skill-list-item-simple-no-icon"}`}
           >
-            <div className="skill-card-tags">
-              <Skeleton className="h-6 w-16 rounded-[var(--radius-pill)]" />
-              <Skeleton className="h-6 w-20 rounded-[var(--radius-pill)]" />
-            </div>
-            <div className="skill-card-header">
-              <Skeleton className="h-11 w-11 rounded-[var(--r-sm)]" />
-              <Skeleton className="h-6 w-40 max-w-full" />
-            </div>
-            <div className="space-y-2">
-              <Skeleton className="h-4 w-full" />
-              <Skeleton className="h-4 w-5/6" />
-            </div>
-            <div className="skill-card-footer">
-              <div className="skill-card-footer-rows">
-                <div className="flex items-center gap-2">
-                  <Skeleton className="h-6 w-6 rounded-full" />
-                  <Skeleton className="h-4 w-24" />
-                </div>
-                <Skeleton className="h-4 w-44 max-w-full" />
+            {showIcon ? (
+              <Skeleton className="browse-results-skeleton-icon h-[27px] w-[27px] shrink-0 rounded-[var(--oc-radius-inset)]" />
+            ) : null}
+            <div className="skill-list-item-body">
+              <div className="skill-list-item-main">
+                <Skeleton className="h-5 w-32 max-w-[45%]" />
+                <Skeleton className="h-4 w-24" />
               </div>
+              <Skeleton className="h-4 w-80 max-w-full" />
             </div>
+            {showCategoryColumn ? (
+              <div className="skill-list-item-taxonomy">
+                <Skeleton className="h-4 w-24" />
+              </div>
+            ) : null}
+            {showStats ? (
+              <div className="skill-list-item-meta">
+                {downloadsOnly ? (
+                  <Skeleton className="h-4 w-8" />
+                ) : (
+                  <>
+                    <Skeleton className="h-4 w-24 browse-results-skeleton-updated" />
+                    <Skeleton className="h-4 w-14" />
+                    <Skeleton className="h-4 w-14" />
+                  </>
+                )}
+              </div>
+            ) : null}
           </div>
         ))}
       </div>
-    );
-  }
-
-  return (
-    <div className="results-list" role="status" aria-label="Loading results">
-      {Array.from({ length: count }, (_, i) => (
-        <div
-          // biome-ignore lint/suspicious/noArrayIndexKey: static skeleton placeholder count
-          key={i}
-          className="skill-list-item"
-        >
-          <Skeleton className="h-11 w-11 shrink-0 rounded-[var(--r-sm)]" />
-          <div className="skill-list-item-body">
-            <div className="skill-list-item-main">
-              <Skeleton className="h-4 w-20" />
-              <Skeleton className="h-4 w-2" />
-              <Skeleton className="h-5 w-44 max-w-full" />
-              <Skeleton className="h-6 w-16 rounded-[var(--radius-pill)]" />
-            </div>
-            <div className="space-y-2">
-              <Skeleton className="h-4 w-full" />
-              <Skeleton className="h-4 w-3/4" />
-            </div>
-            <div className="skill-list-item-meta">
-              <Skeleton className="h-4 w-24" />
-              <Skeleton className="h-4 w-16" />
-              <Skeleton className="h-4 w-20" />
-            </div>
-          </div>
-        </div>
-      ))}
     </div>
   );
 }

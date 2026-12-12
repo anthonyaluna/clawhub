@@ -42,7 +42,12 @@ function normalizeRelativeSkillPath(rawPath: string) {
   return segments.length ? segments.join("/") : null;
 }
 
-export function resolveSkillReadmeHref(href: string, skillSlug: string) {
+export function resolveSkillReadmeHref(
+  href: string,
+  skillSlug: string,
+  ownerHandle?: string | null,
+  version?: string | null,
+) {
   const safeHref = defaultUrlTransform(href);
   if (!safeHref) return "";
 
@@ -53,9 +58,28 @@ export function resolveSkillReadmeHref(href: string, skillSlug: string) {
   const normalizedPath = normalizeRelativeSkillPath(path);
   if (!normalizedPath) return "";
 
+  const ownerQuery = ownerHandle?.trim()
+    ? `&ownerHandle=${encodeURIComponent(ownerHandle.trim().replace(/^@+/, ""))}`
+    : "";
+  const versionQuery = version?.trim() ? `&version=${encodeURIComponent(version.trim())}` : "";
   return `/api/v1/skills/${encodeURIComponent(skillSlug)}/file?path=${encodeURIComponent(
-    normalizedPath,
-  )}${fragment}`;
+    decodeURIComponent(normalizedPath),
+  )}${ownerQuery}${versionQuery}${fragment}`;
+}
+
+export function resolvePackageReadmeHref(href: string, packageName: string, version: string) {
+  const safeHref = defaultUrlTransform(href);
+  if (!safeHref) return "";
+  const trimmed = safeHref.trim();
+  if (!trimmed || ABSOLUTE_OR_ROOT_HREF.test(trimmed)) return safeHref;
+
+  const { path, fragment } = splitFragment(trimmed);
+  const normalizedPath = normalizeRelativeSkillPath(path);
+  if (!normalizedPath) return "";
+
+  // Markdown URLs encode filenames; the file API expects the decoded archive path.
+  const filePath = encodeURIComponent(decodeURIComponent(normalizedPath));
+  return `/api/v1/packages/${encodeURIComponent(packageName)}/file?path=${filePath}&version=${encodeURIComponent(version)}${fragment}`;
 }
 
 export function resolveGitHubSkillReadmeHref(href: string, sourceBaseUrl: string) {

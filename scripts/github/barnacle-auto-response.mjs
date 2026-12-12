@@ -8,7 +8,7 @@ export const rules = [
     label: "r: support",
     close: true,
     message:
-      "Please use the OpenClaw community support server for this: https://discord.gg/clawd. If this is a concrete ClawHub bug, reopen with the ClawHub URL, account/owner handle, expected behavior, and current result.",
+      "Please use the OpenClaw community support server for this: https://openclaw.ai/discord?from=github-clawhub-support-reply. If this is a concrete ClawHub bug, reopen with the ClawHub URL, account/owner handle, expected behavior, and current result.",
   },
   {
     label: "r: openclaw-core",
@@ -140,11 +140,12 @@ const badBarnacleLabel = "bad-barnacle";
 const maintainerAuthorLabel = "maintainer";
 const activePrLimitLabel = "r: too-many-prs";
 const activePrLimitOverrideLabel = "r: too-many-prs-override";
+const cliReleaseLabel = "needs-cli-release";
 const candidateLabelValues = Object.values(candidateLabels);
 const maintainerTeam = "maintainer";
 const mentionRegex = /@([A-Za-z0-9-]+)/g;
 const pingWarningMessage =
-  "Please don't spam-ping multiple maintainers at once. Be patient, or use the OpenClaw community Discord for help: https://discord.gg/clawd";
+  "Please don't spam-ping multiple maintainers at once. Be patient, or use the OpenClaw community Discord for help: https://openclaw.ai/discord?from=github-clawhub-maintainer-warning";
 const noisyPrMessage =
   "Closing this PR because it looks dirty: too many unrelated or unexpected changes. Please recreate it from a clean branch with a narrower diff.";
 
@@ -407,7 +408,27 @@ export function classifyPullRequestCandidateLabels(pullRequest, files) {
     labelsToAdd.push(candidateLabels.dirtyCandidate);
   }
 
+  if (isPluginInspectorDependabotPullRequest(pullRequest, files)) {
+    labelsToAdd.push(cliReleaseLabel);
+  }
+
   return [...new Set(labelsToAdd)];
+}
+
+export function isPluginInspectorDependabotPullRequest(pullRequest, files) {
+  const author = normalizeLogin(pullRequest.user?.login ?? pullRequest.author?.login ?? "");
+  if (author !== "dependabot[bot]" && author !== "dependabot") {
+    return false;
+  }
+
+  const text = `${pullRequest.title ?? ""}\n${pullRequest.body ?? ""}`;
+  if (!/(?:@openclaw\/plugin-inspector|plugin-inspector)/i.test(text)) {
+    return false;
+  }
+
+  return files.some((file) =>
+    /(^|\/)(?:package\.json|bun\.lockb?|bun\.lock)$/i.test(file.filename ?? ""),
+  );
 }
 
 async function ensureLabelSynced(github, context, name, color, description) {

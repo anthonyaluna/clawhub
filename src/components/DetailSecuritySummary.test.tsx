@@ -3,13 +3,25 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DetailSecuritySummary } from "./DetailSecuritySummary";
+import { auditVerdictMeterLevel, getScanStatusInfo } from "./securityAuditModel";
 
 describe("DetailSecuritySummary", () => {
-  it("shows the audit verdict and full audit link in the compact sidebar row", () => {
+  it.each([
+    ["critical", "Critical"],
+    ["high", "High"],
+  ])("keeps the %s badge distinct from the verdict meter", (status, label) => {
+    expect(getScanStatusInfo(status)).toEqual({
+      label,
+      className: "scan-status-malicious",
+      badgeVariant: "destructive",
+    });
+    expect(auditVerdictMeterLevel(status)).toBe(0);
+  });
+
+  it("makes both the verdict and its meter the compact audit link", () => {
     render(
       <DetailSecuritySummary
         auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "clean", checkedAt: 1 }}
         llmAnalysis={{
           status: "clean",
           summary: "ClawScan found the declared purpose aligned with the artifact.",
@@ -19,8 +31,9 @@ describe("DetailSecuritySummary", () => {
       />,
     );
 
-    expect(screen.getByText("Pass")).toBeTruthy();
-    const auditLink = screen.getByRole("link", { name: "View Security Audit" });
+    const auditLink = screen.getByRole("link", { name: /View Security Audit.*Clean/i });
+    expect(auditLink.textContent).toBe("Clean");
+    expect(screen.queryByText("Audit", { exact: true })).toBeNull();
     expect(auditLink.getAttribute("href")).toBe("/steipete/weather/security-audit");
     expect(auditLink.getAttribute("target")).toBeNull();
     expect(auditLink.getAttribute("rel")).toBeNull();
@@ -29,11 +42,9 @@ describe("DetailSecuritySummary", () => {
     ).toBeNull();
     expect(screen.queryByText("Install from publishers you trust.")).toBeNull();
     expect(screen.queryByRole("link", { name: /VirusTotal/i })).toBeNull();
-    expect(
-      screen.queryByText("Security checks across malware telemetry and agentic risk"),
-    ).toBeNull();
-    expect(document.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("4");
-    expect(document.querySelectorAll(".security-audit-meter span")).toHaveLength(4);
+    expect(screen.queryByText("Security checks for vulnerabilities and agentic risk")).toBeNull();
+    expect(auditLink.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("3");
+    expect(auditLink.querySelectorAll(".security-audit-meter span")).toHaveLength(3);
   });
 
   it("renders GitHub-backed scan status when no version-backed scan exists", () => {
@@ -48,25 +59,21 @@ describe("DetailSecuritySummary", () => {
     expect(document.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("0");
   });
 
-  it("shows staff-cleared public scan summaries as cleared", () => {
+  it("shows suspicious version scans without a clearance path", () => {
     render(
       <DetailSecuritySummary
         auditHref="/suka233/kmind-markdown-to-mindmap/security-audit"
-        vtAnalysis={{ status: "suspicious", verdict: "suspicious", checkedAt: 1 }}
         llmAnalysis={{ status: "suspicious", verdict: "suspicious", checkedAt: 1 }}
-        suppressScanResults
       />,
     );
 
-    expect(screen.getByText("Cleared")).toBeTruthy();
-    expect(screen.queryByText("Warn")).toBeNull();
+    expect(screen.getByText("Review")).toBeTruthy();
   });
 
   it("rolls ClawScan review and warning states into the compact verdict", () => {
     const { rerender } = render(
       <DetailSecuritySummary
         auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "clean", checkedAt: 1 }}
         llmAnalysis={{
           status: "suspicious",
           verdict: "suspicious",
@@ -98,7 +105,6 @@ describe("DetailSecuritySummary", () => {
     rerender(
       <DetailSecuritySummary
         auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "clean", checkedAt: 1 }}
         llmAnalysis={{
           status: "suspicious",
           verdict: "suspicious",
@@ -125,29 +131,28 @@ describe("DetailSecuritySummary", () => {
       />,
     );
 
-    expect(screen.getAllByText("Warn").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Review").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Warn")).toBeNull();
     expect(screen.queryByText("Suspicious")).toBeNull();
   });
 
-  it("renders clean scanner outcomes as pass in the user-facing audit UI", () => {
+  it("renders clean scanner outcomes as Clean in the catalog rail", () => {
     render(
       <DetailSecuritySummary
         auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "clean", checkedAt: 1 }}
         llmAnalysis={{ status: "clean", summary: "No mismatches found.", checkedAt: 1 }}
       />,
     );
 
-    expect(screen.getByText("Pass")).toBeTruthy();
+    expect(screen.getByText("Clean")).toBeTruthy();
     expect(screen.queryByText("Benign")).toBeNull();
-    expect(document.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("4");
+    expect(document.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("3");
   });
 
   it("renders malicious ClawScan outcomes with the lowest safety meter level", () => {
     render(
       <DetailSecuritySummary
         auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "clean", checkedAt: 1 }}
         llmAnalysis={{
           status: "malicious",
           verdict: "malicious",
@@ -161,90 +166,23 @@ describe("DetailSecuritySummary", () => {
     expect(document.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("1");
   });
 
-  it("keeps legacy non-engine VirusTotal fields neutral in the aggregate verdict", () => {
-    render(
-      <DetailSecuritySummary
-        auditHref="/tokauthai/skillscan/security-audit"
-        vtAnalysis={{
-          status: "suspicious",
-          source: "legacy-ai",
-          scanner: "legacy-ai",
-          analysis: "Legacy AI advisory context.",
-          checkedAt: 1,
-        }}
-        llmAnalysis={{ status: "clean", summary: "No ClawScan issues.", checkedAt: 1 }}
-      />,
-    );
-
-    expect(screen.getByText("Pass")).toBeTruthy();
-    expect(screen.queryByText("Advisory")).toBeNull();
-    expect(screen.queryByText("Warn")).toBeNull();
-  });
-
-  it("renders legacy VirusTotal AI fields without engine stats as neutral", () => {
-    render(
-      <DetailSecuritySummary
-        auditHref="/tokauthai/skillscan/security-audit"
-        vtAnalysis={{
-          status: "suspicious",
-          source: "legacy-ai",
-          scanner: "legacy-ai",
-          analysis: "Legacy AI advisory context.",
-          checkedAt: 1,
-        }}
-        llmAnalysis={{ status: "clean", checkedAt: 1 }}
-      />,
-    );
-
-    expect(screen.getByText("Pass")).toBeTruthy();
-    expect(screen.queryByText("Warn")).toBeNull();
-  });
-
-  it("renders VirusTotal undetected-only fallback as pass", () => {
-    render(
-      <DetailSecuritySummary
-        auditHref="/plugins/@opik/opik-openclaw/security-audit"
-        vtAnalysis={{
-          status: "clean",
-          verdict: "undetected-only-fallback",
-          analysis:
-            "VirusTotal reported no malicious or suspicious engine hits. ClawHub promoted this source-linked package after clean LLM and clean static scans.",
-          source: "engines-undetected-fallback",
-          checkedAt: 1,
-        }}
-        llmAnalysis={{ status: "clean", checkedAt: 1 }}
-      />,
-    );
-
-    expect(screen.getByText("Pass")).toBeTruthy();
-    expect(screen.queryByText("undetected-only-fallback")).toBeNull();
-  });
-
-  it("keeps ClawScan clean summaries passing while static findings remain internal", () => {
+  it("keeps ClawScan clean summaries labeled Clean", () => {
     render(
       <DetailSecuritySummary
         auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "clean", checkedAt: 1 }}
         llmAnalysis={{ status: "clean", checkedAt: 1 }}
       />,
     );
 
-    expect(screen.getByText("Pass")).toBeTruthy();
+    expect(screen.getByText("Clean")).toBeTruthy();
     expect(screen.queryByText("Review")).toBeNull();
     expect(screen.queryByText("Warn")).toBeNull();
   });
 
-  it("does not let supporting scanner operational errors drive the compact verdict", () => {
-    render(
-      <DetailSecuritySummary
-        auditHref="/steipete/weather/security-audit"
-        vtAnalysis={{ status: "failed", checkedAt: 1 }}
-        llmAnalysis={{ status: "clean", summary: "No ClawScan issues.", checkedAt: 1 }}
-      />,
-    );
+  it("stays pending until ClawScan reports a verdict", () => {
+    render(<DetailSecuritySummary auditHref="/steipete/weather/security-audit" />);
 
-    expect(screen.getByText("Pass")).toBeTruthy();
-    expect(screen.queryByText("Error")).toBeNull();
-    expect(screen.queryByText("Malicious")).toBeNull();
+    expect(screen.getByText("Pending")).toBeTruthy();
+    expect(document.querySelector(".security-audit-meter")?.getAttribute("data-level")).toBe("0");
   });
 });

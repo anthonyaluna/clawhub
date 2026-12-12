@@ -1,0 +1,134 @@
+import { describe, expect, it } from "vitest";
+import type { Id } from "../../../convex/_generated/dataModel";
+import { makeDashboardPackage, makeDashboardSkill } from "../../__tests__/helpers/dashboard";
+import { collectAttentionItems } from "./dashboardAttention";
+import {
+  filterByAttention,
+  filterByKind,
+  mergeDashboardItems,
+  searchDashboardItems,
+  sortDashboardItems,
+} from "./dashboardCatalog";
+import type { DashboardPackage, DashboardSkill } from "./types";
+
+function createSkill(overrides?: Partial<DashboardSkill>): DashboardSkill {
+  return makeDashboardSkill({ _id: "skillsa" as Id<"skills">, ...overrides });
+}
+
+function createPackage(overrides?: Partial<DashboardPackage>): DashboardPackage {
+  return makeDashboardPackage({ _id: "packagesb", ...overrides });
+}
+
+describe("dashboardCatalog", () => {
+  it("filters templates separately from plugins without changing package identity", () => {
+    const template = createPackage({ _id: "hopper", family: "template" });
+    const plugin = createPackage();
+    const items = mergeDashboardItems([createSkill()], [template, plugin]);
+    expect(filterByKind(items, "template").map((item) => item.id)).toEqual(["hopper"]);
+    expect(filterByKind(items, "plugin").map((item) => item.id)).toEqual([plugin._id]);
+    expect(filterByKind(items, "all")).toHaveLength(3);
+  });
+  it("merges skills and plugins", () => {
+    const skills = [createSkill()];
+    const packages = [createPackage()];
+
+    expect(mergeDashboardItems(skills, packages)).toHaveLength(2);
+  });
+
+  it("filters, searches, and sorts catalog items", () => {
+    const items = mergeDashboardItems(
+      [createSkill({ updatedAt: 100 })],
+      [
+        createPackage({
+          updatedAt: 200,
+          stats: { downloads: 50, installs: 20, stars: 0, versions: 1 },
+        }),
+      ],
+    );
+
+    expect(filterByKind(items, "plugin")).toHaveLength(1);
+
+    expect(searchDashboardItems(items, "beta")).toHaveLength(1);
+    expect(searchDashboardItems(items, "beta")[0]?.kind).toBe("plugin");
+    expect(searchDashboardItems(items, "")).toHaveLength(2);
+    expect(searchDashboardItems(items, "nope")).toHaveLength(0);
+
+    expect(sortDashboardItems(items, "updated", "desc")[0]?.kind).toBe("plugin");
+    expect(sortDashboardItems(items, "downloads", "desc")[0]?.kind).toBe("plugin");
+    expect(sortDashboardItems(items, "downloads", "asc")[0]?.kind).toBe("skill");
+    expect(sortDashboardItems(items, "name", "asc")[0]?.name).toBe("Alpha");
+    expect(sortDashboardItems(items, "name", "desc")[0]?.name).toBe("Beta Plugin");
+  });
+
+  it("filters catalog items that need attention", () => {
+    const skills = [
+      createSkill({
+        moderationVerdict: "suspicious",
+        isSuspicious: true,
+        moderationFlags: ["flagged.suspicious"],
+        latestVersion: {
+          version: "1.0.0",
+          createdAt: 1,
+          llmStatus: "suspicious",
+        },
+      }),
+      createSkill({
+        _id: "skillsclean" as Id<"skills">,
+        slug: "clean",
+        displayName: "Clean Skill",
+      }),
+    ];
+    const packages = [
+      createPackage({
+        scanStatus: "malicious",
+        latestRelease: {
+          version: "1.0.0",
+          createdAt: 1,
+          llmStatus: "malicious",
+        },
+      }),
+    ];
+    const items = mergeDashboardItems(skills, packages);
+    const attention = collectAttentionItems(skills, packages, "local");
+
+    expect(filterByAttention(items, attention)).toHaveLength(2);
+    expect(filterByAttention(items, attention).map((item) => item.name)).toEqual(
+      expect.arrayContaining(["Alpha", "Beta Plugin"]),
+    );
+  });
+
+  it("keeps attention items in the default catalog list", () => {
+    const skills = [
+      createSkill({
+        moderationVerdict: "suspicious",
+        isSuspicious: true,
+        moderationFlags: ["flagged.suspicious"],
+        latestVersion: {
+          version: "1.0.0",
+          createdAt: 1,
+          llmStatus: "suspicious",
+        },
+      }),
+      createSkill({
+        _id: "skillsclean" as Id<"skills">,
+        slug: "clean",
+        displayName: "Clean Skill",
+      }),
+    ];
+    const packages = [
+      createPackage({
+        scanStatus: "malicious",
+        latestRelease: {
+          version: "1.0.0",
+          createdAt: 1,
+          llmStatus: "malicious",
+        },
+      }),
+    ];
+    const items = mergeDashboardItems(skills, packages);
+
+    expect(filterByKind(items, "all").map((item) => item.name)).toEqual(
+      expect.arrayContaining(["Alpha", "Beta Plugin", "Clean Skill"]),
+    );
+  });
+});

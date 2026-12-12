@@ -3,32 +3,8 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 
 export const GLOBAL_STATS_KEY = "default";
 
-type SkillVisibilityFields = Pick<
-  Doc<"skills">,
-  "softDeletedAt" | "moderationStatus" | "moderationFlags"
->;
-
 type GlobalStatsReadCtx = Pick<MutationCtx | QueryCtx, "db">;
 type GlobalStatsWriteCtx = Pick<MutationCtx, "db">;
-
-export function isPublicSkillDoc<T extends SkillVisibilityFields>(
-  skill: T | null | undefined,
-): skill is T {
-  if (!skill || skill.softDeletedAt) return false;
-  if (skill.moderationStatus && skill.moderationStatus !== "active") return false;
-  if (skill.moderationFlags?.includes("blocked.malware")) return false;
-  return true;
-}
-
-export function getPublicSkillVisibilityDelta(
-  before: SkillVisibilityFields | null | undefined,
-  after: SkillVisibilityFields | null | undefined,
-) {
-  const beforePublic = isPublicSkillDoc(before);
-  const afterPublic = isPublicSkillDoc(after);
-  if (beforePublic === afterPublic) return 0;
-  return afterPublic ? 1 : -1;
-}
 
 function getErrorMessage(error: unknown) {
   if (typeof error === "string") return error;
@@ -54,6 +30,32 @@ export function isGlobalStatsStorageNotReadyError(error: unknown) {
   );
 }
 
+async function readGlobalStatsRow(ctx: GlobalStatsReadCtx) {
+  return await ctx.db
+    .query("globalStats")
+    .withIndex("by_key", (q) => q.eq("key", GLOBAL_STATS_KEY))
+    .unique();
+}
+
+async function setNormalizedGlobalCount(
+  ctx: GlobalStatsWriteCtx,
+  field: "activeSkillsCount" | "activePluginsCount" | "activeExternalSkillsCount",
+  count: number,
+  now: number,
+) {
+  const existing = await readGlobalStatsRow(ctx);
+  if (existing) {
+    await ctx.db.patch(existing._id, { [field]: count, updatedAt: now });
+  } else {
+    await ctx.db.insert("globalStats", {
+      key: GLOBAL_STATS_KEY,
+      activeSkillsCount: 0,
+      [field]: count,
+      updatedAt: now,
+    });
+  }
+}
+
 export async function setGlobalPublicSkillsCount(
   ctx: GlobalStatsWriteCtx,
   count: number,
@@ -61,24 +63,34 @@ export async function setGlobalPublicSkillsCount(
 ) {
   const normalizedCount = Math.max(0, Math.trunc(Number.isFinite(count) ? count : 0));
   try {
-    const existing = await ctx.db
-      .query("globalStats")
-      .withIndex("by_key", (q) => q.eq("key", GLOBAL_STATS_KEY))
-      .unique();
-
-    if (existing) {
-      await ctx.db.patch(existing._id, { activeSkillsCount: normalizedCount, updatedAt: now });
-    } else {
-      await ctx.db.insert("globalStats", {
-        key: GLOBAL_STATS_KEY,
-        activeSkillsCount: normalizedCount,
-        updatedAt: now,
-      });
-    }
+    await setNormalizedGlobalCount(ctx, "activeSkillsCount", normalizedCount, now);
   } catch (error) {
     if (isGlobalStatsStorageNotReadyError(error)) return;
     throw error;
   }
+}
+
+export async function setGlobalPublicPluginsCount(
+  ctx: GlobalStatsWriteCtx,
+  count: number,
+  now = Date.now(),
+) {
+  const normalizedCount = Math.max(0, Math.trunc(Number.isFinite(count) ? count : 0));
+  try {
+    await setNormalizedGlobalCount(ctx, "activePluginsCount", normalizedCount, now);
+  } catch (error) {
+    if (isGlobalStatsStorageNotReadyError(error)) return;
+    throw error;
+  }
+}
+
+export async function setGlobalPublicExternalSkillsCount(
+  ctx: GlobalStatsWriteCtx,
+  count: number,
+  now = Date.now(),
+) {
+  const normalizedCount = Math.max(0, Math.trunc(Number.isFinite(count) ? count : 0));
+  await setNormalizedGlobalCount(ctx, "activeExternalSkillsCount", normalizedCount, now);
 }
 
 export async function adjustGlobalPublicSkillsCount(
@@ -97,10 +109,7 @@ export async function adjustGlobalPublicSkillsCount(
     | null
     | undefined;
   try {
-    existing = await ctx.db
-      .query("globalStats")
-      .withIndex("by_key", (q) => q.eq("key", GLOBAL_STATS_KEY))
-      .unique();
+    existing = await readGlobalStatsRow(ctx);
   } catch (error) {
     if (isGlobalStatsStorageNotReadyError(error)) return;
     throw error;
@@ -116,13 +125,48 @@ export async function adjustGlobalPublicSkillsCount(
   await ctx.db.patch(existing._id, { activeSkillsCount: nextCount, updatedAt: now });
 }
 
+export async function adjustGlobalPublicPluginsCount(
+  ctx: GlobalStatsWriteCtx,
+  delta: number,
+  now = Date.now(),
+) {
+  const normalizedDelta = Math.trunc(Number.isFinite(delta) ? delta : 0);
+  if (normalizedDelta === 0) return;
+
+  let existing:
+    | {
+        _id: Doc<"globalStats">["_id"];
+        activePluginsCount?: number;
+      }
+    | null
+    | undefined;
+  try {
+    existing = await readGlobalStatsRow(ctx);
+  } catch (error) {
+    if (isGlobalStatsStorageNotReadyError(error)) return;
+    throw error;
+  }
+
+  if (!existing || existing.activePluginsCount === undefined) return;
+
+  const nextCount = Math.max(0, existing.activePluginsCount + normalizedDelta);
+  await ctx.db.patch(existing._id, { activePluginsCount: nextCount, updatedAt: now });
+}
+
 export async function readGlobalPublicSkillsCount(ctx: GlobalStatsReadCtx) {
   try {
-    const stats = await ctx.db
-      .query("globalStats")
-      .withIndex("by_key", (q) => q.eq("key", GLOBAL_STATS_KEY))
-      .unique();
-    return stats?.activeSkillsCount ?? null;
+    const stats = await readGlobalStatsRow(ctx);
+    return stats ? stats.activeSkillsCount + (stats.activeExternalSkillsCount ?? 0) : null;
+  } catch (error) {
+    if (isGlobalStatsStorageNotReadyError(error)) return null;
+    throw error;
+  }
+}
+
+export async function readGlobalPublicPluginsCount(ctx: GlobalStatsReadCtx) {
+  try {
+    const stats = await readGlobalStatsRow(ctx);
+    return stats?.activePluginsCount ?? null;
   } catch (error) {
     if (isGlobalStatsStorageNotReadyError(error)) return null;
     throw error;

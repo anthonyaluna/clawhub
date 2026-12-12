@@ -50,10 +50,71 @@ skills:
 This table is not an install artifact store. OpenClaw must not install from
 `githubSkillContents`.
 
+`githubSkillCandidates` stores immutable exact replacement history for a
+canonical skill while its currently allowed source remains active:
+
+- canonical `skillId`
+- immutable source repository, path, commit, and folder content hash
+- bounded display Markdown fetched from that exact commit
+- the ClawHub scan state and durable verdict-source scan identity for that
+  exact content
+- lifecycle state for pending, promoted, superseded, rejected, failed,
+  canceled, and rolled-back observations
+
+Candidates do not create `skillVersions`. A clean or suspicious exact verdict
+promotes only the active candidate bound to that verdict onto the existing skill
+row. Candidate rows are retained for audit and rollback. Failed, malicious,
+stale, removed, or disconnected candidates never replace the active source.
+
+## Dark skills.sh discovery metadata
+
+The skills.sh discovery pipeline has a separate hidden metadata table and does
+not create or mutate `skills` rows during its planning gates.
+
+- A discovery row keeps the immutable GitHub owner ID plus exact repository,
+  path, commit, folder content hash, source URL, and source snapshot.
+- Native reconciliation is advisory metadata only. It classifies an observation
+  as new, an exact native GitHub-source match, or a slug/route collision.
+- Exact matches may record the native download count for readback, but discovery
+  must not patch that count or any other native field.
+- A verified GitHub owner may create a claim opportunity marker. That marker is
+  not publisher attachment, ownership, profile content, or claim execution.
+- Hidden discovery rows are never installable and cannot become public through
+  the discovery control plane.
+- The permanent Test canary uses one committed skills.sh observation fixture,
+  while GitHub owner, repository, commit, path, and content verification remain
+  live and authenticated.
+- Canary rollback may delete only the controlled hidden fixture row. It must
+  leave native skills, download history, scan jobs, publishers, and aliases
+  unchanged.
+
+## Claiming mirrored skills.sh listings
+
+Claim is a preselected entry into GitHub Skill Sync, not a separate adoption or
+scan state machine. The handoff carries the mirror's external identity plus its
+canonical GitHub repository, exact skill path, commit, and content hash.
+GitHub Skill Sync re-fetches the repository, revalidates immutable repository
+and owner IDs, and rejects the request before writes unless the selected skill
+still matches every frozen source field.
+
+After that check, the normal GitHub Skill Sync lifecycle owns creation,
+controlled replacement, scanning, and promotion. New destinations remain
+hidden while pending. Existing allowed Hosted or GitHub content remains active
+while its candidate is pending or rejected. Promotion reuses the existing
+`skills` row, so routes, metrics, bookmarks, official state, prior versions,
+and audit history stay attached to the canonical identity.
+
+The skills.sh route and `skills-sh:` install reference resolve their canonical
+GitHub repository from the stored redirect target. They remain external until
+the matching GitHub-backed skill has an allowed ClawHub verdict, then resolve
+dynamically by canonical repository plus exact path. No hosted archive or
+duplicated alias/adoption row is created for GitHub-backed content.
+
 `skills` stores the public catalog row and install state:
 
 - `installKind: "github"`
 - `githubSourceId`
+- `githubCurrentRepo`
 - `githubPath`
 - `githubHasSkillCard`
 - `githubCurrentCommit`
@@ -63,32 +124,117 @@ This table is not an install artifact store. OpenClaw must not install from
 - `githubScanStatus`: `pending`, `clean`, `suspicious`, `malicious`, or `failed`
 - `githubRemovedAt`
 
+## Permanent external skills.sh mirror
+
+The full authenticated skills.sh mirror is separate from both native `skills`
+and the controlled scan-admission catalog. It stores source observations in
+`skillsShMirrorDigests` and bounded detail content in `skillsShMirrorDetails`;
+controls, durable run cursors, and conflicts remain in their own mirror tables.
+
+- GitHub identities are exact `owner/repo/slug` values. Well-known identities
+  are exact `sourceHost/slug` values and must not invent a repository owner.
+- Mirror ingestion always writes `publicVisible: false` and `installable: false`.
+  A separately accepted activation flow may opt an exact row into public search
+  and install surfaces; canonical search requires both flags and fails closed
+  when either is absent. Mirror ingestion never creates native skills,
+  publisher attachment, claims, scan plans, or scan jobs.
+- The digest stores normalized slug/display-name fields, a bounded content
+  summary, and lean `searchText`. Exact, prefix, first-token, freshness, and
+  full-text indexes feed canonical relevance-first search. Upstream popularity
+  is presentation metadata only and has zero search-ranking weight.
+- Gen Agent Trust Hub, Socket, and Snyk observations are stored independently
+  with a bounded status plus optional source timestamp and source link. These
+  are upstream claims only and must never be serialized as a ClawHub verdict.
+- Detail storage retains at most one preferred `SKILL.md` or `README.md`,
+  capped at 64 KiB. The complete upstream file tree is never persisted for an
+  unclaimed mirror row.
+- The mirror source is a bounded top window, not the whole upstream feed. Each
+  sync captures at most the top 4,000 rows of the all-time view (ranked
+  by installs) and of `view=trending`. skills.sh serves up to a 100k-row
+  all-time window, and a mirrored leaderboard row costs about 0.4s of detail and
+  audit work, so mirroring the full feed would take about ten hours per run.
+  When the upstream total exceeds the window, measurement stops at the window,
+  records the upstream total, and treats the window as the complete source.
+  Rows below it are deliberately absent. Raise the window only with a matching
+  run-time budget. The 50,000-row source capacity remains a hard guard on
+  measurement, proof snapshots, and Convex run totals.
+- Malformed source identities remain at their original captured page/offset for
+  quarantine; they must not abort source measurement or shift later rows/ranks.
+  Capture keeps the existing string-typed row shape, using a per-position
+  `missing:<page>:<offset>` value for missing IDs and empty identity fields for
+  non-string values. These placeholders cannot form accepted skill identities.
+  Duplicate-ID checks count real nonempty string IDs; metadata sampling skips
+  rows that cannot supply the required string fields and exact skills.sh URL.
+- Snapshot ingestion uses bounded page/offset cursors. Pause is checked before
+  another source batch is fetched; resume continues at the exact stored cursor.
+  Reconciliation tombstones disappeared rows and reactivates later
+  observations without deleting or changing native skills.
+- The authenticated `view=trending` feed is an ordering overlay on these same
+  digest identities. It records `trendingRank`, the separately labeled lifetime
+  install count observed in that response, and `trendingObservedAt`; it never
+  creates a second mirror row or tombstones identities absent from one Trending
+  batch.
+- skills.sh does not expose an exact rolling-24-hour count in this response.
+  `trending24hInstalls` therefore remains unavailable; lifetime totals,
+  snapshot deltas, and weekly sparklines must not be relabeled as that metric.
+- Trending pages within the mirror window are captured immutably before application.
+  Older observations cannot overwrite newer fields, identical replays are
+  idempotent, and a same-timestamp payload drift is rejected. Trending rows
+  absent from the mirrored leaderboard window are expected (the views rank
+  differently) and are counted as `trendingMissing`. At most one batch (50) of
+  them may hydrate through the existing mirror normalizer per run; the rest are
+  skipped, and the next leaderboard run tombstones hydrated rows outside its
+  window.
+- `.github/workflows/skills-sh-sync.yml` schedules the production sync on Sundays at
+  03:00 `America/Los_Angeles`. Canonical Trending still admits skills.sh rows
+  only from a completed Trending run younger than 50 hours. Without another
+  successful sync, those rows age out before the following Sunday.
+
 ## Publisher Gate
 
-GitHub-backed source sync is official-publisher-only for now.
+The legacy `NVIDIA/skills` source keeps its existing production behavior.
+Generic GitHub Skill Sync remains dark unless the GitHub Skill Sync rollout
+capability is enabled.
 
-Official means an exact row exists in `officialPublishers` for the publisher.
-It is not inherited from org membership, GitHub identity, OIDC, or
-`trustedPublisher`.
+Automation must identify its runtime explicitly. The scheduled live canary runs
+the generic sync path against an in-memory database with `CLAWHUB_ENV=test` and
+the GitHub Skill Sync rollout in `test` mode. Production deploys stamp
+`CLAWHUB_ENV=production` before deploying Convex. Ordinary production deploys
+still require both external-skill rollout modes to remain `off`; the explicit
+backend-only maintenance path temporarily pauses active modes and restores and
+verifies their exact prior values before production smoke.
 
-Default official publishers are not seeded from deploy. Maintainers should mark
-`openclaw` and `nvidia` official explicitly using the moderation/admin CLI
-before enabling their source sync.
+When enabled, repository enrollment requires:
+
+- publisher-admin access
+- a public GitHub repository
+- immutable GitHub repository and owner IDs
+- the publisher's matching immutable GitHub user ID, or a verified GitHub
+  organization ID plus fresh organization-admin membership
+
+Repository names, redirects, display handles, and skills.sh owner strings do not
+authorize enrollment. The repository identity is checked again after snapshot
+fetch so a transfer cannot race source activation.
 
 ## Sync
 
 ClawHub owns the sync loop. Upstream repositories do not push payloads into
 ClawHub.
 
-The production cron runs every 15 minutes:
+The production cron runs once per day:
 
 ```text
-github-skill-source-sync -> githubSkillSync.syncGitHubSkillSourcesInternal
+github-skill-source-sync -> githubSkillSyncNode.syncGitHubSkillSourcesInternal
 ```
 
-That cron fetches the current public GitHub repo, reads `skills.sh.json`, builds
-a source snapshot, and applies it to ClawHub. Pagination must use a stable source
-cursor, not `updatedAt`, because syncing a row updates the row.
+That cron runs in Convex's Node runtime because fetching and expanding a source
+archive can exceed the default action runtime's memory limit. It fetches the
+current public GitHub repo, reads `skills.sh.json`, builds a source snapshot, and
+applies it to ClawHub. Pagination must use a stable source cursor, not
+`updatedAt`, because syncing a row updates the row. Cursor continuations must
+remain on the Node runtime action. Per-skill verification also fetches and
+expands the source archive, so verification actions must run in the Node runtime
+as well.
 
 Sync must not pass the full repo Markdown payload through one large Convex
 mutation. The intended split is:
@@ -96,6 +242,12 @@ mutation. The intended split is:
 1. Apply source metadata and skill state.
 2. Fetch small target rows for changed/current skills.
 3. Persist `SKILL.md` / `skill-card.md` content per skill.
+
+Source discovery treats the repo's `skills/` tree as the canonical catalog area.
+If package directories also contain copied skill folders that normalize to the
+same slug, and exactly one matching `SKILL.md` path lives under `skills/`, sync
+uses that catalog path. If two or more catalog paths normalize to the same slug,
+sync rejects the repo with a client-visible validation error.
 
 ## Manifest Rendering
 
@@ -108,6 +260,14 @@ render time.
 Unsupported, invalid, or missing manifest data should not block the source sync.
 The catalog can still render skills in the normal fallback order.
 
+Public `sourceRepos` names a repository only when the public catalog items
+include at least one skill from that source. A valid `skills.sh.json` does
+not put the repo on the list by itself. If every skill from that source is
+hidden, deleted, or otherwise absent from the public items, the source
+contributes no section and `sourceRepos` omits it. A public skill that does
+not match a grouping still keeps its repo, because that skill is visible
+under Other skills.
+
 Repo labels such as `NVIDIA/skills` and "Source-backed" chrome are implementation
 details and should not be required visible UI copy.
 
@@ -117,25 +277,84 @@ GitHub-backed security scanning follows the same core invariant as hosted
 uploads:
 
 > A normal install/update may only install content whose exact current content
-> hash has a clean ClawHub scan result.
+> hash has a completed, non-blocked ClawHub scan result.
 
-When a new source-backed skill appears or an existing skill's content hash
-changes:
+When a new source-backed skill appears:
 
 - set `githubScanStatus: "pending"`
-- hide the skill from public installability with `moderationStatus: "hidden"`
-  and `moderationReason: "pending.scan"`
-- enqueue verification for the current content hash
+- keep the catalog entry visible with `moderationReason: "pending.scan"`, while
+  blocking normal install/update until the full scan completes
+- fetch the exact skill-folder bytes for the current commit and content hash
+- store those bytes only in ephemeral Convex storage, referenced by the
+  `skillScanRequests` row through a prepare, bounded chunk append, and finalize
+  sequence so no action-to-mutation argument carries the full file manifest;
+  create the request before storing blobs and persist ownership after each
+  bounded chunk so a terminated action can orphan at most its current chunk
+- cap the persisted file manifest at 4 MiB of descriptor metadata and hydrate
+  one signed-URL-heavy worker job per claim response
+- enqueue the normal full ClawScan worker with deterministic static findings as
+  input context
+- do not schedule another heavy verification action while that content hash
+  already has an active queued/running scan job or a recently prepared request
+- enqueue explicit owner/moderator rescans in the high-priority manual queue
+
+When an already allowed GitHub-backed skill changes, or a Hosted Skill owned by
+the same publisher occupies the destination, ClawHub creates an exact pending
+candidate instead of overwriting the active source. The prior verified GitHub
+commit or hosted version remains active until the candidate's own exact scan is
+allowed. Promotion patches the existing canonical skill row in place, preserving
+its slug, routes, ClawHub metrics, bookmarks, prior hosted versions, and audit
+relationships.
+
+Repository redirects, commit-only moves, and path-only moves use the same
+candidate boundary even when the folder content hash is unchanged. The active
+skill keeps its previously allowed repository/path/commit until the replacement
+candidate can reuse or receive an allowed verdict. Source mutations carry the
+source row version observed before fetching, so a slower stale observation
+cannot overwrite a newer synchronized state. Before the first replacement is
+created, an older allowed GitHub pointer is materialized into retained candidate
+history so it remains available for audit, pinned archive resolution, and
+rollback. Late content persistence also rechecks the active pointer before
+writing, preventing same-content races from restoring an older commit.
 
 When verification succeeds cleanly:
 
+- persist the completed ClawScan, SkillSpector, and static findings on a durable
+  `githubSkillScans` row keyed by skill and content hash
 - set `githubScanStatus: "clean"`
 - make the skill active/installable
 
-When verification fails, is suspicious, or is malicious:
+When verification is suspicious:
 
+- persist the final result on the same durable content-hash scan row
+- set `githubScanStatus: "suspicious"`
+- keep the skill active/installable with suspicious review metadata
+
+When verification fails or is malicious:
+
+- persist the final result on the same durable content-hash scan row
 - keep/block the skill from normal install
 - return a structured install block such as `github_scan_failed`
+
+Completed clean, suspicious, and malicious verdicts may be reused for the same
+skill and content hash. Failed worker runs are not reusable verdicts and may be
+requeued for that same content hash after the underlying runtime problem is
+fixed. Reusing a result must reassociate it with the skill's current source,
+commit, and path before any old-source cleanup can run.
+
+Legacy GitHub-backed rows that have a scan status but no durable
+`githubSkillScans` result are not trusted as full ClawScan verdicts. The next
+source sync must move them back to pending and enqueue the full pipeline.
+
+GitHub-backed verification must not create a hosted `skillVersions` row or a
+ClawHub-owned install artifact. Expired request rows and their temporary stored
+files/chunks are pruned, while the small completed `githubSkillScans` result
+remains available for the public Security audit page. Source-wide scan-history
+cleanup runs in bounded asynchronous batches. Expired request cleanup deletes
+the linked worker job before deleting any files, then deletes at most one bounded
+GitHub file-metadata chunk per request and schedules an immediate continuation
+while work remains. Static findings alone must never promote or block the skill;
+the full ClawScan verdict controls `githubScanStatus`.
 
 If the upstream path disappears:
 
@@ -148,6 +367,14 @@ If the upstream path disappears:
 The row may remain for audit/history, but users must not silently install an old
 ClawHub-cached revision after upstream removed or changed it.
 
+Disconnecting a selected repository cancels its pending candidates and revokes
+the source, so an in-flight callback cannot promote disconnected content. The
+source, candidates, and verdict rows remain as audit history while the publisher
+ownership link is cleared. Active source-backed skills become missing and
+hidden. Re-enrollment or upstream reappearance may revive the same canonical
+skill row; unchanged previously allowed content can reactivate idempotently,
+while changed content returns through the candidate gate before installation.
+
 ## Install Resolver
 
 Normal install/update resolves through ClawHub:
@@ -156,7 +383,8 @@ Normal install/update resolves through ClawHub:
 OpenClaw -> ClawHub install resolver -> pinned GitHub descriptor
 ```
 
-For clean GitHub-backed skills, ClawHub returns:
+For GitHub-backed skills with a completed non-blocked scan result, ClawHub
+returns:
 
 ```json
 {
@@ -173,7 +401,32 @@ For clean GitHub-backed skills, ClawHub returns:
 ```
 
 OpenClaw downloads the GitHub archive for that commit and extracts only the skill
-path. The local lock/origin version is the commit SHA.
+path. The local lock/origin version is the commit SHA. Current descriptors and
+detail links use the skill's promoted repository pointer, not a newer repository
+name still waiting on candidate promotion. Pinned historical archives resolve
+repository and path from retained promoted candidate history.
+
+Controlled unclaimed skills.sh catalog entries use the repository-qualified
+reference `skills-sh/<owner>/<repo>/<slug>`. The colon form
+`skills-sh:<owner>/<repo>/<slug>` is invalid and must be rejected by clients and
+HTTP handlers.
+
+In Local and the permanent Test environment, an unclaimed catalog entry remains
+hidden and non-installable until a real low-priority ClawHub scan completes for
+the exact catalog identity, immutable GitHub owner ID, repository, path, commit,
+folder content hash, source content hash, and scan attempt. Clean and suspicious
+verdicts may publish only that exact attempt. Malicious, failed, canceled, or
+stale callbacks cannot publish it.
+
+The public Test route is `/skills-sh/<owner>/<repo>/<slug>`. Its install resolver
+returns the same commit-pinned GitHub descriptor used by native GitHub-backed
+skills. Catalog pause, kill, publication disable, and exact-attempt rollback
+must fail closed without disabling or mutating native scan work.
+
+Permanent-Test proof workers may claim explicit security job IDs only when the
+runtime is the permanent Test environment, GitHub Skill Sync is in `test` mode,
+and every selected job carries the `github-skill-sync` rollout gate. Production
+and broad queue claims must not accept this proof-only targeting path.
 
 Pending verification keeps the skill visible in ClawHub search and detail UI,
 but normal install/update returns a structured block:
@@ -188,12 +441,26 @@ but normal install/update returns a structured block:
 ```
 
 `--force-install` may bypass only pending GitHub-backed verification. It must not
-bypass failed, suspicious, malicious, missing, or removed upstream states.
+bypass failed, malicious, missing, or removed upstream states.
 
 ## No Mirror Contract
 
 ClawHub must not create hosted `skillVersions` or ClawHub download artifacts for
 GitHub-backed skills.
+
+`GET /api/v1/download` may still be used as a metered source handoff for current
+GitHub-backed skills whose scan verdict is `clean` or `suspicious`. In that case
+ClawHub returns only stored fetch coordinates (`sourceRef: "public-github"`,
+repo, commit, path, content hash, and an archive URL) after checking current
+upstream and scan state. It must not fetch GitHub, expand archives, proxy bytes,
+create `skillVersions`, or include detailed scan metadata in the successful
+payload.
+
+`GET /api/v1/skills/export` follows the same no-mirror contract. Hosted skills
+continue to export stored version files with `sourceRef: "public-clawhub"`.
+Current GitHub-backed skills whose scan verdict is `clean` or `suspicious` are
+included as `sourceRef: "public-github"` entries with `_source_handoff.json`
+coordinates, not ClawHub-hosted source files.
 
 This avoids two NVIDIA concerns:
 
@@ -206,6 +473,93 @@ Because installs use GitHub source at a specific commit, ClawHub does not claim
 to preserve or verify upstream OMS signatures in v1. Signature verification can
 be added later as an additional verification input, but it must not require
 ClawHub to republish transformed skill bytes.
+
+## NVIDIA Skill Evaluations
+
+After a new `NVIDIA/skills` version reaches a completed `clean` or `suspicious`
+security verdict, ClawHub may enqueue that exact commit, path, and content hash
+for a pinned SkillEvaluator Tier 3 run. Evaluation is asynchronous and never
+blocks promotion or installation. Unchanged syncs do not enqueue another run.
+Legacy catalog skills inherit the repository from their GitHub source when no
+per-skill repository is stored; verification must still enqueue those skills.
+
+The worker pins SkillEvaluator v0.5.0 and its release commit. Its frozen Harbor
+0.24.0 dependency receives a guarded compatibility fix that strips trailing dots
+alongside underscores and hyphens from truncated trial names. Otherwise Compose
+can generate invalid image references such as `doca-compress-explicit-positive-__…`.
+The fix changes container naming only; datasets, scoring, and paired baselines
+remain unchanged. Revalidate or remove it when upgrading Harbor.
+
+After changing the configuration, the admin backfill creates new configuration-specific jobs while
+preserving prior outcomes. Its optional `sourcePaths` selection limits a canary
+to 1–20 exact paths across every page; omitting it selects the full eligible
+catalog. Repeating the backfill does not duplicate already-observed jobs.
+Sixty-four GitHub worker lanes claim jobs independently, with one active job per
+lane across workflow dispatches. Each evaluation uses four Harbor trial slots
+across its paired arms and one model agent. Per-trial resource limits, attempts,
+and baseline scoring remain unchanged. Workers claim the next skill after each
+completed, skipped, or failed evaluation instead of exiting after one skill.
+They stop when no work is claimable or after a 60-minute claim window. Retiring
+between evaluations reduces late claims on aging runners after observed runner
+disconnects at approximately 129 minutes. It does not interrupt the current
+evaluation or guarantee a provider lifetime; each claim retains its full timeout,
+three-hour lease, and short-lived model capability. The workflow timeout remains
+six hours, so the last claim has time to finish within that limit;
+workers never reserve waiting skills in advance. One failed lane does not
+cancel the others. Initial startup is staggered by five seconds per lane to
+avoid a burst of simultaneous claim actions against the shared backend.
+
+Public evaluation maintenance mutations, including targeted prioritization and
+backfill scheduling, require an active admin before reading or changing queues.
+Anonymous callers and non-admin users cannot requeue evaluations or schedule
+worker dispatch; the existing admin scheduling behavior remains available.
+The retained internal `maintenance:prioritizeQueuedSkillEvaluationsInternal`
+operator command can move 1–20 explicitly selected, already-due NVIDIA backfill
+runs ahead of other backfill work so larger evaluations can start earlier. It
+defaults to a dry run and validates the entire batch's current configuration,
+content, queued state, and expected attempt counts before writing. It changes
+only queue priority and update time, preserving retry backoff, attempt/error
+history, active leases, terminal outcomes, and the priority of new sync work.
+
+The worker discovers only SkillEvaluator's supported upstream `evals/` layout.
+Missing, conflicting, or unsupported eval inputs produce a durable skipped
+reason instead of a guessed mapping. A completed result is published only while
+its content hash still matches the current visible skill; pending, skipped,
+failed, stale, hidden, and deleted results do not add an Evals tab. The public
+lookup selects the latest successful completion for that content across model
+recipes, preserving the selected run's original evaluator and model labels.
+Changing the current recipe does not hide an existing completed result.
+
+The production credential boundary is capability-based. The trusted worker
+parent removes GitHub, Convex, and worker control-plane credentials before any
+source-processing command. Tier 3 validation receives no model credential.
+During evaluation, a short-lived local broker keeps the long-lived OpenAI key
+in the parent and gives SkillEvaluator only a random capability limited to the
+pinned subject/judge models, required OpenAI endpoints, a bounded request count,
+disabled provider-side background work, and the lifetime of that one run.
+SkillEvaluator still runs the agent in its secure Docker mode; the capability
+is closed when the evaluator exits.
+The allowance is 8,192 forwarded requests for the entire paired evaluation,
+including subject turns and judge calls. A 1,024-request allowance exhausted
+partway through larger datasets, turning otherwise successful provider calls
+into local 429 failures. Request reservations happen after body validation,
+without yielding between checking and decrementing the allowance. Worker logs
+record the forwarded count, local budget rejections, and upstream 429 responses;
+failure summaries retain the latter two counts before native error details.
+The `skill_evaluation_failed` log event includes the same bounded, redacted
+`publicReason` stored with the failed run, so CI exposes actionable diagnostics
+without logging raw errors or worker credentials.
+SkillEvaluator uses its `openai-compatible` gateway adapter so Codex selects a
+custom HTTP Responses provider instead of trying the native OpenAI WebSocket
+transport against the HTTP broker.
+For GPT-5 Chat Completions, the broker translates the legacy `max_tokens` field
+emitted for proxy URLs into OpenAI's `max_completion_tokens`, preserving its
+value. It normalizes upstream HTTP 520 to 502 so the pinned evaluator's existing
+bounded retries and judge deadline cover this gateway failure. Response bodies,
+retry headers, and the per-request capability allowance are preserved; the broker
+does not add its own retry loop.
+Native execution errors take precedence over rendered command output;
+fallback diagnostics redact both streams before retaining their bounded tails.
 
 ## UI
 
@@ -220,14 +574,18 @@ resolver and current scan/upstream state, not by stale cached UI metadata.
 
 Keep coverage for:
 
-- configuring only official publishers
+- immutable publisher/repository authorization and transfer-race rejection
 - parsing `skills.sh.json`
 - 15-minute cron registration
 - new skill -> pending scan -> blocked install
-- changed content hash -> pending scan -> no stale commit served
+- changed content hash -> pending candidate -> prior verified commit remains served
+- Hosted Skill -> pending candidate -> in-place GitHub promotion with history preserved
+- reusable exact verdict -> promotion only after exact display content is cached
 - clean verification -> pinned GitHub install descriptor
-- failed/suspicious/malicious scan -> blocked install
-- removed upstream path -> hidden/blocked install
+- suspicious verification -> pinned GitHub install descriptor with suspicious review metadata
+- failed/malicious scan -> blocked install
+- removed upstream path -> hidden/blocked install -> scan-gated reappearance
+- repository removal -> pending candidates canceled and active source blocked
 - cached `SKILL.md` and `skill-card.md` display content
 - no `skillVersions` for GitHub-backed skills
 - OpenClaw installing the pinned GitHub commit/path rather than ClawHub bytes

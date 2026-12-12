@@ -1,11 +1,25 @@
-import { v } from "convex/values";
-import { internalMutation, mutation } from "./functions";
+import { ConvexError, v } from "convex/values";
+import type { Doc } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
+import { internalMutation, mutation, query } from "./functions";
 import { requireUser } from "./lib/access";
 import { generateToken, hashToken } from "./lib/tokens";
 
 const DEVICE_CODE_TTL_MS = 15 * 60_000;
 const DEVICE_POLL_INTERVAL_SECONDS = 5;
+const MAX_DUPLICATE_USER_CODE_ROWS = 50;
 const USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const FULL_DEVICE_SCOPE = "read write";
+
+export function assertFullDeviceScope(scope: string | undefined) {
+  const requested = scope?.trim() ?? "";
+  if (requested && requested !== FULL_DEVICE_SCOPE) {
+    throw new ConvexError(
+      "Device login creates a full API token. Omit scope or request read write.",
+    );
+  }
+  return FULL_DEVICE_SCOPE;
+}
 
 export const createInternal = internalMutation({
   args: {
@@ -18,7 +32,7 @@ export const createInternal = internalMutation({
     const userCode = generateUserCode();
     const now = Date.now();
     const label = (args.label?.trim() || "CLI device login").slice(0, 120);
-    const scope = (args.scope?.trim() || "read write").slice(0, 200);
+    const scope = assertFullDeviceScope(args.scope);
 
     await ctx.db.insert("cliDeviceCodes", {
       deviceCodeHash: await hashToken(deviceCode),
@@ -31,7 +45,7 @@ export const createInternal = internalMutation({
       expiresAt: now + DEVICE_CODE_TTL_MS,
     });
 
-    const verificationUrl = getVerificationUrl(args.siteUrl, userCode);
+    const verificationUrl = getVerificationUrl(args.siteUrl);
 
     return {
       device_code: deviceCode,
@@ -80,28 +94,56 @@ export const pollInternal = internalMutation({
   },
 });
 
+export const describePending = query({
+  args: { userCode: v.string() },
+  handler: async (ctx, args) => {
+    await requireUser(ctx);
+    const normalized = normalizeUserCode(args.userCode);
+    if (!normalized) return { state: "missing" as const };
+
+    const userCodeHash = await hashToken(normalized);
+    const rows = await ctx.db
+      .query("cliDeviceCodes")
+      .withIndex("by_user_code_hash", (q) => q.eq("userCodeHash", userCodeHash))
+      .order("desc")
+      .take(MAX_DUPLICATE_USER_CODE_ROWS);
+    // A query that reads the clock stays cached after expiry. The page uses expiresAt.
+    const pending = rows.find((row) => row.status === "pending");
+    if (pending) {
+      return {
+        state: "pending" as const,
+        label: pending.label,
+        createdAt: pending.createdAt,
+        expiresAt: pending.expiresAt,
+        access: "full" as const,
+      };
+    }
+    if (rows.some((row) => row.status === "expired")) {
+      return { state: "expired" as const };
+    }
+    if (rows.length > 0) return { state: "used" as const };
+    return { state: "missing" as const };
+  },
+});
+
 export const approve = mutation({
   args: { userCode: v.string() },
   handler: async (ctx, args) => {
     const { userId } = await requireUser(ctx);
     const normalized = normalizeUserCode(args.userCode);
-    if (!normalized) throw new Error("Code required");
+    if (!normalized) throw new ConvexError("Code required");
 
     const userCodeHash = await hashToken(normalized);
-    const row = await ctx.db
-      .query("cliDeviceCodes")
-      .withIndex("by_user_code_hash", (q) => q.eq("userCodeHash", userCodeHash))
-      .unique();
-    if (!row) throw new Error("Device code not found");
-
     const now = Date.now();
-    if (row.expiresAt <= now) {
-      if (row.status !== "expired") await ctx.db.patch(row._id, { status: "expired" });
-      throw new Error("Device code expired");
-    }
-    if (row.status === "consumed") throw new Error("Device code already used");
-    if (row.status === "approved") throw new Error("Device code already authorized");
-    if (row.status === "denied") throw new Error("Device code was denied");
+    const rows = await expireStaleRows(ctx, await getRowsByUserCodeHash(ctx, userCodeHash), now);
+    const row =
+      pickLatestRow(rows, now, "pending") ?? pickLatestRow(rows, now) ?? pickLatestRow(rows);
+    if (!row) throw new ConvexError("Device code not found");
+    if (row.expiresAt <= now) throw new ConvexError("Device code expired");
+    if (row.status === "expired") throw new ConvexError("Device code expired");
+    if (row.status === "consumed") throw new ConvexError("Device code already used");
+    if (row.status === "approved") throw new ConvexError("Device code already authorized");
+    if (row.status === "denied") throw new ConvexError("Device code was denied");
 
     await ctx.db.patch(row._id, {
       status: "approved",
@@ -117,15 +159,19 @@ export const deny = mutation({
   handler: async (ctx, args) => {
     await requireUser(ctx);
     const normalized = normalizeUserCode(args.userCode);
-    if (!normalized) throw new Error("Code required");
+    if (!normalized) throw new ConvexError("Code required");
     const userCodeHash = await hashToken(normalized);
-    const row = await ctx.db
-      .query("cliDeviceCodes")
-      .withIndex("by_user_code_hash", (q) => q.eq("userCodeHash", userCodeHash))
-      .unique();
-    if (!row) throw new Error("Device code not found");
     const now = Date.now();
-    if (row.status === "approved") throw new Error("Device code already authorized");
+    const rows = await expireStaleRows(ctx, await getRowsByUserCodeHash(ctx, userCodeHash), now);
+    const row =
+      pickLatestRow(rows, now, "pending") ?? pickLatestRow(rows, now) ?? pickLatestRow(rows);
+    if (!row) throw new ConvexError("Device code not found");
+    // expireStaleRows already marked a past-due pending row expired. Returning
+    // success would tell the page the user denied a login the server rejected.
+    if (row.expiresAt <= now || row.status === "expired") {
+      throw new ConvexError("Device code expired");
+    }
+    if (row.status === "approved") throw new ConvexError("Device code already authorized");
     if (row.status === "pending") {
       await ctx.db.patch(row._id, { status: "denied", deniedAt: now });
     }
@@ -138,6 +184,38 @@ function normalizeUserCode(value: string) {
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "");
+}
+
+async function getRowsByUserCodeHash(ctx: Pick<MutationCtx, "db">, userCodeHash: string) {
+  return await ctx.db
+    .query("cliDeviceCodes")
+    .withIndex("by_user_code_hash", (q) => q.eq("userCodeHash", userCodeHash))
+    .order("desc")
+    .take(MAX_DUPLICATE_USER_CODE_ROWS);
+}
+
+async function expireStaleRows(ctx: MutationCtx, rows: Array<Doc<"cliDeviceCodes">>, now: number) {
+  const nextRows: Array<Doc<"cliDeviceCodes">> = [];
+  for (const row of rows) {
+    if (row.status === "pending" && row.expiresAt <= now) {
+      await ctx.db.patch(row._id, { status: "expired" });
+      nextRows.push({ ...row, status: "expired" });
+    } else {
+      nextRows.push(row);
+    }
+  }
+  return nextRows;
+}
+
+function pickLatestRow(
+  rows: Array<Doc<"cliDeviceCodes">>,
+  now?: number,
+  status?: Doc<"cliDeviceCodes">["status"],
+) {
+  return rows.find(
+    (row) =>
+      (now === undefined || row.expiresAt > now) && (status === undefined || row.status === status),
+  );
 }
 
 function generateUserCode() {
@@ -156,7 +234,7 @@ function generateOpaqueCode() {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function getVerificationUrl(siteUrlValue: string | undefined, userCode: string) {
+function getVerificationUrl(siteUrlValue: string | undefined) {
   const baseUrl = siteUrlValue?.trim() || "https://clawhub.ai";
   let verificationUrl: URL;
   try {
@@ -167,6 +245,6 @@ function getVerificationUrl(siteUrlValue: string | undefined, userCode: string) 
   } catch {
     verificationUrl = new URL("/cli/device", "https://clawhub.ai");
   }
-  verificationUrl.searchParams.set("code", userCode);
+  verificationUrl.search = "";
   return verificationUrl;
 }

@@ -1,14 +1,19 @@
 import { Package, Upload } from "lucide-react";
 import { type DragEvent, useRef, useState } from "react";
+import {
+  MAX_PLUGIN_PORTAL_ARCHIVE_BYTES,
+  MAX_PLUGIN_PORTAL_ENTRIES,
+} from "../../convex/lib/pluginPortalArchive";
+import { MAX_PUBLISH_FILE_BYTES, MAX_PUBLISH_TOTAL_BYTES } from "../../convex/lib/publishLimits";
+import type { PackagePickSource } from "../lib/pluginPortalSelection";
 import { expandDroppedItems } from "../lib/uploadFiles";
-import { formatBytes } from "../routes/upload/-utils";
+import { formatBytes } from "../lib/uploadUtils";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import { UploadDropzoneDecor } from "./UploadDropzoneDecor";
 
 const PACKAGE_FILE_LIST_LIMIT = 8;
-export type PackagePickSource = "archive" | "folder";
 const PACKAGE_PATH_PRIORITY = new Map(
   [
     "package.json",
@@ -33,15 +38,6 @@ function sortPackagePaths(paths: string[]) {
 
     return a.localeCompare(b);
   });
-}
-
-function isArchiveUpload(file: File) {
-  const lowerName = file.name.toLowerCase();
-  return lowerName.endsWith(".zip") || lowerName.endsWith(".tgz") || lowerName.endsWith(".tar.gz");
-}
-
-function inferPackagePickSource(selected: File[]): PackagePickSource {
-  return selected.some(isArchiveUpload) ? "archive" : "folder";
 }
 
 function getPackagePathBadges(
@@ -107,25 +103,27 @@ function getPackagePathBadges(
 }
 
 export function PackageSourceChooser(props: {
-  files: File[];
+  fileCount: number;
+  disabled: boolean;
   totalBytes: number;
   normalizedPaths: string[];
-  normalizedPathSet: Set<string>;
   selectedSourceKind: PackagePickSource | null;
+  repackDownload: boolean;
   ignoredPaths: string[];
-  detectedPrefillFields: string[];
   family: "code-plugin" | "bundle-plugin";
-  validationError: string | null;
   codePluginFieldIssues: string[];
-  onPickFiles: (selected: File[], sourceKind: PackagePickSource) => Promise<void>;
+  onPickFiles: (
+    selected: File[] | (() => Promise<File[]>),
+    sourceKind: PackagePickSource,
+  ) => Promise<void>;
   onClearFiles: () => void;
+  emptyStateLayout?: boolean;
 }) {
   const [isDragging, setIsDragging] = useState(false);
   const archiveInputRef = useRef<HTMLInputElement | null>(null);
   const directoryInputRef = useRef<HTMLInputElement | null>(null);
-  const isMetadataLocked = props.files.length === 0 || Boolean(props.validationError);
   const hasSelectedPackage = props.normalizedPaths.length > 0;
-  const fileSummary = `${props.files.length} files \u00b7 ${formatBytes(props.totalBytes)}`;
+  const fileSummary = `${props.fileCount} files \u00b7 ${formatBytes(props.totalBytes)}`;
   const sortedPackagePaths = sortPackagePaths(props.normalizedPaths);
   const visiblePackagePaths = sortedPackagePaths.slice(0, PACKAGE_FILE_LIST_LIMIT);
   const hiddenPackagePathCount = Math.max(
@@ -136,17 +134,12 @@ export function PackageSourceChooser(props: {
   const replaceLabel = replaceSourceKind === "folder" ? "Replace folder" : "Replace package";
   const hasMetadataIssues =
     props.family === "code-plugin" && props.codePluginFieldIssues.length > 0;
-  const hasPackagePanelFooter = props.ignoredPaths.length > 0 || Boolean(props.validationError);
   const selectedPackagePanelToneClass = isDragging
-    ? "border-[color:var(--accent)] bg-[rgba(255,107,74,0.06)]"
-    : isMetadataLocked
-      ? "border-[color:var(--line)] bg-[color:var(--surface-muted)]"
-      : "border-emerald-300/45 bg-emerald-50/80 dark:border-emerald-500/30 dark:bg-emerald-950/25";
+    ? "border-[color:var(--oc-border-accent)] bg-[color:var(--oc-surface-accent-soft)]"
+    : "border-[color:var(--line)] bg-[color:var(--surface-muted)]";
   const selectedPackagePanelBgClass = isDragging
-    ? "bg-[rgba(255,107,74,0.06)]"
-    : isMetadataLocked
-      ? "bg-[color:var(--surface-muted)]"
-      : "bg-emerald-50/80 dark:bg-emerald-950/25";
+    ? "bg-[color:var(--oc-surface-accent-soft)]"
+    : "bg-[color:var(--surface-muted)]";
 
   const setDirectoryInputRef = (node: HTMLInputElement | null) => {
     directoryInputRef.current = node;
@@ -158,12 +151,17 @@ export function PackageSourceChooser(props: {
   const handleDrop = (event: DragEvent<HTMLElement>) => {
     event.preventDefault();
     setIsDragging(false);
-    void (async () => {
-      const dropped = event.dataTransfer.items?.length
-        ? await expandDroppedItems(event.dataTransfer.items)
-        : Array.from(event.dataTransfer.files);
-      await props.onPickFiles(dropped, inferPackagePickSource(dropped));
-    })();
+    if (props.disabled) return;
+    const items = event.dataTransfer.items;
+    const files = Array.from(event.dataTransfer.files);
+    // Decide from the top-level drop, not its contents: a folder can contain ZIP assets.
+    const isFolder = items?.length === 1 && items[0].webkitGetAsEntry?.()?.isDirectory;
+    if (items?.length === 1) {
+      void props.onPickFiles(() => expandDroppedItems(items), isFolder ? "folder" : "archive");
+    } else {
+      // Some browsers omit directory items from .files; never silently pick the remaining archive.
+      void props.onPickFiles(items?.length > 1 ? [] : files, "archive");
+    }
   };
 
   return (
@@ -172,23 +170,24 @@ export function PackageSourceChooser(props: {
         ref={archiveInputRef}
         className="hidden"
         type="file"
-        multiple
-        accept=".zip,.tgz,.tar.gz,application/zip,application/gzip,application/x-gzip,application/x-tar"
+        disabled={props.disabled}
+        accept=".zip,.tgz,.tar.gz,application/zip,application/gzip,application/x-gzip"
         onChange={(event) => {
           const selected = Array.from(event.target.files ?? []);
           event.target.value = "";
-          void props.onPickFiles(selected, "archive");
+          if (!props.disabled && selected.length) void props.onPickFiles(selected, "archive");
         }}
       />
       <input
         ref={setDirectoryInputRef}
+        disabled={props.disabled}
         className="hidden"
         type="file"
         multiple
         onChange={(event) => {
           const selected = Array.from(event.target.files ?? []);
           event.target.value = "";
-          void props.onPickFiles(selected, "folder");
+          if (!props.disabled && selected.length) void props.onPickFiles(selected, "folder");
         }}
       />
       {hasSelectedPackage ? (
@@ -196,7 +195,7 @@ export function PackageSourceChooser(props: {
           className={`mb-5 overflow-hidden rounded-[var(--radius-md)] border transition-colors ${selectedPackagePanelToneClass}`}
           onDragOver={(event) => {
             event.preventDefault();
-            setIsDragging(true);
+            if (!props.disabled) setIsDragging(true);
           }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={handleDrop}
@@ -211,15 +210,14 @@ export function PackageSourceChooser(props: {
               </div>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <strong className="text-sm text-[color:var(--ink)]">
-                    {isMetadataLocked ? "Package selected" : "Package detected"}
-                  </strong>
+                  <strong className="text-sm text-[color:var(--ink)]">Package detected</strong>
                   <span className="text-xs text-[color:var(--ink-soft)]">{fileSummary}</span>
                 </div>
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-4 md:justify-end">
               <Button
+                disabled={props.disabled}
                 variant="outline"
                 size="sm"
                 type="button"
@@ -234,6 +232,7 @@ export function PackageSourceChooser(props: {
                 {replaceLabel}
               </Button>
               <button
+                disabled={props.disabled}
                 type="button"
                 className="cursor-pointer text-xs font-medium text-[color:var(--ink-soft)] transition-colors hover:text-[color:var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--accent)]/35 focus-visible:ring-offset-2 focus-visible:ring-offset-[color:var(--bg)]"
                 onClick={() => {
@@ -270,59 +269,76 @@ export function PackageSourceChooser(props: {
                 </div>
               ) : null}
             </div>
-            {hasPackagePanelFooter ? (
-              <div
-                className={`border-t border-[color:var(--line)] px-3 py-2 text-xs text-[color:var(--ink-soft)] ${selectedPackagePanelBgClass}`}
-              >
-                <div className="flex flex-col gap-1">
-                  {props.ignoredPaths.length > 0 ? (
-                    <p>
-                      Ignored: {props.ignoredPaths.slice(0, 4).join(", ")}
-                      {props.ignoredPaths.length > 4 ? ", ..." : ""}
-                    </p>
-                  ) : null}
-                  {props.validationError ? (
-                    <p className="text-status-error-fg">{props.validationError}</p>
-                  ) : null}
-                </div>
+            <div
+              className={`border-t border-[color:var(--line)] px-3 py-2 text-xs text-[color:var(--ink-soft)] ${selectedPackagePanelBgClass}`}
+            >
+              <div className="flex flex-col gap-1">
+                <p>
+                  {props.selectedSourceKind === "folder"
+                    ? "The listed files will upload together as one ZIP."
+                    : "Your entire archive will upload unchanged. Check for private or hidden files before publishing."}
+                </p>
+                {props.repackDownload ? (
+                  <p>
+                    ClawHub will rebuild the download as a ZIP so the installer uses the detected
+                    plugin root. Signatures for the original archive will not apply to that
+                    download.
+                  </p>
+                ) : null}
+                {props.ignoredPaths.length > 0 ? (
+                  <p>
+                    Ignored: {props.ignoredPaths.slice(0, 4).join(", ")}
+                    {props.ignoredPaths.length > 4 ? ", ..." : ""}
+                  </p>
+                ) : null}
               </div>
-            ) : null}
+            </div>
           </div>
         </div>
       ) : (
-        <Card className="mb-5">
+        <Card className={props.emptyStateLayout ? "publish-empty-upload-card" : "mb-5"}>
           <div
-            className={`relative flex flex-col items-center gap-4 overflow-hidden rounded-[var(--radius-md)] border-2 border-dashed p-8 text-center transition-colors ${
+            data-dragging={isDragging ? "true" : undefined}
+            className={`${
+              props.emptyStateLayout ? "publish-empty-dropzone" : "p-8"
+            } relative flex flex-col items-center gap-4 overflow-hidden rounded-[var(--oc-radius-inset)] border-2 border-dashed text-center transition-colors ${
               isDragging
-                ? "border-[color:var(--accent)] bg-[rgba(255,107,74,0.06)]"
+                ? "border-[color:var(--oc-border-accent)] bg-[color:var(--oc-surface-accent-soft)]"
                 : "border-[color:var(--line)] bg-[color:var(--surface-muted)]"
             }`}
             onDragOver={(event) => {
               event.preventDefault();
-              setIsDragging(true);
+              if (!props.disabled) setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
           >
             <UploadDropzoneDecor active={isDragging} kind="plugin" />
-            <div className="relative z-[1] flex flex-col items-center gap-2">
+            <div className="relative z-[1] flex w-full flex-col items-center gap-3">
               <div className="flex items-center gap-3">
-                <Upload className="h-5 w-5 text-[color:var(--ink-soft)]" aria-hidden="true" />
-                <strong className="text-[color:var(--ink)]">Upload plugin code first</strong>
+                <Upload className="h-4 w-4 text-[color:var(--ink-soft)]" aria-hidden="true" />
+                <strong className="text-[color:var(--ink)]">Upload plugin first</strong>
               </div>
-              <span className="max-w-md text-sm text-[color:var(--ink-soft)]">
-                Drag a folder, zip, or tgz here. We inspect the package to unlock and prefill the
-                rest of the form.
+              <span className="max-w-[520px] text-sm text-[color:var(--ink-soft)]">
+                Drop one plugin folder or a .zip, .tgz, or .tar.gz archive here.
               </span>
-              <div className="flex gap-2 pt-2">
+              <span className="text-xs text-[color:var(--ink-soft)]">
+                Up to {MAX_PUBLISH_FILE_BYTES / 2 ** 20} MiB per file,{" "}
+                {MAX_PUBLISH_TOTAL_BYTES / 2 ** 20} MiB unpacked, and{" "}
+                {MAX_PLUGIN_PORTAL_ARCHIVE_BYTES / 2 ** 20} MiB per archive. Maximum{" "}
+                {MAX_PLUGIN_PORTAL_ENTRIES.toLocaleString("en-US")} entries, including directories.
+              </span>
+              <div className="flex gap-3 pt-2">
                 <Button
+                  disabled={props.disabled}
                   variant="outline"
                   size="sm"
                   onClick={() => archiveInputRef.current?.click()}
                 >
-                  Choose archive
+                  Choose file
                 </Button>
                 <Button
+                  disabled={props.disabled}
                   variant="ghost"
                   size="sm"
                   onClick={() => directoryInputRef.current?.click()}

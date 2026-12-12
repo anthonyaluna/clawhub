@@ -14,7 +14,7 @@ sidebarTitle: "ClawHub"
 ClawHub is the public registry for OpenClaw skills and plugins.
 
 - Use native `openclaw` commands to search, install, and update skills and to install plugins from ClawHub.
-- Use the separate `clawhub` CLI for registry auth, publishing, delete/undelete, and sync workflows.
+- Use the separate `clawhub` CLI for registry auth, publishing, and delete/undelete workflows.
 
 Site: [clawhub.ai](https://clawhub.ai)
 
@@ -24,7 +24,7 @@ Search and install skills with OpenClaw:
 
 ```bash
 openclaw skills search "calendar"
-openclaw skills install <skill-slug>
+openclaw skills install @openclaw/demo
 openclaw skills update --all
 ```
 
@@ -37,7 +37,7 @@ openclaw plugins update --all
 ```
 
 Install the ClawHub CLI when you want registry-authenticated workflows such as
-publish, sync, or delete/undelete:
+publish or delete/undelete:
 
 ```bash
 npm i -g clawhub
@@ -49,10 +49,9 @@ pnpm add -g clawhub
 
 | Surface        | What it stores                                               | Typical command                              |
 | -------------- | ------------------------------------------------------------ | -------------------------------------------- |
-| Skills         | Versioned text bundles with `SKILL.md` plus supporting files | `openclaw skills install <slug>`             |
+| Skills         | Versioned text bundles with `SKILL.md` plus supporting files | `openclaw skills install @openclaw/demo`     |
 | Code plugins   | OpenClaw plugin packages with compatibility metadata         | `openclaw plugins install clawhub:<package>` |
 | Bundle plugins | Packaged plugin bundles for OpenClaw distribution            | `clawhub package publish <source>`           |
-| Souls          | `SOUL.md` bundles shown on onlycrabs.ai                      | Web and API publish flows                    |
 
 ClawHub tracks semver versions, tags such as `latest`, changelogs, files,
 downloads, stars, and security scan summaries. Public pages show current registry
@@ -63,9 +62,15 @@ state so users can inspect a skill or plugin before installing it.
 Native OpenClaw commands install into the active OpenClaw workspace and persist
 source metadata so later update commands can stay on ClawHub.
 
-Use `clawhub:<package>` when a plugin install should resolve through ClawHub.
-Bare npm-safe plugin specs may resolve through npm during launch cutovers, and
-`npm:<package>` stays npm-only when a source must be explicit.
+Released OpenClaw versions through `2026.10.4` require the `clawhub:<package>`
+prefix to select ClawHub. Updated main/dev builds with ClawHub-default support can
+omit it, for example `openclaw plugins install @composio/composio`. The explicit
+prefix works on both old and updated builds. Use
+`openclaw plugins install npm:<package>` to install directly from npm.
+
+On updated builds, unscoped package commands include `@latest`, such as
+`openclaw plugins install episodic-claw@latest`, to avoid matching a bundled plugin
+shortcut with the same name.
 
 Plugin installs validate advertised `pluginApi` and `minGatewayVersion`
 compatibility before archive install runs. When a package version publishes a
@@ -86,14 +91,13 @@ clawhub package explore --family code-plugin
 clawhub package inspect episodic-claw
 clawhub package publish your-org/your-plugin --dry-run
 clawhub package publish your-org/your-plugin
-clawhub sync --all
 ```
 
 The CLI also has skill install/update commands for direct registry workflows:
 
 ```bash
-clawhub install <slug>
-clawhub update <slug>
+clawhub install @openclaw/demo
+clawhub update @openclaw/demo
 clawhub update --all
 clawhub list
 ```
@@ -111,7 +115,7 @@ clawhub skill publish <path>
 
 Common publish options:
 
-- `--slug <slug>`: skill slug.
+- `--slug <slug>`: published skill URL name.
 - `--name <name>`: display name.
 - `--version <version>`: semver version.
 - `--changelog <text>`: changelog text.
@@ -144,14 +148,15 @@ remaining visible to their owner in `/dashboard`.
 
 Signed-in users can report skills and packages. Moderators can review reports,
 hide or restore content, and ban abusive accounts. See
+[Security](./security.md),
 [Security Audits](./security-audits.md),
 [Moderation and Account Safety](./moderation.md), and
 [Acceptable usage](./acceptable-usage.md) for policy and enforcement details.
 
 ## Telemetry and environment
 
-When you run `clawhub sync` while logged in, the CLI sends a minimal snapshot so
-ClawHub can compute install counts. Disable this with:
+When you run `clawhub install` while logged in, the CLI may send a best-effort
+install event so ClawHub can compute aggregate install counts. Disable this with:
 
 ```bash
 export CLAWHUB_DISABLE_TELEMETRY=1
@@ -159,13 +164,13 @@ export CLAWHUB_DISABLE_TELEMETRY=1
 
 Useful environment overrides:
 
-| Variable                      | Effect                                            |
-| ----------------------------- | ------------------------------------------------- |
-| `CLAWHUB_SITE`                | Override the site URL used for browser login.     |
-| `CLAWHUB_REGISTRY`            | Override the registry API URL.                    |
-| `CLAWHUB_CONFIG_PATH`         | Override where the CLI stores token/config state. |
-| `CLAWHUB_WORKDIR`             | Override the default working directory.           |
-| `CLAWHUB_DISABLE_TELEMETRY=1` | Disable telemetry on `sync`.                      |
+| Variable                      | Effect                                                                |
+| ----------------------------- | --------------------------------------------------------------------- |
+| `CLAWHUB_SITE`                | Override the site URL for registry discovery and device verification. |
+| `CLAWHUB_REGISTRY`            | Override the registry API URL.                                        |
+| `CLAWHUB_CONFIG_PATH`         | Override where the CLI stores token/config state.                     |
+| `CLAWHUB_WORKDIR`             | Override the default working directory.                               |
+| `CLAWHUB_DISABLE_TELEMETRY=1` | Disable install telemetry.                                            |
 
 See [Telemetry](./telemetry.md), [HTTP API](./http-api.md), and
 [Troubleshooting](./troubleshooting.md) for deeper reference material.

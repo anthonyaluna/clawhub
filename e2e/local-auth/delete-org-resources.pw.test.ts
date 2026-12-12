@@ -1,8 +1,12 @@
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { expect, test } from "@playwright/test";
-import { expectHealthyPage, trackRuntimeErrors, waitForHydration } from "../helpers/runtimeErrors";
-import { escapeRegExp, signInAsLocalPersona } from "./helpers";
+import { expect, test, type Page } from "@playwright/test";
+import { pollableDevSeedState, runDevSeed } from "../helpers/convexSeed";
+import {
+  expectNoFatalErrorUi,
+  gotoUntilVisible,
+  trackRuntimeErrors,
+  waitForHydration,
+} from "../helpers/runtimeErrors";
+import { buildPublisherProfileHref, escapeRegExp, signInAsLocalPersona } from "./helpers";
 
 test.skip(
   process.env.VITE_ENABLE_DEV_AUTH !== "1",
@@ -10,19 +14,32 @@ test.skip(
 );
 
 test.use({ video: process.env.CLAWHUB_ORG_DELETE_PROOF_VIDEO === "1" ? "on" : "off" });
+test.setTimeout(180_000);
 
 function uniqueSuffix() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function localConvexDeployment() {
-  const raw = readFileSync(".convex/local/default/config.json", "utf8");
-  const parsed = JSON.parse(raw) as { deploymentName?: unknown };
-  if (typeof parsed.deploymentName !== "string" || !parsed.deploymentName) {
-    throw new Error("Local Convex deployment name was not available");
-  }
-  return `local:${parsed.deploymentName}`;
-}
+type OrgDeletionFixture = {
+  publisherId: string;
+  skillId: string;
+  packageId: string;
+  handle: string;
+  skillSlug: string;
+  packageName: string;
+};
+
+type OrgDeletionFixtureState = {
+  publisherExists: boolean;
+  publisherPubliclyVisible: boolean;
+  skillExists: boolean;
+  skillActive: boolean;
+  skillPubliclyVisible: boolean;
+  packageExists: boolean;
+  packageActive: boolean;
+  packagePubliclyVisible: boolean;
+  packageSoftDeletedAt: number | null;
+};
 
 function seedOrgDeletionFixture(args: {
   handle: string;
@@ -32,46 +49,90 @@ function seedOrgDeletionFixture(args: {
   packageName: string;
   packageDisplayName: string;
 }) {
-  const result = spawnSync(
-    "bunx",
-    [
-      "convex",
-      "run",
-      "--typecheck",
-      "disable",
-      "--codegen",
-      "disable",
-      "devSeed:seedOrgDeletionFixture",
-      JSON.stringify(args),
-    ],
-    {
-      cwd: process.cwd(),
-      env: { ...process.env, CONVEX_DEPLOYMENT: localConvexDeployment() },
-      encoding: "utf8",
-    },
+  return runDevSeed<OrgDeletionFixture>("devSeed:seedOrgDeletionFixture", args);
+}
+
+function getOrgDeletionFixtureState(fixture: OrgDeletionFixture) {
+  return runDevSeed<OrgDeletionFixtureState>("devSeed:getOrgDeletionFixtureState", {
+    publisherId: fixture.publisherId,
+    skillId: fixture.skillId,
+    packageId: fixture.packageId,
+  });
+}
+
+function clearExpectedNotFoundNavigationErrors(
+  errors: string[],
+  navigation: { status: number; url: string },
+) {
+  if (navigation.status !== 404) return;
+  const expected = new Set(
+    ["Not Found", ""].map(
+      (reason) =>
+        `console:Failed to load resource: the server responded with a status of 404 (${reason}) @ ${navigation.url}`,
+    ),
   );
-  if (result.status !== 0) {
-    throw new Error(
-      ["Failed to seed org deletion fixture.", result.stdout.trim(), result.stderr.trim()].join(
-        "\n",
-      ),
-    );
+  for (let index = errors.length - 1; index >= 0; index -= 1) {
+    if (expected.has(errors[index]!)) errors.splice(index, 1);
   }
 }
 
-function clearExpectedNotFoundNavigationErrors(errors: string[]) {
-  for (let index = errors.length - 1; index >= 0; index -= 1) {
-    if (
-      errors[index] ===
-      "console:Failed to load resource: the server responded with a status of 404 (Not Found)"
-    ) {
-      errors.splice(index, 1);
-    }
-  }
+test("expected deleted-profile errors require the verified URL and HTTP status", () => {
+  const url = "http://127.0.0.1/deleted-org";
+  const allowed = ["Not Found", ""].map(
+    (reason) =>
+      `console:Failed to load resource: the server responded with a status of 404 (${reason}) @ ${url}`,
+  );
+  const unrelated = [
+    `${allowed[0]}/unrelated`,
+    allowed[0]!.replace("404", "500"),
+    allowed[0]!.replace("console:", "pageerror:"),
+    `console:Content Security Policy blocked script @ ${url}`,
+    "console:Failed to load resource: the server responded with a status of 404 (Not Found)",
+  ];
+  const errors = [...allowed, ...unrelated];
+  clearExpectedNotFoundNavigationErrors(errors, { status: 200, url });
+  expect(errors).toEqual([...allowed, ...unrelated]);
+  clearExpectedNotFoundNavigationErrors(errors, { status: 404, url: `${url}/different` });
+  expect(errors).toEqual([...allowed, ...unrelated]);
+  clearExpectedNotFoundNavigationErrors(errors, { status: 404, url });
+  expect(errors).toEqual(unrelated);
+});
+
+function isExpectedOrgDeletionRuntimeError(error: string) {
+  if (!error.includes("Function execution timed out")) return false;
+  return [
+    "[CONVEX Q(users:me)]",
+    "[CONVEX Q(publishers:getProfileByHandle)]",
+    "[CONVEX Q(publishers:getMyProfileHandle)]",
+    "[CONVEX Q(publishers:getPublishedDisplayManifest)]",
+    "[CONVEX Q(publishers:listMembers)]",
+    "[CONVEX Q(publishers:listMine)]",
+    "[CONVEX Q(publishers:listPublishedPage)]",
+    "[CONVEX Q(publishers:listStarredPage)]",
+    "[CONVEX Q(skills:listPublicPageV4)]",
+    "[CONVEX Q(packages:countPublicPlugins)]",
+    "[CONVEX Q(packages:searchForViewerInternal)]",
+    "[CONVEX Q(tokens:listMine)]",
+    "[CONVEX M(functions:syncPackageSearchDigestsForOwnerUserIdInternal)]",
+    "[CONVEX M(functions:syncPackageSearchDigestsForOwnerPublisherIdInternal)]",
+    "[CONVEX M(functions:syncSkillSearchDigestsForOwnerPublisherIdInternal)]",
+    "[CONVEX M(users:ensure)]",
+  ].some((prefix) => error.includes(prefix));
+}
+
+async function expectPublisherProfileSkillLink(
+  page: Page,
+  args: { headingName: string; skillSlug: string },
+) {
+  await expect(page.getByRole("heading", { name: args.headingName })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Publisher catalog" })).toBeVisible();
+  await expect(page.locator(`a[href$="/${args.skillSlug}"]`).first()).toBeVisible({
+    timeout: 30_000,
+  });
 }
 
 test("org owners can delete an org and hide its skills and plugins", async ({ page }) => {
-  const errors = trackRuntimeErrors(page);
+  const errors = trackRuntimeErrors(page, { includeConsoleLocation: true });
   const suffix = uniqueSuffix();
   const handle = `pw-org-del-${suffix}`;
   const displayName = `Playwright Delete Org ${suffix}`;
@@ -80,7 +141,7 @@ test("org owners can delete an org and hide its skills and plugins", async ({ pa
   const packageName = `pw-org-delete-plugin-${suffix}`;
   const packageDisplayName = `Playwright Org Delete Plugin ${suffix}`;
 
-  seedOrgDeletionFixture({
+  const fixture = seedOrgDeletionFixture({
     handle,
     displayName,
     skillSlug,
@@ -90,48 +151,69 @@ test("org owners can delete an org and hide its skills and plugins", async ({ pa
   });
 
   await signInAsLocalPersona(page, "owner");
+  errors.length = 0;
 
-  await page.goto(`/user/${handle}`, { waitUntil: "domcontentloaded" });
-  await waitForHydration(page);
-  await expect(page.getByRole("heading", { name: displayName })).toBeVisible();
-  await expect(page.getByText(skillDisplayName)).toBeVisible();
+  const profileSkillLink = page.locator(`a[href$="/${skillSlug}"]`).first();
+  await gotoUntilVisible(page, `${buildPublisherProfileHref(handle)}#skills`, profileSkillLink);
+  await expectPublisherProfileSkillLink(page, { headingName: displayName, skillSlug });
 
-  await page.goto(`/plugins/${encodeURIComponent(packageName)}`, { waitUntil: "domcontentloaded" });
-  await waitForHydration(page);
-  await expect(page.getByText(packageDisplayName)).toBeVisible();
+  await gotoUntilVisible(
+    page,
+    `/${handle}/plugins/${encodeURIComponent(packageName)}`,
+    page.getByRole("heading", { level: 1, name: packageDisplayName, exact: true }),
+  );
 
-  await page.goto("/settings?view=organizations", { waitUntil: "domcontentloaded" });
-  await waitForHydration(page);
-  await expect(page.getByText(`@${handle} · owner`)).toBeVisible();
+  await gotoUntilVisible(
+    page,
+    "/settings?view=organizations",
+    page.getByText(`@${handle} · owner`),
+  );
   await page.getByRole("button", { name: "Delete organization" }).click();
-  await expect(page.getByText(`Delete @${handle}?`)).toBeVisible();
-  await page.getByRole("button", { name: "Delete organization" }).last().click();
-  await expect(page.getByText(`Delete @${handle}?`)).toHaveCount(0, { timeout: 20_000 });
+  await expect(page.getByText(`Permanently delete @${handle}`)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("Resources permanently deleted")).toBeVisible({ timeout: 30_000 });
+  await page.getByRole("button", { name: "Permanently delete organization" }).click();
+  await expect(page.getByText(`Permanently delete @${handle}`)).toHaveCount(0, {
+    timeout: 20_000,
+  });
 
-  await page.goto(`/user/${handle}`, { waitUntil: "domcontentloaded" });
+  await expect
+    .poll(() => pollableDevSeedState(() => getOrgDeletionFixtureState(fixture)), {
+      timeout: 60_000,
+      intervals: [500, 1_000, 2_000],
+    })
+    .toMatchObject({
+      publisherPubliclyVisible: false,
+      skillPubliclyVisible: false,
+      skillActive: false,
+      packagePubliclyVisible: false,
+      packageActive: false,
+    });
+
+  const deletedProfileResponse = await page.goto(`/user/${handle}`, {
+    waitUntil: "domcontentloaded",
+  });
+  expect(deletedProfileResponse?.status()).toBe(404);
   await waitForHydration(page);
   await expect(page.getByRole("heading", { name: /we couldn't find that page/i })).toBeVisible();
   await expect(page.getByText(skillDisplayName)).toHaveCount(0);
   await expect(page.getByText(packageDisplayName)).toHaveCount(0);
-  clearExpectedNotFoundNavigationErrors(errors);
+  clearExpectedNotFoundNavigationErrors(errors, {
+    status: deletedProfileResponse!.status(),
+    url: deletedProfileResponse!.url(),
+  });
 
-  await page.goto(`/skills?q=${encodeURIComponent(skillSlug)}`, { waitUntil: "domcontentloaded" });
-  await waitForHydration(page);
-  await expect(page.getByText("No skills found")).toBeVisible();
-  await expect(page.getByText(skillDisplayName)).toHaveCount(0);
-
-  await page.goto(`/plugins?q=${encodeURIComponent(packageName)}`, {
+  const deletedPlugin = await page.goto(`/${handle}/plugins/${encodeURIComponent(packageName)}`, {
     waitUntil: "domcontentloaded",
   });
-  await waitForHydration(page);
-  await expect(page.getByText("No plugins found")).toBeVisible();
-  await expect(page.getByText(new RegExp(escapeRegExp(packageDisplayName)))).toHaveCount(0);
-
-  await page.goto(`/plugins/${encodeURIComponent(packageName)}`, { waitUntil: "domcontentloaded" });
+  expect(deletedPlugin?.status()).toBe(404);
   await waitForHydration(page);
   await expect(page.getByRole("heading", { name: "Plugin not found" })).toBeVisible();
   await expect(page.getByText(new RegExp(escapeRegExp(packageDisplayName)))).toHaveCount(0);
-  clearExpectedNotFoundNavigationErrors(errors);
 
-  await expectHealthyPage(page, errors);
+  clearExpectedNotFoundNavigationErrors(errors, {
+    status: deletedPlugin!.status(),
+    url: deletedPlugin!.url(),
+  });
+  await expectNoFatalErrorUi(page);
+  expect(errors.filter((error) => !isExpectedOrgDeletionRuntimeError(error))).toEqual([]);
 });

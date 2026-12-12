@@ -26,6 +26,20 @@ export function createHttpModuleMocks() {
   const fetchText = vi.fn();
   const uploadBinary = vi.fn();
   const registryUrl = vi.fn(buildRegistryUrl);
+  const getHttpErrorStatus = (error: unknown) => {
+    if (!error || typeof error !== "object" || !("status" in error)) return undefined;
+    const status = error.status;
+    return typeof status === "number" ? status : undefined;
+  };
+  const isRetryableHttpError = (error: unknown) => {
+    const status = getHttpErrorStatus(error);
+    return (
+      status === 408 ||
+      status === 429 ||
+      (typeof status === "number" && status >= 500) ||
+      error instanceof TypeError
+    );
+  };
 
   return {
     apiRequest,
@@ -45,6 +59,8 @@ export function createHttpModuleMocks() {
       fetchText: (registry: unknown, args: unknown) => fetchText(registry, args),
       uploadBinary: (args: unknown, schema?: unknown) => uploadBinary(args, schema),
       registryUrl: (...args: [string, string]) => registryUrl(...args),
+      getHttpErrorStatus,
+      isRetryableHttpError,
     }),
   };
 }
@@ -61,15 +77,17 @@ export function createRegistryModuleMocks() {
 }
 
 export function createAuthTokenModuleMocks() {
-  const requireAuthToken = vi.fn(async () => "tkn");
-  const getOptionalAuthToken = vi.fn(async () => undefined as string | undefined);
+  const requireAuthToken = vi.fn(async (_registry: string) => "tkn");
+  const getOptionalAuthToken = vi.fn(async (_registry: string) => undefined as string | undefined);
 
   return {
     requireAuthToken,
     getOptionalAuthToken,
     moduleFactory: () => ({
-      requireAuthToken: () => requireAuthToken(),
-      getOptionalAuthToken: () => getOptionalAuthToken(),
+      // Forward the registry so command tests can assert which origin the
+      // saved token was requested for.
+      requireAuthToken: (registry: string) => requireAuthToken(registry),
+      getOptionalAuthToken: (registry: string) => getOptionalAuthToken(registry),
     }),
   };
 }
@@ -94,11 +112,12 @@ export function createUiModuleMocks(options?: { interactive?: boolean }) {
     fail,
     promptConfirm,
     moduleFactory: () => ({
-      createSpinner: vi.fn(() => spinner),
+      createCrabLoader: vi.fn(() => spinner),
       fail: (message: string) => fail(message),
       formatError: (error: unknown) => (error instanceof Error ? error.message : String(error)),
       isInteractive: () => interactive,
       promptConfirm,
+      styleText: (value: string) => value,
     }),
   };
 }

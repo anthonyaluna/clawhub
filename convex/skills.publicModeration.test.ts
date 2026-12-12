@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { indexedTake } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
@@ -16,15 +18,9 @@ vi.mock("./lib/badges", async () => {
 const { getAuthUserId } = await import("@convex-dev/auth/server");
 const { getBySlug } = await import("./skills");
 
-type WrappedHandler<TArgs, TResult = unknown> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
-const getBySlugHandler = (
-  getBySlug as unknown as WrappedHandler<{
-    slug: string;
-  }>
-)._handler;
+const getBySlugHandler = getTestHandler<{
+  slug: string;
+}>(getBySlug);
 
 function makeCtx() {
   const skill = {
@@ -89,6 +85,9 @@ function makeCtx() {
         })),
       };
     }
+    if (table === "skillSlugAliases") {
+      return indexedTake(() => []);
+    }
     throw new Error(`Unexpected query table: ${table}`);
   });
 
@@ -111,22 +110,14 @@ describe("getBySlug public moderation info", () => {
     vi.mocked(getAuthUserId).mockReset();
   });
 
-  it("does not expose manual override notes to non-owners", async () => {
+  it("ignores legacy manual override metadata for non-owners", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue(null);
 
     const { ctx } = makeCtx();
     const result = (await getBySlugHandler(ctx, {
       slug: "padel",
-    })) as {
-      moderationInfo: {
-        overrideActive: boolean;
-        summary: string | null;
-      } | null;
-    };
+    })) as { moderationInfo: unknown };
 
-    expect(result.moderationInfo?.overrideActive).toBe(true);
-    expect(result.moderationInfo?.summary).toBe(
-      "Security findings were reviewed by moderators and cleared for public use.",
-    );
+    expect(result.moderationInfo).toBeNull();
   });
 });

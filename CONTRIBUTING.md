@@ -2,7 +2,7 @@
 
 Welcome! ClawHub is the public skill registry for [OpenClaw](https://github.com/openclaw/openclaw). We appreciate bug fixes, documentation improvements, and feature contributions.
 
-- **Questions?** Ask in [#clawhub on Discord](https://discord.gg/clawd).
+- **Questions or need help?** Visit [official OpenClaw support](https://community.openclaw.ai/).
 - **Bug fixes** — PRs are welcome.
 - **New features or architectural changes** — please start with a Discord conversation in #clawhub first so we can align on scope.
 
@@ -11,7 +11,7 @@ Welcome! ClawHub is the public skill registry for [OpenClaw](https://github.com/
 ### Prerequisites
 
 - [Bun](https://bun.sh/) (Convex CLI runs via `bunx`, no global install needed)
-- [Node.js](https://nodejs.org/) v18, 20, 22, or 24 (required by the local Convex backend; v25+ is not yet supported)
+- [Node.js](https://nodejs.org/) v22.13+ or 24 (Convex 1.49 requires Node.js 22 or newer, and Plugin Inspector requires 22.13+ on the 22.x line; v25+ is not yet supported by the local backend)
 - [Worktrunk](https://github.com/max-sixty/worktrunk) (`wt`) for `bun run dev:worktree` and disposable/Codex worktrees. On macOS, `brew install worktrunk` is the quickest path; shell integration is optional.
 
 ### Install and configure
@@ -20,6 +20,12 @@ Welcome! ClawHub is the public skill registry for [OpenClaw](https://github.com/
 bun install
 cp .env.local.example .env.local
 ```
+
+The root install builds the ignored schema output in `packages/schema/dist`. Install
+with development dependencies before running the app, Convex, workers, or checks.
+After editing schema sources, or when reusing copied dependencies or installing
+with `--ignore-scripts`, run `bun run --cwd packages/schema build` first.
+Do not commit generated schema files.
 
 Edit `.env.local` with the following values for **local Convex**:
 
@@ -99,7 +105,7 @@ bun run setup:worktree -- --from /path/to/source/worktree
 CLAWHUB_WORKTREE_SOURCE=/path/to/source/worktree bun run setup:worktree
 ```
 
-`dev:worktree` is the Worktrunk entrypoint. It runs the hooks in `.config/wt.toml`, copies ignored dependencies listed in `.worktreeinclude` when possible, falls back to `bun install` if Vite is missing, and starts detached services on a branch-hashed loopback port. Use `wt --yes url` from the same worktree to print the URL.
+`dev:worktree` is the Worktrunk entrypoint. It runs the hooks in `.config/wt.toml`, copies ignored dependencies listed in `.worktreeinclude` when possible, falls back to `bun install` if Vite is missing, seeds local fixtures plus the public corpus once when `VITE_CONVEX_URL` and `CONVEX_DEPLOYMENT` are local, refreshes cached global stats, and starts detached services on a branch-hashed loopback port. Use `wt --yes url` from the same worktree to print the URL.
 
 The detached server writes runtime state under `.codex/runtime/`. Stop it with `wt --yes stop` before removing the worktree.
 
@@ -121,9 +127,9 @@ one.
 Without those workers, local ClawScan and Skill Card jobs stay pending until you
 opt in, seed/mock results, or use the production workflows.
 
-### Seed the database
+### Reseed the database
 
-Populate local QA fixtures and the committed public corpus so the UI isn't empty:
+`dev:worktree` seeds local QA fixtures and the committed public corpus before starting the app when `VITE_CONVEX_URL` points at local Convex and `CONVEX_DEPLOYMENT` is an anonymous/local deployment marker, then records `.codex/runtime/dev-worktree.seeded` so ordinary restarts skip the expensive corpus pass. Remote-backed previews or mismatched deployment markers skip seeding and keep starting. To force the seed path without restarting the preview:
 
 ```bash
 bun run seed:dev
@@ -175,12 +181,10 @@ Without `OPENAI_API_KEY`, public corpus import still works, but semantic search 
 
 These features degrade gracefully without their keys:
 
-| Variable                                                                  | Purpose                                                   |
-| ------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `OPENAI_API_KEY`                                                          | Embeddings and vector search (falls back to zero vectors) |
-| `VT_API_KEY`                                                              | VirusTotal malware scanning                               |
-| `DISCORD_WEBHOOK_URL`                                                     | Discord notifications                                     |
-| `GITHUB_APP_ID` / `GITHUB_APP_PRIVATE_KEY` / `GITHUB_APP_INSTALLATION_ID` | GitHub backup sync                                        |
+| Variable              | Purpose                                                   |
+| --------------------- | --------------------------------------------------------- |
+| `OPENAI_API_KEY`      | Embeddings and vector search (falls back to zero vectors) |
+| `DISCORD_WEBHOOK_URL` | Discord notifications                                     |
 
 ## CLI Development
 
@@ -205,11 +209,10 @@ bun run --cwd packages/clawhub verify
 
 Manual smoke tests are documented in [`specs/manual-testing.md`](specs/manual-testing.md).
 
-## Skill & Soul Publishing
+## Skill Publishing
 
 - Skill format reference: [`docs/skill-format.md`](docs/skill-format.md)
-- Soul format reference: [`docs/soul-format.md`](docs/soul-format.md)
-- End-to-end walkthrough (search, install, publish, sync): [`docs/quickstart.md`](docs/quickstart.md)
+- End-to-end walkthrough (search, install, and publish): [`docs/quickstart.md`](docs/quickstart.md)
 
 Quick publish:
 
@@ -254,6 +257,7 @@ to a broad local gate that can bog down a dev machine.
 **PR guidelines:**
 
 - Keep PRs focused — one concern per PR.
+- **MUST:** Keep **Allow edits from maintainers** enabled for your PR so maintainers can help update the branch when needed.
 - Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `chore:`, `docs:`, etc.
 - Include test commands and screenshots for UI changes.
 - Write a clear description of what changed and why.
@@ -282,10 +286,10 @@ See [`docs/security.md`](docs/security.md) for moderation and upload gating deta
 1. This file (local setup)
 2. [`docs/clawhub.md`](docs/clawhub.md) — public registry overview
 3. [`docs/quickstart.md`](docs/quickstart.md) — end-to-end workflows
-4. [`docs/architecture.md`](docs/architecture.md) — system design
+4. [`docs/how-it-works.md`](docs/how-it-works.md) — registry behavior and system overview
 5. [`docs/skill-format.md`](docs/skill-format.md) — skill structure
 6. [`docs/cli.md`](docs/cli.md) — CLI reference
 7. [`docs/http-api.md`](docs/http-api.md) — HTTP endpoints
 8. [`docs/auth.md`](docs/auth.md) — authentication
-9. [`docs/deploy.md`](docs/deploy.md) — deployment
+9. [`specs/deploy.md`](specs/deploy.md) — deployment
 10. [`docs/troubleshooting.md`](docs/troubleshooting.md) — common issues

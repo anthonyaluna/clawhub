@@ -12,8 +12,31 @@ export function parseScopedPackageName(name: string): { scope: string; name: str
   return { scope, name: packageName };
 }
 
-export function buildPluginDetailHref(name: string) {
+export function displayPluginPackageName(name: string) {
+  return parseScopedPackageName(name)?.name ?? name;
+}
+
+type PluginRouteOptions = {
+  ownerHandle?: string | null;
+  version?: string | null;
+};
+
+function cleanOwnerHandle(ownerHandle: string | null | undefined) {
+  return ownerHandle?.trim().replace(/^@+/, "") || null;
+}
+
+function routeSegment(value: string) {
+  return encodeURIComponent(value.trim().replace(/^@+/, ""));
+}
+
+export function buildPluginDetailHref(name: string, options: PluginRouteOptions = {}) {
   const scoped = parseScopedPackageName(name);
+  const ownerHandle = cleanOwnerHandle(scoped?.scope) ?? cleanOwnerHandle(options.ownerHandle);
+
+  if (ownerHandle) {
+    return `/${routeSegment(ownerHandle)}/plugins/${routeSegment(scoped?.name ?? name)}`;
+  }
+
   if (!scoped) return `/plugins/${encodeURIComponent(name)}`;
 
   return `/plugins/@${encodeURIComponent(scoped.scope.slice(1))}/${encodeURIComponent(
@@ -21,11 +44,38 @@ export function buildPluginDetailHref(name: string) {
   )}`;
 }
 
-export function buildPluginSecurityAuditHref(name: string) {
-  return `${buildPluginDetailHref(name)}/security-audit`;
+export function buildPluginSecurityAuditHref(name: string, options: PluginRouteOptions = {}) {
+  const href = `${buildPluginDetailHref(name, options)}/security-audit`;
+  if (!options.version) return href;
+  const search = new URLSearchParams({ version: options.version });
+  return `${href}?${search.toString()}`;
+}
+
+// Preserve the complete search string (including a pinned historical version) across redirects.
+export function buildLegacyPluginRedirectHref(
+  detailHref: string,
+  location: { pathname: string; searchStr?: string; hash?: string },
+  detailSegmentCount = 2,
+) {
+  const [nested] = location.pathname.split("/").filter(Boolean).slice(detailSegmentCount);
+  const path =
+    nested === "security-audit" || nested === "security"
+      ? detailHref + "/security-audit"
+      : detailHref;
+  return path + (location.searchStr ?? "") + (location.hash ? "#" + location.hash : "");
+}
+
+export function buildPluginValidationHref(name: string, options: PluginRouteOptions = {}) {
+  return `${buildPluginDetailHref(name, options)}#validation`;
 }
 
 export function packageNameFromScopedRoute(scope: string, name: string) {
   if (!scope.startsWith("@") || !name || name.includes("/")) return null;
   return `${scope}/${name}`;
+}
+
+export function packageNameFromPublisherPluginRoute(owner: string, name: string) {
+  const ownerHandle = cleanOwnerHandle(owner);
+  if (!ownerHandle || !name || name.includes("/")) return null;
+  return `@${ownerHandle}/${name}`;
 }

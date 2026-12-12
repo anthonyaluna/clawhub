@@ -1,6 +1,7 @@
 /* @vitest-environment node */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chainEq } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("./_generated/server", () => ({
   internalMutation: (def: { handler: unknown }) => ({ _handler: def.handler }),
@@ -19,6 +20,7 @@ const clearSeedHandler = (
       scores: number;
       nominations: number;
       events: number;
+      signals: number;
       users: number;
       hasMore: boolean;
     }
@@ -33,15 +35,6 @@ const seedHandler = (
 )._handler;
 
 type TestDoc = Record<string, unknown> & { _id: string };
-
-function chainEq(constraints: Record<string, unknown>) {
-  return {
-    eq(field: string, value: unknown) {
-      constraints[field] = value;
-      return chainEq(constraints);
-    },
-  };
-}
 
 function matches(doc: TestDoc, constraints: Record<string, unknown>) {
   return Object.entries(constraints).every(([key, value]) => doc[key] === value);
@@ -82,6 +75,11 @@ function createDb(seedTables: Record<string, TestDoc[]>) {
         const rows = list(table);
         const index = rows.findIndex((doc) => doc._id === id);
         if (index !== -1) rows.splice(index, 1);
+      },
+      patch: async (id: string, patch: Record<string, unknown>) => {
+        const table = id.split(":")[0] ?? "";
+        const doc = list(table).find((candidate) => candidate._id === id);
+        if (doc) Object.assign(doc, patch);
       },
       query: (table: string) => ({
         withIndex: (indexName: string, build: (q: ReturnType<typeof chainEq>) => unknown) => {
@@ -199,6 +197,7 @@ describe("publisherAbuseDevSeed.clearSeed", () => {
       scores: 1,
       nominations: 1,
       events: 1,
+      signals: 0,
       users: 1,
       hasMore: false,
     });
@@ -237,6 +236,42 @@ describe("publisherAbuseDevSeed.clearSeed", () => {
       constraints: { handle: "demo-abuse-pub-01" },
     });
   });
+
+  it("preserves the shared local abuse persona and personal publisher", async () => {
+    process.env.CONVEX_DEPLOYMENT = "dev:admired-dodo-615";
+    const { db, tables } = createDb({
+      users: [{ _id: "users:local-abuse", handle: "local-abuse" }],
+      publishers: [
+        {
+          _id: "publishers:local-abuse",
+          kind: "user",
+          handle: "local-abuse",
+          linkedUserId: "users:local-abuse",
+          publishedSkills: 3,
+          publishedPackages: 1,
+          totalInstalls: 10,
+          totalDownloads: 20,
+          totalStars: 2,
+          skillTotalInstalls: 10,
+          skillTotalDownloads: 20,
+          skillTotalStars: 2,
+        },
+      ],
+    });
+
+    await clearSeedHandler({ db }, {});
+
+    expect(tables.users).toEqual([
+      expect.objectContaining({ _id: "users:local-abuse", handle: "local-abuse" }),
+    ]);
+    expect(tables.publishers).toEqual([
+      expect.objectContaining({
+        _id: "publishers:local-abuse",
+        handle: "local-abuse",
+        linkedUserId: "users:local-abuse",
+      }),
+    ]);
+  });
 });
 
 describe("publisherAbuseDevSeed.seed", () => {
@@ -264,11 +299,105 @@ describe("publisherAbuseDevSeed.seed", () => {
     );
 
     expect(pendingBan).toHaveLength(15);
-    expect(pendingReview).toHaveLength(124);
+    expect(pendingReview).toHaveLength(125);
     expect(result.inserted).toBe(nominations.length);
     // Every ban candidate links a demo user so the inspector ban action is
     // exercisable; review nominations do not create users.
-    expect(tables.users ?? []).toHaveLength(15);
+    expect(tables.users ?? []).toHaveLength(16);
+    expect(tables.skills?.some((doc) => doc.slug === "demo-temporal-download-burst")).toBe(true);
+    expect(tables.skills?.some((doc) => doc.slug === "demo-temporal-install-ratio")).toBe(true);
+    const burstSkill = tables.skills?.find((doc) => doc.slug === "demo-temporal-download-burst");
+    const ratioSkill = tables.skills?.find((doc) => doc.slug === "demo-temporal-install-ratio");
+    const burstRecentStats = (tables.skillDailyStats ?? [])
+      .filter((doc) => doc.skillId === burstSkill?._id)
+      .sort((left, right) => Number(left.day) - Number(right.day))
+      .slice(-30);
+    const ratioRecentStats = (tables.skillDailyStats ?? [])
+      .filter((doc) => doc.skillId === ratioSkill?._id)
+      .sort((left, right) => Number(left.day) - Number(right.day));
+
+    expect(burstRecentStats.map((doc) => doc.downloads)).toHaveLength(30);
+    expect(new Set(burstRecentStats.map((doc) => doc.downloads)).size).toBeGreaterThan(10);
+    expect(burstRecentStats.reduce((sum, doc) => sum + Number(doc.downloads), 0)).toBe(16_200);
+    expect(burstRecentStats.reduce((sum, doc) => sum + Number(doc.installs), 0)).toBe(8);
+    expect(ratioRecentStats.reduce((sum, doc) => sum + Number(doc.downloads), 0)).toBe(2_400);
+    expect(ratioRecentStats.reduce((sum, doc) => sum + Number(doc.installs), 0)).toBe(288);
+    expect(tables.publisherAbuseSignals).toEqual([
+      expect.objectContaining({
+        signalType: "sustained_abnormal_download_days",
+        skillSlug: "demo-temporal-download-burst",
+        temporalBenchmark: expect.objectContaining({
+          scope: "all_active_skills",
+          sampleSize: 1000,
+        }),
+        sustainedDaysAboveThreshold: 14,
+        sustainedWindowDays: 14,
+        sustainedDailyDownloadThreshold: 61.142857142857146,
+        sustainedExpectedDailyDownloads: 4,
+        sustainedWindowDownloads: 14_269,
+        sustainedWindowInstalls: 8,
+      }),
+      expect.objectContaining({
+        signalType: "high_install_download_ratio",
+        skillSlug: "demo-temporal-install-ratio",
+      }),
+    ]);
+    expect(tables.publisherAbuseScoreRuns?.find((doc) => doc.temporalBenchmark)?.modelVersion).toBe(
+      "publisher-abuse-temporal.v1",
+    );
+    expect(
+      tables.publisherAbuseScores?.find((doc) => doc.ownerKey === "user:demo-temporal-cohort")
+        ?.modelVersion,
+    ).toBe("publisher-abuse-temporal.v1");
+    expect(
+      tables.publisherAbuseReviewNominations?.find((doc) => doc.handleSnapshot === "local-abuse")
+        ?.modelVersion,
+    ).toBe("publisher-abuse-temporal.v1");
+    expect(tables.users?.some((doc) => doc.handle === "local-abuse")).toBe(true);
+  });
+
+  it("reuses the shared local abuse persona and personal publisher", async () => {
+    process.env.CONVEX_DEPLOYMENT = "";
+    process.env.DEV_AUTH_CONVEX_DEPLOYMENT = "dev:admired-dodo-615";
+    const { db, tables } = createDb({
+      users: [{ _id: "users:local-abuse", handle: "local-abuse", role: "user" }],
+      publishers: [
+        {
+          _id: "publishers:local-abuse",
+          kind: "user",
+          handle: "local-abuse",
+          linkedUserId: "users:local-abuse",
+          publishedSkills: 3,
+          publishedPackages: 1,
+          totalInstalls: 10,
+          totalDownloads: 20,
+          totalStars: 2,
+          skillTotalInstalls: 10,
+          skillTotalDownloads: 20,
+          skillTotalStars: 2,
+        },
+      ],
+    });
+
+    await seedHandler({ db }, {});
+
+    expect(tables.users.filter((doc) => doc.handle === "local-abuse")).toHaveLength(1);
+    expect(tables.publishers.filter((doc) => doc.handle === "local-abuse")).toHaveLength(1);
+    expect(tables.publishers.find((doc) => doc.handle === "local-abuse")).toMatchObject({
+      publishedSkills: 5,
+      publishedPackages: 1,
+      totalInstalls: 306,
+      totalDownloads: 18_620,
+      totalStars: 2,
+      skillTotalInstalls: 306,
+      skillTotalDownloads: 18_620,
+      skillTotalStars: 2,
+    });
+    expect(
+      tables.skills
+        ?.filter((doc) => doc.slug?.toString().startsWith("demo-temporal-"))
+        .every((doc) => doc.ownerPublisherId === "publishers:local-abuse"),
+    ).toBe(true);
   });
 
   it("clears existing demo rows before inserting repeatable seed data", async () => {
@@ -299,6 +428,37 @@ describe("publisherAbuseDevSeed.seed", () => {
           nominationId: "publisherAbuseReviewNominations:old-demo",
         },
       ],
+      skills: [
+        {
+          _id: "skills:old-temporal",
+          slug: "demo-temporal-download-burst",
+          moderationStatus: "active",
+          statsDownloads: 0,
+          statsStars: 0,
+          statsInstallsCurrent: 0,
+          statsInstallsAllTime: 0,
+          stats: {
+            downloads: 0,
+            installsCurrent: 0,
+            installsAllTime: 0,
+            stars: 0,
+          },
+        },
+      ],
+      skillDailyStats: [
+        {
+          _id: "skillDailyStats:old-temporal",
+          skillId: "skills:old-temporal",
+          day: 19_000,
+        },
+      ],
+      publisherAbuseSignals: [
+        {
+          _id: "publisherAbuseSignals:old-temporal",
+          signalType: "sustained_downloads_flat_installs",
+          skillId: "skills:old-temporal",
+        },
+      ],
       users: [{ _id: "users:old-demo", handle: "demo-abuse-pub-01" }],
     });
 
@@ -316,10 +476,18 @@ describe("publisherAbuseDevSeed.seed", () => {
     expect(tables.publisherAbuseReviewEvents.map((doc) => doc._id)).not.toContain(
       "publisherAbuseReviewEvents:old-demo",
     );
+    expect(tables.skills.map((doc) => doc._id)).not.toContain("skills:old-temporal");
+    expect(tables.skillDailyStats.map((doc) => doc._id)).not.toContain(
+      "skillDailyStats:old-temporal",
+    );
+    expect(tables.publisherAbuseSignals.map((doc) => doc._id)).not.toContain(
+      "publisherAbuseSignals:old-temporal",
+    );
     expect(tables.users.map((doc) => doc._id)).not.toContain("users:old-demo");
     expect(tables.users.filter((doc) => doc.handle === "demo-abuse-pub-01")).toHaveLength(1);
-    expect(tables.users).toHaveLength(15);
-    expect(tables.publisherAbuseReviewNominations).toHaveLength(145);
+    expect(tables.users).toHaveLength(16);
+    expect(tables.publisherAbuseReviewNominations).toHaveLength(146);
+    expect(tables.publisherAbuseSignals).toHaveLength(2);
   });
 });
 

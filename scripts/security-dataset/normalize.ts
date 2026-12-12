@@ -1,4 +1,13 @@
 import { createHash } from "node:crypto";
+import {
+  redactBundleContent,
+  redactSecretValues,
+} from "../../convex/lib/securityDatasetRedaction.ts";
+
+export {
+  hasSecretLikeValue,
+  redactBundleContent,
+} from "../../convex/lib/securityDatasetRedaction.ts";
 import { AGENTIC_RISK_CATEGORIES } from "../../convex/lib/securityPrompt.ts";
 
 export type SourceKind = "skill" | "package";
@@ -128,10 +137,8 @@ export type ArtifactExportInput = {
   createdAt: number;
   softDeletedAt: number | null;
   files: ExportFileInput[];
-  capabilityTags: string[];
   packageFamily: string | null;
   packageChannel: string | null;
-  packageExecutesCode: boolean | null;
   sourceRepoHost: string | null;
   vtAnalysis: VtAnalysisInput | null;
   skillSpectorAnalysis: SkillSpectorAnalysisInput | null;
@@ -166,10 +173,8 @@ export type ArtifactRow = {
   file_count: number;
   total_bytes: number;
   file_ext_counts: Record<string, number>;
-  capability_tags: string[];
   package_family: string | null;
   package_channel: string | null;
-  package_executes_code: boolean | null;
   source_repo_host: string | null;
   has_vt_scan: boolean;
   has_skillspector_scan: boolean;
@@ -272,18 +277,6 @@ const AGENTIC_RISK_CATEGORY_LABEL_BY_ID: ReadonlyMap<string, string> = new Map(
   AGENTIC_RISK_CATEGORIES.map((category) => [category.id, category.label] as const),
 );
 
-const SECRET_PATTERNS: RegExp[] = [
-  /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,
-  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
-  /\bsk-[A-Za-z0-9_-]{20,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\b(?:api[_-]?key|token|secret|password|passwd|pwd|authorization code|auth code)\s*[:=]\s*["']?[^"',\s;)`]{6,}/gi,
-  /\b(?:authorization|x-api-key)\s*[:=]\s*["']?(?:bearer|basic)?\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?-----END [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----/g,
-  /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s)'"`]+/gi,
-  /(["'`])(?=[A-Za-z0-9+/=_-]{32,}\1)(?=.*[A-Z])(?=.*[a-z])(?=.*\d)[A-Za-z0-9+/=_-]+\1/g,
-];
-
 export function hashString(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -295,16 +288,17 @@ export function redactText(value: string | null | undefined, maxLength = MAX_RED
     const code = value.charCodeAt(index);
     redacted += code < 32 || code === 127 ? " " : value.charAt(index);
   }
-  for (const pattern of SECRET_PATTERNS) {
-    redacted = redacted.replace(pattern, "[REDACTED_SECRET]");
-  }
+  redacted = redactSecretValues(redacted);
   redacted = redacted.replace(/\s+/g, " ").trim();
   if (redacted.length <= maxLength) return redacted;
   return `${redacted.slice(0, maxLength - 1)}...`;
 }
 
 export function redactSkillContent(value: string | null | undefined) {
-  return redactText(value, MAX_REDACTED_SKILL_CONTENT_LENGTH);
+  if (!value) return null;
+  const redacted = redactBundleContent(value);
+  if (redacted.length <= MAX_REDACTED_SKILL_CONTENT_LENGTH) return redacted;
+  return `${redacted.slice(0, MAX_REDACTED_SKILL_CONTENT_LENGTH - 1)}...`;
 }
 
 export function normalizeArtifactExport(inputs: ArtifactExportInput[]): NormalizedDatasetRows {
@@ -346,16 +340,18 @@ export function assignSplit(splitKey: string): DatasetSplit {
 
 function buildArtifactRow(input: ArtifactExportInput, artifactId: string): ArtifactRow {
   const bundleFiles = buildBundleFileRows(input);
+  const publicOwnerHandle = redactMetadata(input.publicOwnerHandle);
+  const publicSlug = redactMetadata(input.publicSlug);
   return {
     artifact_id: artifactId,
     source_kind: input.sourceKind,
     source_table: input.sourceKind === "skill" ? "skillVersions" : "packageReleases",
     source_doc_id_hash: hashString(input.sourceDocId),
     parent_doc_id_hash: hashString(input.parentDocId),
-    public_name: input.publicName,
-    public_owner_handle: input.publicOwnerHandle,
-    public_slug: input.publicSlug,
-    public_qualified_slug: qualifiedPublicSlug(input),
+    public_name: redactMetadata(input.publicName) ?? "",
+    public_owner_handle: publicOwnerHandle,
+    public_slug: publicSlug,
+    public_qualified_slug: qualifiedPublicSlug(input.sourceKind, publicOwnerHandle, publicSlug),
     version: input.version,
     artifact_sha256: input.artifactSha256,
     ...(input.sourceKind === "skill" && input.skillMdContentRedacted
@@ -369,10 +365,8 @@ function buildArtifactRow(input: ArtifactExportInput, artifactId: string): Artif
     file_count: input.files.length,
     total_bytes: input.files.reduce((sum, file) => sum + file.size, 0),
     file_ext_counts: countFileExtensions(input.files),
-    capability_tags: [...input.capabilityTags].sort((a, b) => a.localeCompare(b)),
     package_family: input.packageFamily,
     package_channel: input.packageChannel,
-    package_executes_code: input.packageExecutesCode,
     source_repo_host: input.sourceRepoHost,
     has_vt_scan: input.vtAnalysis !== null,
     has_skillspector_scan: input.skillSpectorAnalysis !== null,
@@ -386,7 +380,7 @@ function buildBundleFileRows(
 ): NonNullable<ArtifactRow["bundle_files_redacted"]> {
   if (input.sourceKind !== "skill" || !Array.isArray(input.bundleFilesRedacted)) return [];
   return input.bundleFilesRedacted.flatMap((file) => {
-    const path = file.path.trim();
+    const path = redactBundlePath(file.path);
     if (!path || !file.content) return [];
     const content = redactBundleContent(file.content);
     if (Buffer.byteLength(content, "utf8") > MAX_REDACTED_BUNDLE_FILE_BYTES) return [];
@@ -401,22 +395,22 @@ function buildBundleFileRows(
   });
 }
 
-export function redactBundleContent(value: string) {
-  let redacted = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    redacted += code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : value.charAt(index);
-  }
-  for (const pattern of SECRET_PATTERNS) {
-    redacted = redacted.replace(pattern, "[REDACTED_SECRET]");
-  }
-  return redacted;
+function redactMetadata(value: string | null | undefined) {
+  return redactText(value);
 }
 
-function qualifiedPublicSlug(input: ArtifactExportInput) {
-  if (input.sourceKind !== "skill") return null;
-  if (!input.publicOwnerHandle || !input.publicSlug) return null;
-  return `${input.publicOwnerHandle}/${input.publicSlug}`;
+function redactBundlePath(value: string) {
+  return redactText(value.trim(), 2048) ?? "";
+}
+
+function qualifiedPublicSlug(
+  sourceKind: SourceKind,
+  publicOwnerHandle: string | null,
+  publicSlug: string | null,
+) {
+  if (sourceKind !== "skill") return null;
+  if (!publicOwnerHandle || !publicSlug) return null;
+  return `${publicOwnerHandle}/${publicSlug}`;
 }
 
 function buildScanResultRows(input: ArtifactExportInput, artifactId: string): ScanResultRow[] {

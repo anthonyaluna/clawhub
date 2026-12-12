@@ -1,6 +1,11 @@
+import { BrowseCategoryIcon } from "../lib/browseCategoryIcons";
 import { buildSkillCategoryBrowseHref, type SkillCategory } from "../lib/categories";
+import { formatSkillStatsTriplet } from "../lib/numberFormat";
+import { presentationTitle } from "../lib/presentationTitle";
 import type { PublicPublisher, PublicSkill } from "../lib/publicUser";
+import { MarketplaceIcon } from "./MarketplaceIcon";
 import { buildSkillHref } from "./skillDetailUtils";
+import { Button } from "./ui/button";
 
 export type RelatedSkillEntry = {
   skill: PublicSkill;
@@ -22,6 +27,12 @@ function ownerLabel(entry: RelatedSkillEntry) {
   );
 }
 
+function truncateRelatedSkillSummary(summary: string, maxLength = 80) {
+  const trimmed = summary.trim();
+  if (trimmed.length <= maxLength) return trimmed;
+  return `${trimmed.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
 export function SkillRelatedSection({
   category,
   relatedSkills,
@@ -31,14 +42,14 @@ export function SkillRelatedSection({
   if (!category || (!isLoading && visibleSkills.length === 0)) return null;
 
   return (
-    <section className="related-skills-section" aria-labelledby="related-skills-heading">
+    <footer
+      className="related-skills-section related-skills-section-compact"
+      aria-labelledby="related-skills-heading"
+    >
       <div className="related-skills-header">
         <h2 id="related-skills-heading" className="related-skills-title">
           Related skills
         </h2>
-        <a className="related-skills-category-link" href={buildSkillCategoryBrowseHref(category)}>
-          More in {category.label}
-        </a>
       </div>
       <div className="related-skills-list" aria-busy={isLoading}>
         {isLoading
@@ -47,6 +58,7 @@ export function SkillRelatedSection({
                 key={`related-skill-skeleton-${index}`}
                 className="related-skill-row related-skill-row-skeleton"
               >
+                <span className="related-skill-icon-skeleton" aria-hidden="true" />
                 <span className="related-skill-copy">
                   <span className="related-skill-title-skeleton" />
                   <span className="related-skill-summary-skeleton" />
@@ -58,27 +70,54 @@ export function SkillRelatedSection({
               const owner = ownerLabel(entry);
               const ownerId =
                 entry.owner?._id ?? entry.skill.ownerPublisherId ?? entry.skill.ownerUserId;
+              const formattedStats = formatSkillStatsTriplet(entry.skill.stats);
               const href = buildSkillHref(
                 entry.ownerHandle ?? entry.owner?.handle ?? null,
                 ownerId,
                 entry.skill.slug,
               );
+              const displayName = presentationTitle(entry.skill.displayName, entry.skill.slug);
 
               return (
                 <a key={entry.skill._id} href={href} className="related-skill-row">
+                  <span className="related-skill-icon" aria-hidden="true">
+                    <MarketplaceIcon
+                      kind="skill"
+                      label={displayName}
+                      imageUrl={entry.skill.icon}
+                      skill={entry.skill}
+                      size="sm"
+                    />
+                  </span>
                   <span className="related-skill-copy">
-                    <span className="related-skill-name">{entry.skill.displayName}</span>
+                    <span className="related-skill-title-line">
+                      <span className="related-skill-name">{displayName}</span>
+                      <span className="related-skill-owner-inline">@{owner}</span>
+                    </span>
                     {entry.skill.summary ? (
-                      <span className="related-skill-summary">{entry.skill.summary}</span>
+                      <span className="related-skill-summary">
+                        {truncateRelatedSkillSummary(entry.skill.summary)}
+                      </span>
                     ) : null}
                   </span>
-                  <span className="related-skill-owner">
-                    {owner}/{entry.skill.slug}
+                  <span
+                    className="related-skill-stats"
+                    aria-label={`${entry.skill.stats.downloads.toLocaleString()} downloads`}
+                  >
+                    {formattedStats.downloads}
                   </span>
                 </a>
               );
             })}
       </div>
-    </section>
+      <div className="related-skills-footer">
+        <Button asChild variant="ghost" size="xs" className="related-skills-category-link">
+          <a href={buildSkillCategoryBrowseHref(category)}>
+            <BrowseCategoryIcon slug={category.slug} icon={category.icon} size={13} />
+            More in {category.label}
+          </a>
+        </Button>
+      </div>
+    </footer>
   );
 }

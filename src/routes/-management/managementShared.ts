@@ -14,31 +14,57 @@ export type ReportedSkillEntry = FunctionReturnType<typeof api.skills.listReport
 export type DuplicateCandidateEntry = FunctionReturnType<
   typeof api.skills.listDuplicateCandidates
 >[number];
-export type ManagementUserSummary = NonNullable<NonNullable<SkillBySlugResult>["overrideReviewer"]>;
+export type ManagementUserSummary = ManagementUserListResult["items"][number];
 
 export type PublisherAbuseReviewDashboard = FunctionReturnType<
   typeof api.publisherAbuse.listReviewDashboard
 >;
+export type PublisherAbuseSignalEntry = FunctionReturnType<
+  typeof api.publisherAbuse.listSignalsPage
+>["page"][number];
 export type PublisherAbuseReviewDetail = FunctionReturnType<
   typeof api.publisherAbuse.getReviewNominationDetail
 >;
-export type PublisherAbuseReviewItem = PublisherAbuseReviewDashboard["pendingItems"][number];
+export type PublisherAbuseReviewItem = NonNullable<PublisherAbuseReviewDetail>["item"];
 export type PublisherAbuseReviewScore = NonNullable<PublisherAbuseReviewItem["latestScore"]>;
-export type PublisherAbuseTab = "potential_ban_candidate" | "review" | "all_pending" | "resolved";
+export type PublisherAbuseTab =
+  | "potential_ban_candidate"
+  | "review"
+  | "all_pending"
+  | "resolved"
+  | "signals";
+export const MANAGEMENT_VIEW_LABELS = {
+  downloads: "Template downloads",
+  "search-insights": "Search intelligence",
+  overview: "Overview",
+  abuse: "Publisher abuse",
+  reports: "Content reports",
+  users: "Users",
+  publishers: "Publishers",
+  skills: "Skills",
+  plugins: "Plugins",
+  promotions: "Promotions",
+  duplicates: "Duplicate candidates",
+  recent: "Recent pushes",
+  audit: "Audit log",
+  system: "System",
+  settings: "Settings",
+} as const;
 
-export type ManagementView =
-  | "overview"
-  | "abuse"
-  | "reports"
-  | "users"
-  | "publishers"
-  | "skills"
-  | "plugins"
-  | "duplicates"
-  | "recent"
-  | "audit"
-  | "system"
-  | "settings";
+export type ManagementView = keyof typeof MANAGEMENT_VIEW_LABELS;
+
+export type PromotionEntry = FunctionReturnType<typeof api.promotions.listForStaff>["page"][number];
+export type PromotionStatus = PromotionEntry["status"];
+export type PromotionInput = Omit<
+  PromotionEntry,
+  | "_id"
+  | "_creationTime"
+  | "status"
+  | "createdByUserId"
+  | "updatedByUserId"
+  | "createdAt"
+  | "updatedAt"
+>;
 
 export type ManagementOwnerOption = {
   userId: Id<"users">;
@@ -78,6 +104,15 @@ export function formatRatio(value: number | null | undefined) {
   }).format(value);
 }
 
+export function formatPercent(value: number | null | undefined) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return new Intl.NumberFormat(undefined, {
+    style: "percent",
+    maximumFractionDigits: 1,
+    minimumFractionDigits: 0,
+  }).format(value);
+}
+
 export function formatScore(value: number) {
   return new Intl.NumberFormat(undefined, {
     maximumFractionDigits: 2,
@@ -87,24 +122,6 @@ export function formatScore(value: number) {
 
 export function formatMutationError(error: unknown) {
   return getUserFacingConvexError(error, "Request failed.");
-}
-
-export function formatManualOverrideState(
-  override:
-    | {
-        verdict: string;
-        note: string;
-        reviewerUserId: string;
-        updatedAt: number;
-      }
-    | null
-    | undefined,
-  reviewer?: ManagementUserSummary | null,
-) {
-  if (!override) return "No override.";
-  return `${formatVerdictLabel(override.verdict)} · reviewer ${formatManagementUserLabel(reviewer, override.reviewerUserId)} · updated ${formatTimestamp(
-    override.updatedAt,
-  )} · ${override.note}`;
 }
 
 export function formatManagementUserLabel(

@@ -1,5 +1,10 @@
 /* @vitest-environment node */
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@convex-dev/auth/server", () => ({
+  getAuthUserId: vi.fn(),
+  authTables: {},
+}));
 
 vi.mock("./_generated/api", () => ({
   internal: {
@@ -19,23 +24,56 @@ vi.mock("./_generated/api", () => ({
         "applySkillFingerprintBackfillPatchInternal",
       ),
       backfillSkillFingerprintsInternal: Symbol("backfillSkillFingerprintsInternal"),
-      applySkillCapabilityTagsInternal: Symbol("applySkillCapabilityTagsInternal"),
-      backfillSkillCapabilityTagsInternal: Symbol("backfillSkillCapabilityTagsInternal"),
-      backfillDigestVersionSummary: Symbol("backfillDigestVersionSummary"),
+      resyncPluginCatalogMetadataDigestsBatchInternal: Symbol(
+        "resyncPluginCatalogMetadataDigestsBatchInternal",
+      ),
+      resyncPluginCatalogMetadataDigestsInternal: Symbol(
+        "resyncPluginCatalogMetadataDigestsInternal",
+      ),
+      backfillSkillSearchDigestModerationVerdictsInternal: Symbol(
+        "backfillSkillSearchDigestModerationVerdictsInternal",
+      ),
+      backfillSkillSearchDigestFirstTokensInternal: Symbol(
+        "backfillSkillSearchDigestFirstTokensInternal",
+      ),
+      backfillSkillsShMirrorDigestFirstTokensInternal: Symbol(
+        "backfillSkillsShMirrorDigestFirstTokensInternal",
+      ),
       getEmptySkillCleanupPageInternal: Symbol("getEmptySkillCleanupPageInternal"),
       applyEmptySkillCleanupInternal: Symbol("applyEmptySkillCleanupInternal"),
       nominateUserForEmptySkillSpamInternal: Symbol("nominateUserForEmptySkillSpamInternal"),
       cleanupEmptySkillsInternal: Symbol("cleanupEmptySkillsInternal"),
       nominateEmptySkillSpammersInternal: Symbol("nominateEmptySkillSpammersInternal"),
-      repairLegacyPublisherOwnership: Symbol("repairLegacyPublisherOwnership"),
+      getLegacyPluginSkillSpectorRepairPageInternal: Symbol(
+        "getLegacyPluginSkillSpectorRepairPageInternal",
+      ),
+      repairLegacyPluginSkillSpectorBatchInternal: Symbol(
+        "repairLegacyPluginSkillSpectorBatchInternal",
+      ),
+      getSkillLineageCycleRepairPageInternal: Symbol("getSkillLineageCycleRepairPageInternal"),
+      inspectSkillLineageCycleInternal: Symbol("inspectSkillLineageCycleInternal"),
+      applySkillLineageCycleRepairInternal: Symbol("applySkillLineageCycleRepairInternal"),
+      repairSkillLineageCyclesInternal: Symbol("repairSkillLineageCyclesInternal"),
+      inspectHeartflowDuplicateSkillsInternal: Symbol("inspectHeartflowDuplicateSkillsInternal"),
     },
     skills: {
       backfillLatestSkillModerationInternal: Symbol("skills.backfillLatestSkillModerationInternal"),
       getVersionByIdInternal: Symbol("skills.getVersionByIdInternal"),
       getOwnerSkillActivityInternal: Symbol("skills.getOwnerSkillActivityInternal"),
+      mergeSamePublisherDuplicateSkillByIdInternal: Symbol(
+        "skills.mergeSamePublisherDuplicateSkillByIdInternal",
+      ),
     },
     users: {
       getByIdInternal: Symbol("users.getByIdInternal"),
+    },
+    packages: {
+      updateReleaseSkillSpectorAnalysisInternal: Symbol(
+        "packages.updateReleaseSkillSpectorAnalysisInternal",
+      ),
+    },
+    securityScan: {
+      enqueuePackageReleaseScanInternal: Symbol("securityScan.enqueuePackageReleaseScanInternal"),
     },
   },
 }));
@@ -45,22 +83,76 @@ vi.mock("./lib/skillSummary", () => ({
 }));
 
 const {
-  applySkillCapabilityTagsInternal,
-  backfillDigestVersionSummary,
   backfillLatestVersionSummaryInternal,
+  backfillSkillSearchDigestModerationVerdictsInternal,
+  backfillSkillSearchDigestFirstTokensInternal,
+  backfillSkillsShMirrorDigestFirstTokensInternal,
   backfillPublisherStatsInternalHandler,
-  backfillSkillSearchDigestInternal,
   backfillSkillFingerprintsInternalHandler,
   backfillSkillSummariesInternalHandler,
   backfillUserStatsInternalHandler,
+  getUserOwnedSkillsBackfillPageInternal,
   cleanupEmptySkillsInternalHandler,
+  applySkillLineageCycleRepairInternalHandler,
+  inspectSkillLineageCycleInternalHandler,
   nominateEmptySkillSpammersInternalHandler,
+  repairLegacyPluginSkillSpectorBatchInternalHandler,
   repairLegacyPublisherOwnershipForUserHandler,
-  repairLegacyPublisherOwnershipHandler,
+  repairHeartflowDuplicateSkillsInternalHandler,
+  repairSkillLineageCyclesInternalHandler,
+  resyncPluginCatalogMetadataDigestsBatchInternal,
+  resyncPluginCatalogMetadataDigestsInternal,
   upsertSkillBadgeRecordInternal,
 } = await import("./maintenance");
 const { internal } = await import("./_generated/api");
 const { generateSkillSummary } = await import("./lib/skillSummary");
+const { getAuthUserId } = await import("@convex-dev/auth/server");
+
+beforeEach(() => {
+  vi.mocked(getAuthUserId).mockReset();
+  vi.mocked(getAuthUserId).mockResolvedValue(null);
+});
+
+describe("maintenance HeartFlow duplicate repair", () => {
+  it("defaults to a zero-write dry run and returns the guarded repair pairs", async () => {
+    const pairs = [
+      {
+        slug: "heartflow",
+        sourceSkillId: "skills:old",
+        targetSkillId: "skills:new",
+        expectedTargetVersion: "6.4.1",
+        status: "ready",
+        source: { version: "6.4.0" },
+        target: { version: "6.4.1" },
+      },
+    ];
+    const runQuery = vi.fn().mockResolvedValue(pairs);
+    const runMutation = vi.fn();
+
+    const result = await repairHeartflowDuplicateSkillsInternalHandler(
+      { runQuery, runMutation } as never,
+      {},
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      dryRun: true,
+      writesApplied: 0,
+      confirmRequired: "merge-heartflow-duplicate-skills-2026-08-04",
+      pairs,
+    });
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("refuses an apply without the exact confirmation token", async () => {
+    await expect(
+      repairHeartflowDuplicateSkillsInternalHandler(
+        { runQuery: vi.fn(), runMutation: vi.fn() } as never,
+        { dryRun: false },
+      ),
+    ).rejects.toThrow("merge-heartflow-duplicate-skills-2026-08-04");
+  });
+});
 
 function makeBlob(text: string) {
   return { text: () => Promise.resolve(text) } as unknown as Blob;
@@ -314,7 +406,7 @@ function makeLegacyPublisherOwnershipDb() {
       },
     ],
   ]);
-  const packageCapabilitySearchDigest = new Map<string, Record<string, unknown>>();
+  const packageTopicSearchDigest = new Map<string, Record<string, unknown>>();
   const packagePluginCategorySearchDigest = new Map<string, Record<string, unknown>>();
 
   const tableMap: Record<string, Map<string, Record<string, unknown>>> = {
@@ -328,7 +420,7 @@ function makeLegacyPublisherOwnershipDb() {
     skillSearchDigest,
     packages,
     packageSearchDigest,
-    packageCapabilitySearchDigest,
+    packageTopicSearchDigest,
     packagePluginCategorySearchDigest,
   };
   const patchCalls: Array<{ id: string; patch: Record<string, unknown> }> = [];
@@ -420,198 +512,9 @@ function paginateRows(rows: Record<string, unknown>[], cursor: string | null, nu
 }
 
 describe("maintenance legacy publisher ownership repair", () => {
-  it("dry-runs legacy publisher ownership repair without writes", async () => {
-    const { db, patchCalls, insertCalls } = makeLegacyPublisherOwnershipDb();
-
-    const result = await repairLegacyPublisherOwnershipHandler(
-      { db, scheduler: { runAfter: vi.fn() } } as never,
-      { phase: "users", dryRun: true, batchSize: 10, scheduleNext: false },
-    );
-
-    expect(result).toMatchObject({
-      phase: "users",
-      dryRun: true,
-      scanned: 1,
-      repaired: 1,
-      skipped: 0,
-      isDone: true,
-    });
-    expect(patchCalls).toEqual([]);
-    expect(insertCalls).toEqual([]);
-  });
-
-  it("reports dry-run personal publisher handle conflicts without writes", async () => {
-    const { db, tableMap, patchCalls, insertCalls } = makeLegacyPublisherOwnershipDb();
-    tableMap.users.set("users:conflict", {
-      _id: "users:conflict",
-      _creationTime: 1_717_456_000_000 - 1000,
-      handle: "existing-owner",
-      name: "Conflicting Owner",
-      displayName: "Conflicting Owner",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-      purgedAt: undefined,
-    });
-
-    const result = await repairLegacyPublisherOwnershipHandler(
-      { db, scheduler: { runAfter: vi.fn() } } as never,
-      { phase: "users", dryRun: true, batchSize: 10, scheduleNext: false },
-    );
-
-    expect(result).toMatchObject({
-      phase: "users",
-      dryRun: true,
-      scanned: 2,
-      repaired: 1,
-      skipped: 1,
-      isDone: true,
-      errors: ['user:users:conflict: Publisher handle "@existing-owner" is already claimed'],
-    });
-    expect(patchCalls).toEqual([]);
-    expect(insertCalls).toEqual([]);
-  });
-
-  it("skips apply-mode personal publisher handle conflicts while repairing other users", async () => {
-    const { db, tableMap } = makeLegacyPublisherOwnershipDb();
-    tableMap.users.set("users:conflict", {
-      _id: "users:conflict",
-      _creationTime: 1_717_456_000_000 - 1000,
-      handle: "existing-owner",
-      name: "Conflicting Owner",
-      displayName: "Conflicting Owner",
-      deletedAt: undefined,
-      deactivatedAt: undefined,
-      purgedAt: undefined,
-    });
-
-    const result = await repairLegacyPublisherOwnershipHandler(
-      { db, scheduler: { runAfter: vi.fn() } } as never,
-      { phase: "users", dryRun: false, batchSize: 10, scheduleNext: false },
-    );
-
-    const createdPublisher = Array.from(tableMap.publishers.values()).find(
-      (publisher) => publisher.handle === "legacy-owner",
-    );
-    expect(result).toMatchObject({
-      phase: "users",
-      dryRun: false,
-      scanned: 2,
-      repaired: 1,
-      skipped: 1,
-      isDone: true,
-      errors: ['user:users:conflict: Publisher handle "@existing-owner" is already claimed'],
-    });
-    expect(createdPublisher).toMatchObject({
-      kind: "user",
-      linkedUserId: "users:legacy",
-    });
-    expect(tableMap.users.get("users:legacy")).toMatchObject({
-      personalPublisherId: createdPublisher?._id,
-    });
-    expect(tableMap.users.get("users:conflict")).not.toHaveProperty("personalPublisherId");
-  });
-
-  it("repairs active legacy users, skills, aliases, embeddings, and packages", async () => {
-    const { db, tableMap, patchCalls, insertCalls } = makeLegacyPublisherOwnershipDb();
-    const scheduler = { runAfter: vi.fn() };
-
-    const usersResult = await repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
-      phase: "users",
-      dryRun: false,
-      batchSize: 10,
-      scheduleNext: false,
-    });
-    const createdPublisher = Array.from(tableMap.publishers.values()).find(
-      (publisher) => publisher.handle === "legacy-owner",
-    );
-    expect(usersResult).toMatchObject({
-      phase: "users",
-      dryRun: false,
-      scanned: 1,
-      repaired: 1,
-      skipped: 0,
-      isDone: true,
-    });
-    expect(createdPublisher).toMatchObject({
-      kind: "user",
-      handle: "legacy-owner",
-      displayName: "Legacy Owner",
-      linkedUserId: "users:legacy",
-    });
-    expect(tableMap.users.get("users:legacy")).toMatchObject({
-      personalPublisherId: createdPublisher?._id,
-    });
-    expect(insertCalls.some((call) => call.table === "publisherMembers")).toBe(true);
-
-    const skillsResult = await repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
-      phase: "skills",
-      dryRun: false,
-      batchSize: 10,
-      scheduleNext: false,
-    });
-    expect(skillsResult).toMatchObject({
-      phase: "skills",
-      dryRun: false,
-      scanned: 2,
-      repaired: 1,
-      skipped: 1,
-      isDone: true,
-    });
-    expect(tableMap.skills.get("skills:legacy")).toMatchObject({
-      ownerPublisherId: createdPublisher?._id,
-    });
-    expect(tableMap.skills.get("skills:deleted-owner")).toMatchObject({
-      ownerPublisherId: undefined,
-    });
-    expect(tableMap.skillSlugAliases.get("skillSlugAliases:legacy")).toMatchObject({
-      ownerPublisherId: createdPublisher?._id,
-    });
-    expect(tableMap.skillEmbeddings.get("skillEmbeddings:legacy")).not.toHaveProperty(
-      "ownerPublisherId",
-      createdPublisher?._id,
-    );
-
-    const packagesResult = await repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
-      phase: "packages",
-      dryRun: false,
-      batchSize: 10,
-      scheduleNext: false,
-    });
-    expect(packagesResult).toMatchObject({
-      phase: "packages",
-      dryRun: false,
-      scanned: 1,
-      repaired: 1,
-      skipped: 0,
-      isDone: true,
-    });
-    expect(tableMap.packages.get("packages:legacy")).toMatchObject({
-      ownerPublisherId: createdPublisher?._id,
-    });
-    expect(patchCalls.some((call) => call.id === "skillSearchDigest:legacy")).toBe(false);
-    expect(patchCalls.some((call) => call.id === "packageSearchDigest:legacy")).toBe(false);
-    expect(
-      patchCalls.some(
-        (call) =>
-          call.id === createdPublisher?._id &&
-          ("publishedSkills" in call.patch || "publishedPackages" in call.patch),
-      ),
-    ).toBe(false);
-  });
-
   it("repairs legacy owner projections for one targeted user by handle", async () => {
     const { db, tableMap } = makeLegacyPublisherOwnershipDb();
     const scheduler = { runAfter: vi.fn() };
-
-    await repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
-      phase: "users",
-      dryRun: false,
-      batchSize: 10,
-      scheduleNext: false,
-    });
-    const createdPublisher = Array.from(tableMap.publishers.values()).find(
-      (publisher) => publisher.handle === "legacy-owner",
-    );
 
     const skillsResult = await repairLegacyPublisherOwnershipForUserHandler(
       { db, scheduler } as never,
@@ -622,6 +525,9 @@ describe("maintenance legacy publisher ownership repair", () => {
         batchSize: 10,
         scheduleNext: false,
       },
+    );
+    const createdPublisher = Array.from(tableMap.publishers.values()).find(
+      (publisher) => publisher.handle === "legacy-owner",
     );
     expect(skillsResult).toMatchObject({
       phase: "skills",
@@ -676,13 +582,6 @@ describe("maintenance legacy publisher ownership repair", () => {
     const { db } = makeLegacyPublisherOwnershipDb();
     const scheduler = { runAfter: vi.fn() };
 
-    await repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
-      phase: "users",
-      dryRun: false,
-      batchSize: 10,
-      scheduleNext: false,
-    });
-
     const patch = db.patch;
     db.patch = vi.fn(async (id: string, value: Record<string, unknown>) => {
       if (id === "skillEmbeddings:legacy") throw new Error("embedding sync failed");
@@ -690,7 +589,8 @@ describe("maintenance legacy publisher ownership repair", () => {
     });
 
     await expect(
-      repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
+      repairLegacyPublisherOwnershipForUserHandler({ db, scheduler } as never, {
+        handle: "legacy-owner",
         phase: "skills",
         dryRun: false,
         batchSize: 10,
@@ -706,13 +606,6 @@ describe("maintenance legacy publisher ownership repair", () => {
     const { db } = makeLegacyPublisherOwnershipDb();
     const scheduler = { runAfter: vi.fn() };
 
-    await repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
-      phase: "users",
-      dryRun: false,
-      batchSize: 10,
-      scheduleNext: false,
-    });
-
     const patch = db.patch;
     db.patch = vi.fn(async (id: string, value: Record<string, unknown>) => {
       if (id === "packages:legacy") throw new Error("package patch failed");
@@ -720,7 +613,8 @@ describe("maintenance legacy publisher ownership repair", () => {
     });
 
     await expect(
-      repairLegacyPublisherOwnershipHandler({ db, scheduler } as never, {
+      repairLegacyPublisherOwnershipForUserHandler({ db, scheduler } as never, {
+        handle: "legacy-owner",
         phase: "packages",
         dryRun: false,
         batchSize: 10,
@@ -731,113 +625,6 @@ describe("maintenance legacy publisher ownership repair", () => {
 });
 
 describe("maintenance backfill", () => {
-  it("patches stale skill search digest rank stats from legacy skill stats", async () => {
-    const existingDigest = {
-      _id: "skillSearchDigest:1",
-      skillId: "skills:1",
-      slug: "demo",
-      displayName: "Demo",
-      summary: "Old summary",
-      ownerUserId: "users:owner",
-      tags: {},
-      stats: {
-        downloads: 3,
-        stars: 2,
-        installsCurrent: 4,
-        installsAllTime: 5,
-        versions: 1,
-        comments: 0,
-      },
-      softDeletedAt: undefined,
-      createdAt: 100,
-      updatedAt: 200,
-    };
-    const skill = {
-      _id: "skills:1",
-      slug: "demo",
-      displayName: "Demo",
-      summary: "New summary",
-      ownerUserId: "users:owner",
-      tags: {},
-      stats: {
-        downloads: 42,
-        stars: 7,
-        installsCurrent: 9,
-        installsAllTime: 100,
-        versions: 1,
-        comments: 0,
-      },
-      softDeletedAt: undefined,
-      createdAt: 100,
-      updatedAt: 300,
-    };
-    const paginate = vi.fn().mockResolvedValue({
-      page: [skill],
-      continueCursor: null,
-      isDone: true,
-    });
-    const unique = vi.fn().mockResolvedValue(existingDigest);
-    class TestEqBuilder {
-      eq(_field: string, _value: unknown) {
-        return this;
-      }
-    }
-    const withIndex = vi.fn((_indexName: string, build: (q: TestEqBuilder) => unknown) => {
-      build(new TestEqBuilder());
-      return { unique };
-    });
-    const query = vi.fn((table: string) => {
-      if (table === "skills") return { paginate };
-      if (table === "skillSearchDigest") return { withIndex };
-      throw new Error(`unexpected table ${table}`);
-    });
-    const patch = vi.fn().mockResolvedValue(undefined);
-    const insert = vi.fn().mockResolvedValue("skillSearchDigest:inserted");
-    const replace = vi.fn().mockResolvedValue(undefined);
-    const deleteDoc = vi.fn().mockResolvedValue(undefined);
-
-    const result = await (
-      backfillSkillSearchDigestInternal as unknown as { _handler: Function }
-    )._handler(
-      {
-        db: {
-          get: vi.fn(),
-          query,
-          patch,
-          insert,
-          replace,
-          delete: deleteDoc,
-          normalizeId: vi.fn(),
-        },
-        scheduler: {
-          runAfter: vi.fn(),
-        },
-      } as never,
-      { batchSize: 10 },
-    );
-
-    expect(result).toEqual({ upserted: 1, isDone: true, scanned: 1 });
-    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 10 });
-    expect(withIndex).toHaveBeenCalledWith("by_skill", expect.any(Function));
-    expect(insert).not.toHaveBeenCalled();
-    expect(patch).toHaveBeenCalledWith(
-      "skillSearchDigest:1",
-      expect.objectContaining({
-        summary: "New summary",
-        statsDownloads: 42,
-        statsStars: 7,
-        statsInstallsCurrent: 9,
-        statsInstallsAllTime: 100,
-        stats: expect.objectContaining({
-          downloads: 42,
-          stars: 7,
-          installsCurrent: 9,
-          installsAllTime: 100,
-        }),
-      }),
-    );
-  });
-
   it("repairs summary + parsed by reparsing SKILL.md", async () => {
     const runQuery = vi.fn().mockResolvedValue({
       items: [
@@ -1050,78 +837,74 @@ describe("maintenance backfill", () => {
     expect(runAfter).not.toHaveBeenCalled();
   });
 
-  it("backfills digest capability tags even when version summary already matches", async () => {
-    const digest = {
-      _id: "skillSearchDigest:1",
-      skillId: "skills:1",
-      latestVersionId: "skillVersions:1",
-      latestVersionSkillId: "skills:1",
-      latestVersionSummary: {
-        version: "1.0.0",
-        createdAt: 123,
-        changelog: "Same changelog",
-        changelogSource: "user",
-        clawdis: undefined,
-      },
-      capabilityTags: ["old"],
-    };
-    const skill = {
-      _id: "skills:1",
-      slug: "demo",
-      displayName: "Demo",
-      stats: {
-        downloads: 0,
-        stars: 0,
-        installsCurrent: 0,
-        installsAllTime: 0,
-        versions: 1,
-        comments: 0,
-      },
-      latestVersionId: "skillVersions:1",
-      latestVersionSummary: digest.latestVersionSummary,
-      capabilityTags: ["read-files"],
-    };
-    const version = {
-      _id: "skillVersions:1",
-      skillId: "skills:1",
-      softDeletedAt: undefined,
-      version: "1.0.0",
-    };
+  it.each([
+    {
+      name: "canonical values over divergent legacy values",
+      canonical: { statsStars: 9, statsDownloads: 80 },
+      expected: { stars: 9, downloads: 80 },
+    },
+    {
+      name: "canonical zero over nonzero legacy values",
+      canonical: { statsStars: 0, statsDownloads: 0 },
+      expected: { stars: 0, downloads: 0 },
+    },
+    {
+      name: "legacy-only values",
+      canonical: {},
+      expected: { stars: 4, downloads: 30 },
+    },
+    {
+      name: "independent fallback for missing canonical stars",
+      canonical: { statsDownloads: 80 },
+      expected: { stars: 4, downloads: 80 },
+    },
+    {
+      name: "independent fallback for missing canonical downloads",
+      canonical: { statsStars: 9 },
+      expected: { stars: 9, downloads: 30 },
+    },
+  ])("projects $name for the user stats backfill", async ({ canonical, expected }) => {
     const paginate = vi.fn().mockResolvedValue({
-      page: [digest],
-      continueCursor: null,
-      isDone: true,
+      page: [
+        {
+          stats: {
+            stars: 4,
+            downloads: 30,
+            installsCurrent: 2,
+            installsAllTime: 7,
+            comments: 3,
+            versions: 1,
+          },
+          ...canonical,
+          softDeletedAt: 0,
+        },
+      ],
+      continueCursor: "next-skill-page",
+      isDone: false,
     });
-    const patch = vi.fn().mockResolvedValue(undefined);
-    const ctx = {
-      db: {
-        query: vi.fn(() => ({ paginate })),
-        get: vi.fn(async (id: string) => {
-          if (id === "skills:1") return skill;
-          if (id === "skillVersions:1") return version;
-          return null;
-        }),
-        patch,
-        normalizeId: vi.fn(),
-      },
-      scheduler: {
-        runAfter: vi.fn(),
-      },
-    } as never;
+    const eq = vi.fn();
+    const withIndex = vi.fn((_name, range) => {
+      range({ eq });
+      return { paginate };
+    });
+    const db = { query: vi.fn().mockReturnValue({ withIndex }) };
+    const handler = (
+      getUserOwnedSkillsBackfillPageInternal as unknown as {
+        _handler: (ctx: { db: typeof db }, args: unknown) => Promise<unknown>;
+      }
+    )._handler;
 
-    const result = await (
-      backfillDigestVersionSummary as unknown as { _handler: Function }
-    )._handler(ctx, {
-      batchSize: 10,
+    await expect(
+      handler({ db }, { ownerUserId: "users:1", cursor: "previous-skill-page", batchSize: 1 }),
+    ).resolves.toEqual({
+      items: [{ stats: expected, softDeletedAt: 0 }],
+      cursor: "next-skill-page",
+      isDone: false,
     });
-
-    expect(result).toEqual({ patched: 1, isDone: true, scanned: 1 });
-    expect(patch).toHaveBeenCalledWith("skillSearchDigest:1", {
-      latestVersionId: "skillVersions:1",
-      latestVersionSkillId: "skills:1",
-      latestVersionSummary: digest.latestVersionSummary,
-      capabilityTags: ["read-files"],
-    });
+    expect(db.query).toHaveBeenCalledWith("skills");
+    expect(withIndex).toHaveBeenCalledWith("by_owner", expect.any(Function));
+    expect(eq).toHaveBeenCalledWith("ownerUserId", "users:1");
+    expect(paginate).toHaveBeenCalledWith({ cursor: "previous-skill-page", numItems: 1 });
   });
 
   it("backfills denormalized user hover stats from indexed owner pages", async () => {
@@ -1186,6 +969,78 @@ describe("maintenance backfill", () => {
     );
   });
 
+  it("totals canonical projections across user and skill pages without counting deleted skills", async () => {
+    const runQuery = vi
+      .fn()
+      .mockResolvedValueOnce({
+        items: [{ _id: "users:1" }],
+        cursor: "next-user-page",
+        isDone: false,
+      })
+      .mockResolvedValueOnce({
+        items: [{ stats: { stars: 9, downloads: 80 } }, { stats: { stars: 0, downloads: 0 } }],
+        cursor: "next-skill-page",
+        isDone: false,
+      })
+      .mockResolvedValueOnce({
+        items: [
+          { stats: { stars: 1, downloads: 5 } },
+          { stats: { stars: 99, downloads: 999 }, softDeletedAt: 123 },
+        ],
+        cursor: null,
+        isDone: true,
+      })
+      .mockResolvedValueOnce({
+        items: [{ _id: "users:2" }, { _id: "users:3" }],
+        cursor: null,
+        isDone: true,
+      })
+      .mockResolvedValueOnce({
+        items: [{ stats: { stars: 2, downloads: 10 }, softDeletedAt: 0 }],
+        cursor: null,
+        isDone: true,
+      })
+      .mockResolvedValueOnce({ items: [], cursor: null, isDone: true });
+    const runMutation = vi.fn().mockResolvedValue({ ok: true });
+
+    await expect(
+      backfillUserStatsInternalHandler({ runQuery, runMutation } as never, {
+        batchSize: 2,
+        skillBatchSize: 2,
+        maxBatches: 2,
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      stats: { usersScanned: 3, usersPatched: 3 },
+      isDone: true,
+      cursor: null,
+    });
+    expect(runQuery).toHaveBeenNthCalledWith(
+      3,
+      internal.maintenance.getUserOwnedSkillsBackfillPageInternal,
+      { ownerUserId: "users:1", cursor: "next-skill-page", batchSize: 2 },
+    );
+    expect(runQuery).toHaveBeenNthCalledWith(
+      4,
+      internal.maintenance.getUserStatsBackfillPageInternal,
+      { cursor: "next-user-page", batchSize: 2 },
+    );
+    expect(runMutation.mock.calls).toEqual([
+      [
+        internal.maintenance.applyUserStatsBackfillPatchInternal,
+        { userId: "users:1", publishedSkills: 3, totalStars: 10, totalDownloads: 85 },
+      ],
+      [
+        internal.maintenance.applyUserStatsBackfillPatchInternal,
+        { userId: "users:2", publishedSkills: 1, totalStars: 2, totalDownloads: 10 },
+      ],
+      [
+        internal.maintenance.applyUserStatsBackfillPatchInternal,
+        { userId: "users:3", publishedSkills: 0, totalStars: 0, totalDownloads: 0 },
+      ],
+    ]);
+  });
+
   it("backfills denormalized publisher stats through the recompute mutation", async () => {
     const runQuery = vi.fn().mockResolvedValue({
       items: [{ _id: "publishers:1" }, { _id: "publishers:2" }],
@@ -1239,7 +1094,7 @@ describe("maintenance badge denormalization", () => {
   it("upserts table badge and keeps skill.badges in sync", async () => {
     const unique = vi.fn().mockResolvedValue(null);
     const query = vi.fn().mockReturnValue({
-      withIndex: () => ({ unique }),
+      withIndex: () => ({ unique, take: vi.fn().mockResolvedValue([]) }),
     });
     const insert = vi.fn().mockResolvedValue("skillBadges:1");
     const get = vi.fn().mockResolvedValue({ _id: "skills:1", badges: undefined });
@@ -1316,191 +1171,400 @@ describe("maintenance badge denormalization", () => {
   });
 });
 
-describe("maintenance capability tag backfill", () => {
-  it("keeps latest skill search digest capability tags in sync", async () => {
-    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1234);
-    const get = vi
-      .fn()
-      .mockResolvedValueOnce({
-        _id: "skillVersions:1",
-        capabilityTags: ["can-make-purchases"],
-      })
-      .mockResolvedValueOnce({
-        _id: "skills:1",
-        latestVersionId: "skillVersions:1",
-        capabilityTags: ["can-make-purchases"],
-      });
-    const unique = vi.fn().mockResolvedValue({
-      _id: "skillSearchDigest:1",
-      capabilityTags: ["can-make-purchases"],
+describe("maintenance plugin catalog metadata digest resync", () => {
+  it("detects stale plugin category digests during dry run without mutating", async () => {
+    const packageRow = {
+      _id: "packages:1",
+      family: "bundle-plugin",
+      categories: undefined,
+    };
+    const paginate = vi.fn().mockResolvedValue({
+      page: [packageRow],
+      continueCursor: null,
+      isDone: true,
     });
-    const withIndex = vi.fn((_indexName, callback) => {
-      callback({ eq: vi.fn() });
-      return { unique };
+    const query = vi.fn((table: string) => {
+      if (table === "packages") {
+        return { withIndex: () => ({ paginate }) };
+      }
+      if (table === "packageSearchDigest") {
+        return {
+          withIndex: () => ({
+            unique: vi.fn().mockResolvedValue({ pluginCategoryTags: ["tools"] }),
+          }),
+        };
+      }
+      if (table === "packagePluginCategorySearchDigest") {
+        return {
+          withIndex: () => ({
+            collect: vi.fn().mockResolvedValue([
+              {
+                pluginCategory: "tools",
+                pluginCategoryTags: ["tools"],
+              },
+            ]),
+          }),
+        };
+      }
+      throw new Error(`Unexpected table: ${table}`);
     });
-    const query = vi.fn().mockReturnValue({ withIndex });
-    const patch = vi.fn().mockResolvedValue(undefined);
+    const db = {
+      query,
+      get: vi.fn(),
+      insert: vi.fn(),
+      patch: vi.fn(),
+      replace: vi.fn(),
+      delete: vi.fn(),
+      normalizeId: vi.fn(),
+    };
 
     const result = await (
-      applySkillCapabilityTagsInternal as unknown as { _handler: Function }
-    )._handler(
-      {
-        db: {
-          get,
-          patch,
-          query,
-          normalizeId: vi.fn(),
+      resyncPluginCatalogMetadataDigestsBatchInternal as unknown as { _handler: Function }
+    )._handler({ db } as never, {
+      family: "bundle-plugin",
+      dryRun: true,
+      batchSize: 10,
+    });
+
+    expect(result).toEqual({
+      family: "bundle-plugin",
+      cursor: null,
+      isDone: true,
+      scanned: 1,
+      matched: 1,
+      mutated: 0,
+    });
+  });
+
+  it("requires confirmation before applying plugin digest resync", async () => {
+    const db = {
+      query: vi.fn(),
+      get: vi.fn(),
+      insert: vi.fn(),
+      patch: vi.fn(),
+      replace: vi.fn(),
+      delete: vi.fn(),
+      normalizeId: vi.fn(),
+    };
+    await expect(
+      (
+        resyncPluginCatalogMetadataDigestsBatchInternal as unknown as { _handler: Function }
+      )._handler({ db } as never, {
+        family: "code-plugin",
+        dryRun: false,
+      }),
+    ).rejects.toThrow('Pass confirm="resync-plugin-catalog-metadata-digests" to apply.');
+  });
+
+  it("resyncs stale plugin category digests when confirmed", async () => {
+    const { db, tableMap } = makeLegacyPublisherOwnershipDb();
+
+    const result = await (
+      resyncPluginCatalogMetadataDigestsBatchInternal as unknown as { _handler: Function }
+    )._handler({ db } as never, {
+      family: "bundle-plugin",
+      dryRun: false,
+      confirm: "resync-plugin-catalog-metadata-digests",
+      batchSize: 10,
+    });
+
+    expect(result).toMatchObject({ scanned: 1, matched: 1, mutated: 1, isDone: true });
+    expect(tableMap.packageSearchDigest.get("packageSearchDigest:legacy")).toMatchObject({
+      pluginCategoryTags: ["other"],
+    });
+    expect(Array.from(tableMap.packagePluginCategorySearchDigest.values())).toEqual([
+      expect.objectContaining({
+        packageId: "packages:legacy",
+        pluginCategory: "other",
+        pluginCategoryTags: ["other"],
+      }),
+    ]);
+  });
+
+  it("walks plugin families and returns a resumable cursor", async () => {
+    const runMutation = vi.fn(async (_endpoint, args) => {
+      if (args.family === "code-plugin") {
+        return {
+          family: "code-plugin",
+          cursor: null,
+          isDone: true,
+          scanned: 1,
+          matched: 1,
+          mutated: 0,
+        };
+      }
+      return {
+        family: "bundle-plugin",
+        cursor: "next-page",
+        isDone: false,
+        scanned: 2,
+        matched: 1,
+        mutated: 0,
+      };
+    });
+
+    const result = await (
+      resyncPluginCatalogMetadataDigestsInternal as unknown as { _handler: Function }
+    )._handler({ runMutation } as never, {
+      dryRun: true,
+      maxBatches: 2,
+      batchSize: 10,
+    });
+
+    expect(runMutation).toHaveBeenNthCalledWith(
+      1,
+      internal.maintenance.resyncPluginCatalogMetadataDigestsBatchInternal,
+      expect.objectContaining({ family: "code-plugin", dryRun: true, batchSize: 10 }),
+    );
+    expect(runMutation).toHaveBeenNthCalledWith(
+      2,
+      internal.maintenance.resyncPluginCatalogMetadataDigestsBatchInternal,
+      expect.objectContaining({ family: "bundle-plugin", dryRun: true, batchSize: 10 }),
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      dryRun: true,
+      confirmRequired: "resync-plugin-catalog-metadata-digests",
+      family: "bundle-plugin",
+      cursor: "next-page",
+      isDone: false,
+      stats: {
+        "code-plugin": { scanned: 1, matched: 1, mutated: 0 },
+        "bundle-plugin": { scanned: 2, matched: 1, mutated: 0 },
+      },
+    });
+  });
+});
+
+describe("maintenance legacy plugin SkillSpector repair", () => {
+  const handler = repairLegacyPluginSkillSpectorBatchInternalHandler;
+
+  function page() {
+    return {
+      items: [
+        {
+          packageId: "packages:no-skills",
+          packageName: "no-skills",
+          releaseId: "packageReleases:no-skills",
+          version: "1.0.0",
+          bundledSkillCount: 0,
         },
-      } as never,
+        {
+          packageId: "packages:bundled",
+          packageName: "bundled",
+          releaseId: "packageReleases:bundled",
+          version: "2.0.0",
+          bundledSkillCount: 2,
+        },
+      ],
+      scanned: 10,
+      cursor: "next",
+      isDone: false,
+    };
+  }
+
+  it("requires confirmation before applying", async () => {
+    await expect(
+      handler(
+        {
+          runQuery: vi.fn(),
+          runMutation: vi.fn(),
+        },
+        {
+          family: "code-plugin",
+          dryRun: false,
+        },
+      ),
+    ).rejects.toThrow('Pass confirm="repair-legacy-plugin-skillspector" to apply.');
+  });
+
+  it("dry-runs without queueing or clearing releases", async () => {
+    const runQuery = vi.fn().mockResolvedValue(page());
+    const runMutation = vi.fn();
+
+    const result = await handler(
+      { runQuery, runMutation },
       {
-        skillId: "skills:1",
-        versionId: "skillVersions:1",
-        capabilityTags: ["financial-authority", "can-make-purchases"],
+        family: "code-plugin",
+        dryRun: true,
+        batchSize: 10,
       },
     );
 
+    expect(result.stats).toEqual({
+      packagesScanned: 10,
+      staleReleases: 2,
+      staleReleasesWithoutBundledSkills: 1,
+      bundledSkillReleases: 1,
+      releasesCleared: 0,
+      rescansQueued: 0,
+      rescansAlreadyQueued: 0,
+    });
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("queues bundled releases before clearing their stale analysis", async () => {
+    const runQuery = vi.fn().mockResolvedValue(page());
+    const runMutation = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ jobId: "securityScanJobs:bundled", alreadyQueued: false })
+      .mockResolvedValue({ ok: true });
+
+    const result = await handler(
+      { runQuery, runMutation },
+      {
+        family: "code-plugin",
+        dryRun: false,
+        confirm: "repair-legacy-plugin-skillspector",
+        batchSize: 10,
+      },
+    );
+
+    expect(result.stats).toMatchObject({
+      releasesCleared: 2,
+      rescansQueued: 1,
+      rescansAlreadyQueued: 0,
+    });
+    expect(runMutation).toHaveBeenNthCalledWith(1, expect.anything(), {
+      releaseId: "packageReleases:no-skills",
+    });
+    expect(runMutation).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      expect.objectContaining({
+        releaseId: "packageReleases:bundled",
+        source: "backfill",
+      }),
+    );
+    expect(runMutation).toHaveBeenNthCalledWith(3, expect.anything(), {
+      releaseId: "packageReleases:bundled",
+    });
+  });
+});
+
+describe("skill search digest moderation verdict backfill", () => {
+  it("patches digest moderation verdicts from canonical skill rows and schedules the next page", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "skillSearchDigest:malicious",
+          skillId: "skills:malicious",
+          moderationVerdict: undefined,
+        },
+        {
+          _id: "skillSearchDigest:clean",
+          skillId: "skills:clean",
+          moderationVerdict: "clean",
+        },
+        {
+          _id: "skillSearchDigest:missing",
+          skillId: "skills:missing",
+          moderationVerdict: undefined,
+        },
+      ],
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce({
+        _id: "skills:malicious",
+        moderationVerdict: "malicious",
+        updatedAt: 123,
+      })
+      .mockResolvedValueOnce({
+        _id: "skills:clean",
+        moderationVerdict: "clean",
+        updatedAt: 456,
+      })
+      .mockResolvedValueOnce(null);
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillSearchDigestModerationVerdictsInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get, patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      { cursor: "start", batchSize: 25 },
+    );
+
     expect(result).toEqual({
-      ok: true,
-      versionPatched: true,
-      skillPatched: true,
-      digestPatched: true,
-    });
-    expect(patch).toHaveBeenNthCalledWith(1, "skillVersions:1", {
-      capabilityTags: ["financial-authority", "can-make-purchases"],
-    });
-    expect(patch).toHaveBeenNthCalledWith(2, "skills:1", {
-      capabilityTags: ["financial-authority", "can-make-purchases"],
-      updatedAt: 1234,
-    });
-    expect(patch).toHaveBeenNthCalledWith(3, "skillSearchDigest:1", {
-      capabilityTags: ["financial-authority", "can-make-purchases"],
-      updatedAt: 1234,
+      scanned: 3,
+      patched: 1,
+      missingSkills: 1,
+      cursor: "next-page",
+      isDone: false,
+      dryRun: false,
     });
     expect(query).toHaveBeenCalledWith("skillSearchDigest");
-    expect(withIndex).toHaveBeenCalledWith("by_skill", expect.any(Function));
-
-    nowSpy.mockRestore();
+    expect(paginate).toHaveBeenCalledWith({ cursor: "start", numItems: 25 });
+    expect(patch).toHaveBeenCalledWith("skillSearchDigest:malicious", {
+      moderationVerdict: "malicious",
+      updatedAt: 123,
+    });
+    expect(runAfter).toHaveBeenCalledWith(
+      0,
+      internal.maintenance.backfillSkillSearchDigestModerationVerdictsInternal,
+      {
+        cursor: "next-page",
+        batchSize: 25,
+        dryRun: false,
+      },
+    );
   });
 
-  it("counts trigger-synced digest tags when the latest skill tags change", async () => {
-    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(2222);
-    const get = vi
-      .fn()
-      .mockResolvedValueOnce({
-        _id: "skillVersions:1",
-        capabilityTags: ["can-make-purchases"],
-      })
-      .mockResolvedValueOnce({
-        _id: "skills:1",
-        latestVersionId: "skillVersions:1",
-        capabilityTags: ["can-make-purchases"],
-      });
-    const unique = vi.fn().mockResolvedValue({
-      _id: "skillSearchDigest:1",
-      capabilityTags: ["financial-authority", "can-make-purchases"],
+  it("reports would-be patches without writing or scheduling in dry run mode", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "skillSearchDigest:malicious",
+          skillId: "skills:malicious",
+          moderationVerdict: undefined,
+        },
+      ],
+      continueCursor: "next-page",
+      isDone: false,
     });
-    const withIndex = vi.fn((_indexName, callback) => {
-      callback({ eq: vi.fn() });
-      return { unique };
+    const query = vi.fn().mockReturnValue({ paginate });
+    const get = vi.fn().mockResolvedValue({
+      _id: "skills:malicious",
+      moderationVerdict: "malicious",
+      updatedAt: 123,
     });
-    const query = vi.fn().mockReturnValue({ withIndex });
     const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
 
     const result = await (
-      applySkillCapabilityTagsInternal as unknown as { _handler: Function }
+      backfillSkillSearchDigestModerationVerdictsInternal as unknown as { _handler: Function }
     )._handler(
       {
-        db: {
-          get,
-          patch,
-          query,
-          normalizeId: vi.fn(),
-        },
+        db: { query, get, patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
       } as never,
-      {
-        skillId: "skills:1",
-        versionId: "skillVersions:1",
-        capabilityTags: ["financial-authority", "can-make-purchases"],
-      },
+      { batchSize: 25, dryRun: true },
     );
 
     expect(result).toEqual({
-      ok: true,
-      versionPatched: true,
-      skillPatched: true,
-      digestPatched: true,
+      scanned: 1,
+      patched: 1,
+      missingSkills: 0,
+      cursor: "next-page",
+      isDone: false,
+      dryRun: true,
     });
-    expect(patch).toHaveBeenCalledTimes(2);
-    expect(patch).toHaveBeenNthCalledWith(1, "skillVersions:1", {
-      capabilityTags: ["financial-authority", "can-make-purchases"],
-    });
-    expect(patch).toHaveBeenNthCalledWith(2, "skills:1", {
-      capabilityTags: ["financial-authority", "can-make-purchases"],
-      updatedAt: 2222,
-    });
-
-    nowSpy.mockRestore();
-  });
-
-  it("repairs a stale latest skill search digest even when skill tags already match", async () => {
-    const get = vi
-      .fn()
-      .mockResolvedValueOnce({
-        _id: "skillVersions:1",
-        capabilityTags: ["financial-authority", "can-make-purchases"],
-      })
-      .mockResolvedValueOnce({
-        _id: "skills:1",
-        latestVersionId: "skillVersions:1",
-        capabilityTags: ["financial-authority", "can-make-purchases"],
-        updatedAt: 987,
-      });
-    const unique = vi.fn().mockResolvedValue({
-      _id: "skillSearchDigest:1",
-      capabilityTags: ["can-make-purchases"],
-    });
-    const withIndex = vi.fn((_indexName, callback) => {
-      callback({ eq: vi.fn() });
-      return { unique };
-    });
-    const query = vi.fn().mockReturnValue({ withIndex });
-    const patch = vi.fn().mockResolvedValue(undefined);
-
-    const result = await (
-      applySkillCapabilityTagsInternal as unknown as { _handler: Function }
-    )._handler(
-      {
-        db: {
-          get,
-          patch,
-          query,
-          normalizeId: vi.fn(),
-        },
-      } as never,
-      {
-        skillId: "skills:1",
-        versionId: "skillVersions:1",
-        capabilityTags: ["financial-authority", "can-make-purchases"],
-      },
-    );
-
-    expect(result).toEqual({
-      ok: true,
-      versionPatched: false,
-      skillPatched: false,
-      digestPatched: true,
-    });
-    expect(patch).toHaveBeenCalledTimes(1);
-    expect(patch).toHaveBeenCalledWith("skillSearchDigest:1", {
-      capabilityTags: ["financial-authority", "can-make-purchases"],
-      updatedAt: 987,
-    });
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
   });
 });
 
 describe("maintenance fingerprint backfill", () => {
   it("backfills fingerprint field and inserts index entry", async () => {
-    const { hashSkillFiles } = await import("./lib/skills");
+    const { hashSkillFiles } = await import("./lib/skills/fileHash");
     const expected = await hashSkillFiles([{ path: "SKILL.md", sha256: "abc" }]);
 
     const runQuery = vi.fn().mockResolvedValue({
@@ -1568,7 +1632,7 @@ describe("maintenance fingerprint backfill", () => {
   });
 
   it("patches missing version fingerprint without touching correct entries", async () => {
-    const { hashSkillFiles } = await import("./lib/skills");
+    const { hashSkillFiles } = await import("./lib/skills/fileHash");
     const expected = await hashSkillFiles([{ path: "SKILL.md", sha256: "abc" }]);
 
     const runQuery = vi.fn().mockResolvedValue({
@@ -1606,7 +1670,7 @@ describe("maintenance fingerprint backfill", () => {
   });
 
   it("replaces mismatched fingerprint entries", async () => {
-    const { hashSkillFiles } = await import("./lib/skills");
+    const { hashSkillFiles } = await import("./lib/skills/fileHash");
     const expected = await hashSkillFiles([{ path: "SKILL.md", sha256: "abc" }]);
 
     const runQuery = vi.fn().mockResolvedValue({
@@ -1642,7 +1706,7 @@ describe("maintenance fingerprint backfill", () => {
   });
 
   it("ignores generated Skill Cards and bundle fingerprints for source backfills", async () => {
-    const { hashSkillFiles } = await import("./lib/skills");
+    const { hashSkillFiles } = await import("./lib/skills/fileHash");
     const sourceFingerprint = await hashSkillFiles([{ path: "SKILL.md", sha256: "abc" }]);
     const bundleFingerprint = await hashSkillFiles([
       { path: "SKILL.md", sha256: "abc" },
@@ -1690,6 +1754,244 @@ describe("maintenance fingerprint backfill", () => {
     expect(result.stats.fingerprintsInserted).toBe(0);
     expect(result.stats.fingerprintMismatches).toBe(0);
     expect(runMutation).not.toHaveBeenCalled();
+  });
+});
+
+function makeSkillLineageCycleDb(options?: { includeMergeAudit?: boolean }) {
+  const finalSkill = {
+    _id: "skills:final",
+    slug: "graincrawl",
+    canonicalSkillId: "skills:source",
+    forkOf: {
+      skillId: "skills:final",
+      kind: "duplicate",
+      at: 200,
+    },
+  };
+  const sourceSkill = {
+    _id: "skills:source",
+    slug: "archive-graincrawl",
+    canonicalSkillId: "skills:source",
+    forkOf: {
+      skillId: "skills:final",
+      kind: "duplicate",
+      at: 300,
+    },
+    softDeletedAt: 300,
+    moderationStatus: "hidden",
+    moderationReason: "owner.merged",
+  };
+  const patch = vi.fn();
+  const insert = vi.fn();
+  const get = vi.fn(async (id: string) => {
+    if (id === finalSkill._id) return finalSkill;
+    if (id === sourceSkill._id) return sourceSkill;
+    return null;
+  });
+  const query = vi.fn((table: string) => {
+    if (table !== "auditLogs") throw new Error(`Unexpected table: ${table}`);
+    return {
+      withIndex: (index: string) => {
+        if (index !== "by_target_action") throw new Error(`Unexpected index: ${index}`);
+        return {
+          order: () => ({
+            take: async () =>
+              options?.includeMergeAudit === false
+                ? []
+                : [
+                    {
+                      action: "skill.merge",
+                      targetType: "skill",
+                      targetId: sourceSkill._id,
+                      metadata: { targetSkillId: finalSkill._id },
+                      createdAt: sourceSkill.forkOf.at,
+                    },
+                  ],
+          }),
+        };
+      },
+    };
+  });
+
+  return {
+    db: { get, query, patch, insert },
+    finalSkill,
+    sourceSkill,
+    patch,
+    insert,
+  };
+}
+
+describe("maintenance skill lineage cycle repair", () => {
+  it("recognizes the exact malformed merge pair from its audit history", async () => {
+    const fixture = makeSkillLineageCycleDb();
+
+    const finalResult = await inspectSkillLineageCycleInternalHandler(
+      fixture as never,
+      fixture.finalSkill._id as never,
+    );
+    const sourceResult = await inspectSkillLineageCycleInternalHandler(
+      fixture as never,
+      fixture.sourceSkill._id as never,
+    );
+
+    expect(finalResult).toEqual({
+      status: "repairable",
+      skillId: "skills:final",
+      slug: "graincrawl",
+      sourceSkillId: "skills:source",
+      sourceSlug: "archive-graincrawl",
+    });
+    expect(sourceResult).toEqual({
+      status: "paired_source",
+      skillId: "skills:source",
+      slug: "archive-graincrawl",
+      finalSkillId: "skills:final",
+      finalSlug: "graincrawl",
+    });
+  });
+
+  it("leaves a self-reference untouched without matching merge history", async () => {
+    const fixture = makeSkillLineageCycleDb({ includeMergeAudit: false });
+
+    const result = await inspectSkillLineageCycleInternalHandler(
+      fixture as never,
+      fixture.finalSkill._id as never,
+    );
+
+    expect(result).toEqual({
+      status: "uncertain",
+      skillId: "skills:final",
+      slug: "graincrawl",
+      reason: "missing_matching_merge_audit",
+      linkedSkillId: "skills:source",
+      linkedSlug: "archive-graincrawl",
+    });
+  });
+
+  it("repairs both sides of the pair and writes their prior state to the audit", async () => {
+    const fixture = makeSkillLineageCycleDb();
+
+    const result = await applySkillLineageCycleRepairInternalHandler(fixture as never, {
+      skillId: fixture.finalSkill._id as never,
+      sourceSkillId: fixture.sourceSkill._id as never,
+    });
+
+    expect(result).toEqual({ repaired: true });
+    expect(fixture.patch).toHaveBeenCalledTimes(2);
+    expect(fixture.patch).toHaveBeenCalledWith(
+      "skills:final",
+      expect.objectContaining({
+        canonicalSkillId: undefined,
+        forkOf: undefined,
+      }),
+    );
+    expect(fixture.patch).toHaveBeenCalledWith(
+      "skills:source",
+      expect.objectContaining({
+        canonicalSkillId: "skills:final",
+        forkOf: fixture.sourceSkill.forkOf,
+      }),
+    );
+    expect(fixture.insert).toHaveBeenCalledWith(
+      "auditLogs",
+      expect.objectContaining({
+        action: "skill.lineage_cycle.repair",
+        targetType: "skill",
+        targetId: "skills:final",
+        metadata: expect.objectContaining({
+          sourceSkillId: "skills:source",
+          previousFinalCanonicalSkillId: "skills:source",
+          previousFinalForkOf: fixture.finalSkill.forkOf,
+          previousSourceCanonicalSkillId: "skills:source",
+          previousSourceForkOf: fixture.sourceSkill.forkOf,
+        }),
+      }),
+    );
+  });
+
+  it("defaults to preview and reports resumable progress", async () => {
+    const runQuery = vi.fn(async (endpoint: unknown, args?: { skillId?: string }) => {
+      if (endpoint === internal.maintenance.getSkillLineageCycleRepairPageInternal) {
+        return {
+          items: [
+            { skillId: "skills:final", slug: "graincrawl" },
+            { skillId: "skills:source", slug: "archive-graincrawl" },
+          ],
+          scanned: 200,
+          cursor: "next-page",
+          isDone: false,
+        };
+      }
+      if (endpoint === internal.maintenance.inspectSkillLineageCycleInternal) {
+        if (args?.skillId === "skills:source") {
+          return {
+            status: "paired_source",
+            skillId: "skills:source",
+            slug: "archive-graincrawl",
+            finalSkillId: "skills:final",
+            finalSlug: "graincrawl",
+          };
+        }
+        return {
+          status: "repairable",
+          skillId: "skills:final",
+          slug: "graincrawl",
+          sourceSkillId: "skills:source",
+          sourceSlug: "archive-graincrawl",
+        };
+      }
+      throw new Error(`Unexpected query endpoint: ${String(endpoint)}`);
+    });
+    const runMutation = vi.fn();
+
+    const result = await repairSkillLineageCyclesInternalHandler(
+      { runQuery, runMutation } as never,
+      { batchSize: 200, maxBatches: 1 },
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      dryRun: true,
+      confirmRequired: "repair-skill-lineage-cycles-2026-07-23",
+      cursor: "next-page",
+      isDone: false,
+      stats: {
+        skillsScanned: 200,
+        selfReferencesFound: 2,
+        repairable: 1,
+        pairedSources: 1,
+        uncertain: 0,
+        repaired: 0,
+        changedBeforeApply: 0,
+      },
+      samples: [
+        {
+          status: "repairable",
+          skillId: "skills:final",
+          slug: "graincrawl",
+          sourceSkillId: "skills:source",
+          sourceSlug: "archive-graincrawl",
+        },
+        {
+          status: "paired_source",
+          skillId: "skills:source",
+          slug: "archive-graincrawl",
+          finalSkillId: "skills:final",
+          finalSlug: "graincrawl",
+        },
+      ],
+    });
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("requires the confirmation phrase before applying", async () => {
+    await expect(
+      repairSkillLineageCyclesInternalHandler(
+        { runQuery: vi.fn(), runMutation: vi.fn() } as never,
+        { dryRun: false },
+      ),
+    ).rejects.toThrow('Pass confirm="repair-skill-lineage-cycles-2026-07-23" to apply.');
   });
 });
 
@@ -1899,5 +2201,421 @@ describe("maintenance empty skill nominations", () => {
         sampleSlugs: ["spam-a", "spam-b"],
       },
     ]);
+  });
+});
+
+const SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM =
+  "backfill-skill-search-digest-first-tokens";
+const SKILLS_SH_MIRROR_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM =
+  "backfill-skills-sh-mirror-digest-first-tokens";
+
+describe("backfillSkillSearchDigestFirstTokensInternal", () => {
+  it("repairs digest rows whose stored first tokens predate the tokenizer", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "skillSearchDigest:stale",
+          skillId: "skills:stale",
+          normalizedSlugFirstToken: "database",
+          normalizedDisplayNameFirstToken: "デ",
+        },
+        {
+          _id: "skillSearchDigest:fresh",
+          skillId: "skills:fresh",
+          normalizedSlugFirstToken: "deploy",
+          normalizedDisplayNameFirstToken: "deploy",
+        },
+        {
+          _id: "skillSearchDigest:orphan",
+          skillId: "skills:missing",
+          normalizedSlugFirstToken: "gone",
+          normalizedDisplayNameFirstToken: "gone",
+        },
+      ],
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce({
+        _id: "skills:stale",
+        slug: "database",
+        displayName: "データベース管理",
+      })
+      .mockResolvedValueOnce({
+        _id: "skills:fresh",
+        slug: "deploy",
+        displayName: "Deploy helper",
+      })
+      .mockResolvedValueOnce(null);
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillSearchDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get, patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      {
+        cursor: "start",
+        batchSize: 25,
+        dryRun: false,
+        confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      },
+    );
+
+    expect(result).toEqual({
+      scanned: 3,
+      patched: 1,
+      missingSkills: 1,
+      cursor: "next-page",
+      isDone: false,
+      dryRun: false,
+      confirmRequired: undefined,
+    });
+    expect(query).toHaveBeenCalledWith("skillSearchDigest");
+    expect(paginate).toHaveBeenCalledWith({ cursor: "start", numItems: 25 });
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith("skillSearchDigest:stale", {
+      normalizedSlugFirstToken: "database",
+      normalizedDisplayNameFirstToken: "データベース",
+    });
+    // The scheduled page has to carry the token, otherwise the run stalls on its own guard.
+    expect(runAfter).toHaveBeenCalledWith(
+      500,
+      internal.maintenance.backfillSkillSearchDigestFirstTokensInternal,
+      {
+        cursor: "next-page",
+        batchSize: 25,
+        delayMs: undefined,
+        dryRun: false,
+        confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      },
+    );
+  });
+
+  it("previews without writing or scheduling when arguments are omitted", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "skillSearchDigest:stale",
+          skillId: "skills:stale",
+          normalizedSlugFirstToken: "database",
+          normalizedDisplayNameFirstToken: "デ",
+        },
+      ],
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const get = vi.fn().mockResolvedValue({
+      _id: "skills:stale",
+      slug: "database",
+      displayName: "データベース管理",
+    });
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillSearchDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get, patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      {},
+    );
+
+    expect(result.dryRun).toBe(true);
+    expect(result.patched).toBe(1);
+    expect(result.confirmRequired).toBe(SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM);
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+
+  it("rejects an apply that omits the confirmation token", async () => {
+    const paginate = vi.fn();
+    const query = vi.fn().mockReturnValue({ paginate });
+    const patch = vi.fn();
+    const runAfter = vi.fn();
+    const ctx = {
+      db: { query, get: vi.fn(), patch, normalizeId: vi.fn() },
+      scheduler: { runAfter },
+    } as never;
+    const handler = (
+      backfillSkillSearchDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler;
+
+    await expect(handler(ctx, { dryRun: false })).rejects.toThrow(
+      `Pass confirm="${SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM}" to apply.`,
+    );
+    await expect(handler(ctx, { dryRun: false, confirm: "wrong-token" })).rejects.toThrow(
+      `Pass confirm="${SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM}" to apply.`,
+    );
+    expect(paginate).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+
+  it("spaces the next batch by the requested delay and clamps it", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "skillSearchDigest:stale",
+          skillId: "skills:stale",
+          normalizedSlugFirstToken: "database",
+          normalizedDisplayNameFirstToken: "デ",
+        },
+      ],
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const get = vi.fn().mockResolvedValue({
+      _id: "skills:stale",
+      slug: "database",
+      displayName: "データベース管理",
+    });
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+    const handler = (
+      backfillSkillSearchDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler;
+    const ctx = {
+      db: { query, get, patch, normalizeId: vi.fn() },
+      scheduler: { runAfter },
+    } as never;
+
+    await handler(ctx, {
+      delayMs: 2_000,
+      dryRun: false,
+      confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+    });
+    expect(runAfter).toHaveBeenLastCalledWith(
+      2_000,
+      internal.maintenance.backfillSkillSearchDigestFirstTokensInternal,
+      {
+        cursor: "next-page",
+        batchSize: undefined,
+        delayMs: 2_000,
+        dryRun: false,
+        confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      },
+    );
+
+    await handler(ctx, {
+      delayMs: 600_000,
+      dryRun: false,
+      confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+    });
+    expect(runAfter).toHaveBeenLastCalledWith(
+      60_000,
+      internal.maintenance.backfillSkillSearchDigestFirstTokensInternal,
+      {
+        cursor: "next-page",
+        batchSize: undefined,
+        delayMs: 600_000,
+        dryRun: false,
+        confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      },
+    );
+  });
+});
+
+describe("backfillSkillsShMirrorDigestFirstTokensInternal", () => {
+  const mirrorPage = () => [
+    {
+      _id: "skillsShMirrorDigests:stale",
+      slug: "database",
+      displayName: "データベース管理",
+      normalizedSlugFirstToken: "database",
+      normalizedDisplayNameFirstToken: "デ",
+    },
+    {
+      _id: "skillsShMirrorDigests:fresh",
+      slug: "deploy",
+      displayName: "Deploy helper",
+      normalizedSlugFirstToken: "deploy",
+      normalizedDisplayNameFirstToken: "deploy",
+    },
+  ];
+
+  it("repairs mirrored rows whose stored first tokens predate the tokenizer", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: mirrorPage(),
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillsShMirrorDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get: vi.fn(), patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      {
+        cursor: "start",
+        batchSize: 25,
+        dryRun: false,
+        confirm: SKILLS_SH_MIRROR_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      },
+    );
+
+    expect(result).toEqual({
+      scanned: 2,
+      patched: 1,
+      cursor: "next-page",
+      isDone: false,
+      dryRun: false,
+      confirmRequired: undefined,
+    });
+    expect(query).toHaveBeenCalledWith("skillsShMirrorDigests");
+    expect(paginate).toHaveBeenCalledWith({ cursor: "start", numItems: 25 });
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith("skillsShMirrorDigests:stale", {
+      normalizedSlugFirstToken: "database",
+      normalizedDisplayNameFirstToken: "データベース",
+    });
+    expect(runAfter).toHaveBeenCalledWith(
+      500,
+      internal.maintenance.backfillSkillsShMirrorDigestFirstTokensInternal,
+      {
+        cursor: "next-page",
+        batchSize: 25,
+        delayMs: undefined,
+        dryRun: false,
+        confirm: SKILLS_SH_MIRROR_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      },
+    );
+  });
+
+  it("previews without writing or scheduling when arguments are omitted", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: mirrorPage(),
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillsShMirrorDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get: vi.fn(), patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      {},
+    );
+
+    expect(result.dryRun).toBe(true);
+    expect(result.patched).toBe(1);
+    expect(result.confirmRequired).toBe(SKILLS_SH_MIRROR_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM);
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+
+  it("rejects an apply that omits the confirmation token", async () => {
+    const paginate = vi.fn();
+    const query = vi.fn().mockReturnValue({ paginate });
+    const patch = vi.fn();
+    const runAfter = vi.fn();
+    const ctx = {
+      db: { query, get: vi.fn(), patch, normalizeId: vi.fn() },
+      scheduler: { runAfter },
+    } as never;
+    const handler = (
+      backfillSkillsShMirrorDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler;
+
+    await expect(handler(ctx, { dryRun: false })).rejects.toThrow(
+      `Pass confirm="${SKILLS_SH_MIRROR_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM}" to apply.`,
+    );
+    await expect(
+      handler(ctx, {
+        dryRun: false,
+        // The native token must not unlock the mirror path.
+        confirm: SKILL_SEARCH_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM,
+      }),
+    ).rejects.toThrow(
+      `Pass confirm="${SKILLS_SH_MIRROR_DIGEST_FIRST_TOKEN_BACKFILL_CONFIRM}" to apply.`,
+    );
+    expect(paginate).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+
+  it("reports would-be patches without writing or scheduling in dry run mode", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: mirrorPage(),
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillsShMirrorDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get: vi.fn(), patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      { dryRun: true },
+    );
+
+    expect(result.patched).toBe(1);
+    expect(result.dryRun).toBe(true);
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+});
+
+describe("backfillSkillSearchDigestFirstTokensInternal dry run", () => {
+  it("reports would-be patches without writing or scheduling in dry run mode", async () => {
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "skillSearchDigest:stale",
+          skillId: "skills:stale",
+          normalizedSlugFirstToken: "database",
+          normalizedDisplayNameFirstToken: "デ",
+        },
+      ],
+      continueCursor: "next-page",
+      isDone: false,
+    });
+    const query = vi.fn().mockReturnValue({ paginate });
+    const get = vi.fn().mockResolvedValue({
+      _id: "skills:stale",
+      slug: "database",
+      displayName: "データベース管理",
+    });
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await (
+      backfillSkillSearchDigestFirstTokensInternal as unknown as { _handler: Function }
+    )._handler(
+      {
+        db: { query, get, patch, normalizeId: vi.fn() },
+        scheduler: { runAfter },
+      } as never,
+      { dryRun: true },
+    );
+
+    expect(result.patched).toBe(1);
+    expect(result.dryRun).toBe(true);
+    expect(patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
   });
 });

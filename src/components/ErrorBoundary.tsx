@@ -1,11 +1,13 @@
 import { AlertTriangle } from "lucide-react";
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
+import { emitAnalytics } from "../lib/analyticsEvents";
 import { Button } from "./ui/button";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
   fallback?: ReactNode;
+  onRetry?: () => Promise<void>;
   /** When this value changes the boundary resets, clearing any caught error. */
   resetKey?: string;
 }
@@ -38,6 +40,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    emitAnalytics("client_error", { error_type: "render", error_code: "render_failed" });
     console.error("ErrorBoundary caught:", error, errorInfo);
   }
 
@@ -49,7 +52,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return (
         <ErrorFallback
           error={this.state.error}
-          onRetry={() => this.setState({ hasError: false, error: null })}
+          onRetry={async () => {
+            await this.props.onRetry?.();
+            this.setState({ hasError: false, error: null });
+          }}
         />
       );
     }
@@ -61,7 +67,7 @@ function extractErrorMessage(error: unknown): string {
   if (!error) return "An unexpected error occurred. Please try again.";
   if (error instanceof Error && error.message.trim()) return error.message.trim();
   // Handle plain objects like { error: "message" } from API responses
-  if (typeof error === "object" && error !== null) {
+  if (typeof error === "object") {
     const record = error as Record<string, unknown>;
     if (typeof record.error === "string" && record.error.trim()) return record.error.trim();
     if (typeof record.message === "string" && record.message.trim()) return record.message.trim();
@@ -73,7 +79,7 @@ function extractErrorMessage(error: unknown): string {
 function ErrorFallback({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   return (
     <div className="flex flex-col items-center justify-center gap-4 rounded-[var(--radius-md)] border border-[color:var(--line)] bg-[color:var(--surface)] p-10 text-center">
-      <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[rgba(255,107,74,0.12)]">
+      <div className="flex h-12 w-12 items-center justify-center rounded-[var(--oc-radius-inset)] bg-[color:var(--oc-surface-accent-soft)]">
         <AlertTriangle className="h-6 w-6 text-[color:var(--accent)]" />
       </div>
       <div className="flex flex-col gap-1">

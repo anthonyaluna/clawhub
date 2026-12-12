@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
-import type { MutationCtx } from "./_generated/server";
+import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { internalMutation, internalQuery } from "./functions";
 import {
   assertCanManageOwnedResource,
@@ -20,8 +20,8 @@ function isExpired(transfer: TransferDoc, now: number) {
   return transfer.expiresAt < now;
 }
 
-async function requireActiveUserById(ctx: unknown, userId: Id<"users">) {
-  const db = (ctx as { db: { get: (id: Id<"users">) => Promise<Doc<"users"> | null> } }).db;
+async function requireActiveUserById(ctx: Pick<QueryCtx, "db">, userId: Id<"users">) {
+  const db = ctx.db;
   const user = await db.get(userId);
   if (!user || user.deletedAt || user.deactivatedAt) throw new Error("Unauthorized");
   return user;
@@ -32,6 +32,7 @@ async function assertCanRequestSkillTransfer(
   actor: Doc<"users">,
   skill: Doc<"skills">,
 ) {
+  // Organization ownership follows current roles, not the original publisher.
   await assertCanManageOwnedResource(ctx, {
     actor,
     ownerUserId: skill.ownerUserId,
@@ -41,27 +42,76 @@ async function assertCanRequestSkillTransfer(
   });
 }
 
-async function getActivePendingTransferForSkill(ctx: unknown, skillId: Id<"skills">, now: number) {
-  const db = (
-    ctx as {
-      db: {
-        patch: (id: Id<"skillOwnershipTransfers">, value: Partial<TransferDoc>) => Promise<unknown>;
-        query: (table: "skillOwnershipTransfers") => {
-          withIndex: (
-            indexName: "by_skill_status",
-            cb: (q: {
-              eq: (
-                field: "skillId",
-                value: Id<"skills">,
-              ) => {
-                eq: (field: "status", value: "pending") => unknown;
-              };
-            }) => unknown,
-          ) => { collect: () => Promise<TransferDoc[]> };
-        };
-      };
+async function findTransferDestinationSlugConflict(
+  ctx: MutationCtx,
+  params: {
+    skill: Doc<"skills">;
+    aliases: Doc<"skillSlugAliases">[];
+    destinationUserId: Id<"users">;
+    destinationPublisher: Doc<"publishers">;
+  },
+) {
+  const slugs = new Set([params.skill.slug, ...params.aliases.map((alias) => alias.slug)]);
+
+  for (const slug of slugs) {
+    const [publisherSkills, legacySkills, publisherAliases, legacyAliases] = await Promise.all([
+      ctx.db
+        .query("skills")
+        .withIndex("by_owner_publisher_slug", (q) =>
+          q.eq("ownerPublisherId", params.destinationPublisher._id).eq("slug", slug),
+        )
+        .collect(),
+      ctx.db
+        .query("skills")
+        .withIndex("by_owner_slug", (q) =>
+          q.eq("ownerUserId", params.destinationUserId).eq("slug", slug),
+        )
+        .collect(),
+      ctx.db
+        .query("skillSlugAliases")
+        .withIndex("by_owner_publisher_slug", (q) =>
+          q.eq("ownerPublisherId", params.destinationPublisher._id).eq("slug", slug),
+        )
+        .collect(),
+      ctx.db
+        .query("skillSlugAliases")
+        .withIndex("by_owner_slug", (q) =>
+          q.eq("ownerUserId", params.destinationUserId).eq("slug", slug),
+        )
+        .collect(),
+    ]);
+
+    const conflictingSkill = [...publisherSkills, ...legacySkills].find(
+      (candidate) =>
+        candidate._id !== params.skill._id &&
+        !candidate.softDeletedAt &&
+        (!candidate.ownerPublisherId ||
+          candidate.ownerPublisherId === params.destinationPublisher._id),
+    );
+    if (conflictingSkill) {
+      return `Destination owner @${params.destinationPublisher.handle} already has skill "${slug}". Rename or merge it before accepting this transfer.`;
     }
-  ).db;
+
+    const conflictingAlias = [...publisherAliases, ...legacyAliases].find(
+      (candidate) =>
+        candidate.skillId !== params.skill._id &&
+        (!candidate.ownerPublisherId ||
+          candidate.ownerPublisherId === params.destinationPublisher._id),
+    );
+    if (conflictingAlias) {
+      return `Destination owner @${params.destinationPublisher.handle} already has a redirect for skill "${slug}". Rename or merge it before accepting this transfer.`;
+    }
+  }
+
+  return null;
+}
+
+async function getActivePendingTransferForSkill(
+  ctx: Pick<MutationCtx, "db">,
+  skillId: Id<"skills">,
+  now: number,
+) {
+  const db = ctx.db;
 
   const transfers = await db
     .query("skillOwnershipTransfers")
@@ -80,7 +130,7 @@ async function getActivePendingTransferForSkill(ctx: unknown, skillId: Id<"skill
 }
 
 async function validatePendingTransferForActor(
-  ctx: unknown,
+  ctx: Pick<MutationCtx, "db">,
   params: {
     transferId: Id<"skillOwnershipTransfers">;
     actorUserId: Id<"users">;
@@ -88,14 +138,7 @@ async function validatePendingTransferForActor(
     now: number;
   },
 ) {
-  const db = (
-    ctx as {
-      db: {
-        get: (id: Id<"skillOwnershipTransfers">) => Promise<TransferDoc | null>;
-        patch: (id: Id<"skillOwnershipTransfers">, value: Partial<TransferDoc>) => Promise<unknown>;
-      };
-    }
-  ).db;
+  const db = ctx.db;
 
   const transfer = await db.get(params.transferId);
   if (!transfer) throw new Error("Transfer not found");
@@ -197,6 +240,7 @@ export const acceptTransferInternal = internalMutation({
     if (!requester || requester.deletedAt || requester.deactivatedAt) {
       return await cancelTransfer("Transfer is no longer valid");
     }
+    // Membership may have changed since the transfer was requested.
     try {
       await assertCanRequestSkillTransfer(ctx, requester, skill);
     } catch {
@@ -208,16 +252,27 @@ export const acceptTransferInternal = internalMutation({
     });
     if (!newPublisher) throw new Error("Failed to resolve publisher for new owner");
 
+    const aliases = await ctx.db
+      .query("skillSlugAliases")
+      .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
+      .collect();
+    const destinationConflict = await findTransferDestinationSlugConflict(ctx, {
+      skill,
+      aliases,
+      destinationUserId: args.actorUserId,
+      destinationPublisher: newPublisher,
+    });
+    if (destinationConflict) {
+      // Keep the request pending so the owners can resolve the namespace collision and retry.
+      return { ok: false as const, error: destinationConflict };
+    }
+
     await ctx.db.patch(skill._id, {
       ownerUserId: args.actorUserId,
       ownerPublisherId: newPublisher._id,
       updatedAt: now,
     });
 
-    const aliases = await ctx.db
-      .query("skillSlugAliases")
-      .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-      .collect();
     for (const alias of aliases) {
       await ctx.db.patch(alias._id, {
         ownerUserId: args.actorUserId,

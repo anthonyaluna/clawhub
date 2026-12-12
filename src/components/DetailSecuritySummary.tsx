@@ -1,73 +1,65 @@
 import { Info } from "lucide-react";
-import { aggregateAuditVerdict, SECURITY_AUDIT_SUBTEXT } from "./securityAuditModel";
-import { getScanStatusInfo, type LlmAnalysis, type VtAnalysis } from "./SkillSecurityScanResults";
+import "./detail-security-summary.css";
+import { useId } from "react";
+import {
+  aggregateAuditVerdict,
+  SECURITY_AUDIT_SUBTEXT,
+  getScanStatusInfo,
+  auditVerdictMeterLevel,
+  type LlmAnalysis,
+} from "./securityAuditModel";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
 
 type DetailSecuritySummaryProps = {
   auditHref: string;
-  vtAnalysis?: VtAnalysis | null;
   llmAnalysis?: LlmAnalysis | null;
   githubScanStatus?: string | null;
-  suppressScanResults?: boolean;
+  description?: string;
 };
-
-function auditVerdictMeterLevel(status: string) {
-  switch (status.toLowerCase()) {
-    case "malicious":
-      return 1;
-    case "warn":
-    case "warning":
-    case "suspicious":
-      return 2;
-    case "review":
-      return 3;
-    case "benign":
-    case "clean":
-    case "cleared":
-      return 4;
-    default:
-      return 0;
-  }
-}
 
 export function DetailSecuritySummary({
   auditHref,
-  vtAnalysis,
   llmAnalysis,
   githubScanStatus,
-  suppressScanResults = false,
+  description,
 }: DetailSecuritySummaryProps) {
-  const hasVersionScanResult = Boolean(vtAnalysis || llmAnalysis);
-  const auditVerdict = hasVersionScanResult
-    ? aggregateAuditVerdict({
-        vtAnalysis,
-        llmAnalysis,
-        suppressScanResults,
-      })
+  const descriptionId = useId();
+  const auditVerdict = llmAnalysis
+    ? aggregateAuditVerdict({ llmAnalysis })
     : (githubScanStatus ?? "pending");
   const auditVerdictInfo = getScanStatusInfo(auditVerdict);
   const meterLevel = auditVerdictMeterLevel(auditVerdict);
+  const label = meterLevel === 3 ? "Clean" : auditVerdictInfo.label;
   return (
-    <a href={auditHref} className="security-audit-sidebar-value" aria-label="View Security Audit">
-      <div className="security-audit-sidebar-value-row">
+    <span className="detail-audit" title={description}>
+      <a
+        href={auditHref}
+        className="detail-audit__link"
+        aria-label={`View Security Audit: ${label}`}
+        aria-describedby={description ? descriptionId : undefined}
+      >
         <span className="security-audit-sidebar-verdict" data-status={auditVerdict}>
-          {auditVerdictInfo.label}
+          {label}
         </span>
-        <div className="security-audit-meter" data-level={meterLevel} aria-hidden="true">
+        <span className="security-audit-meter" data-level={meterLevel} aria-hidden="true">
           <span />
           <span />
           <span />
-          <span />
-        </div>
-      </div>
-    </a>
+        </span>
+      </a>
+      {description ? (
+        <span id={descriptionId} className="sr-only">
+          {description}
+        </span>
+      ) : null}
+    </span>
   );
 }
 
-export function DetailSecuritySummaryLabel() {
+export function DetailSecuritySummaryLabel({ label = "Security audit" }: { label?: string }) {
   return (
     <span className="security-audit-sidebar-label">
-      <span>Security audit</span>
+      <span>{label}</span>
       <TooltipProvider delayDuration={400}>
         <Tooltip>
           <TooltipTrigger asChild>

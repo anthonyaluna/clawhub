@@ -1,3 +1,4 @@
+/* @vitest-environment node */
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_PUBLIC_CORPUS_FIXTURE,
@@ -12,7 +13,6 @@ const skillRow: PublicCorpusRow = {
   displayName: "Demo Skill",
   version: "1.0.0",
   skillMd: "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo Skill",
-  capabilityTags: ["automation"],
   createdAt: 1770000000000,
 };
 
@@ -22,10 +22,8 @@ const pluginRow: PublicCorpusRow = {
   displayName: "Demo Plugin",
   version: "1.0.0",
   readme: "# Demo Plugin\n\nRuntime plugin for local fixture testing.",
-  capabilityTags: ["executes-code"],
   family: "code-plugin",
   channel: "community",
-  executesCode: true,
   createdAt: 1770000000000,
 };
 
@@ -45,7 +43,7 @@ describe("public corpus fixture validation", () => {
       ...skillRow,
       ownerHandle: "real-user",
       sourceDocId: "skillVersions:abc123",
-    } as PublicCorpusRow;
+    } as unknown as PublicCorpusRow;
 
     const result = validateCorpusRows([row]);
 
@@ -60,6 +58,30 @@ describe("public corpus fixture validation", () => {
     expect(result.ok).toBe(false);
     expect(result.findings).toContainEqual(
       expect.objectContaining({ reason: "duplicate_slug", value: "skill:demo-skill" }),
+    );
+  });
+
+  it("rejects invalid plugin categories and topics", () => {
+    const result = validateCorpusRows([
+      {
+        ...pluginRow,
+        categories: ["not-a-category"],
+        topics: ["Official"],
+      },
+    ]);
+
+    expect(result.ok).toBe(false);
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({
+        reason: "invalid_catalog_metadata",
+        field: "categories",
+      }),
+    );
+    expect(result.findings).toContainEqual(
+      expect.objectContaining({
+        reason: "invalid_catalog_metadata",
+        field: "topics",
+      }),
     );
   });
 

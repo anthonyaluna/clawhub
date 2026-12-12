@@ -1,15 +1,17 @@
+/* @vitest-environment node */
+
 import { describe, expect, it } from "vitest";
+import { parseClawdisMetadata } from "./skills";
+import { hashSkillFiles } from "./skills/fileHash";
+import { getFrontmatterValue } from "./skills/frontmatterValue";
 import {
   buildEmbeddingText,
   getFrontmatterMetadata,
-  getFrontmatterValue,
-  hashSkillFiles,
   isMacJunkPath,
-  isTextFile,
-  parseClawdisMetadata,
   parseFrontmatter,
+  parseSkillMarkdown,
   sanitizePath,
-} from "./skills";
+} from "./skills/skillMarkdown";
 
 describe("skills utils", () => {
   it("parses frontmatter", () => {
@@ -22,6 +24,34 @@ describe("skills utils", () => {
     expect(parseFrontmatter("nope")).toEqual({});
     expect(parseFrontmatter("---\nname: demo\nBody without end")).toEqual({});
   });
+
+  it.each(["\n", "\r\n", "\r"])("splits real frontmatter with %j line endings", (lineEnding) => {
+    const markdown = ["---", "name: demo", "---", "# Body"].join(lineEnding);
+
+    expect(parseSkillMarkdown(markdown)).toEqual({
+      frontmatter: { name: "demo" },
+      body: "# Body",
+    });
+  });
+
+  it("keeps a leading thematic break when its contents are not YAML frontmatter", () => {
+    const markdown = "---\n\n# Body\n\n---\n\nMore documentation.";
+
+    expect(parseSkillMarkdown(markdown)).toEqual({
+      frontmatter: {},
+      body: markdown,
+    });
+  });
+
+  it.each(["---\nname: [\n---\n# Body", "---\nname: demo\n# Body without a closing delimiter"])(
+    "keeps malformed or unterminated frontmatter as body",
+    (markdown) => {
+      expect(parseSkillMarkdown(markdown)).toEqual({
+        frontmatter: {},
+        body: markdown,
+      });
+    },
+  );
 
   it("strips quotes in frontmatter values", () => {
     const frontmatter = parseFrontmatter(`---\nname: "demo"\ndescription: 'Hello'\n---\nBody`);
@@ -145,14 +175,6 @@ describe("skills utils", () => {
     expect(sanitizePath("")).toBeNull();
   });
 
-  it("detects text files", () => {
-    expect(isTextFile("SKILL.md")).toBe(true);
-    expect(isTextFile("image.png")).toBe(false);
-    expect(isTextFile("note.txt", "text/plain")).toBe(true);
-    expect(isTextFile("data.any", "application/json")).toBe(true);
-    expect(isTextFile("data.json")).toBe(true);
-  });
-
   it("detects mac junk paths", () => {
     expect(isMacJunkPath(".DS_Store")).toBe(true);
     expect(isMacJunkPath("folder/.DS_Store")).toBe(true);
@@ -269,6 +291,48 @@ metadata:
       description: "API key for Claude",
     });
     expect(meta?.envVars?.[1]?.required).toBe(false);
+  });
+
+  it("parses a scalar top-level env declaration as required", () => {
+    const frontmatter = parseFrontmatter(`---
+env: RISKSTATE_API_KEY
+---`);
+    expect(parseClawdisMetadata(frontmatter)?.envVars).toEqual([
+      { name: "RISKSTATE_API_KEY", required: true },
+    ]);
+  });
+
+  it.each(["", "API_KEY OTHER_KEY", "API_KEY=value", "123_KEY", "API-KEY"])(
+    "ignores malformed scalar env declarations: %j",
+    (env) => {
+      expect(parseClawdisMetadata({ env })?.envVars).toBeUndefined();
+    },
+  );
+
+  it("trims scalar env names and preserves canonical metadata precedence", () => {
+    expect(parseClawdisMetadata({ env: " API_KEY " })?.envVars).toEqual([
+      { name: "API_KEY", required: true },
+    ]);
+    expect(
+      parseClawdisMetadata({
+        env: "LEGACY_KEY",
+        metadata: { openclaw: { requires: { env: ["CANONICAL_KEY"] } } },
+      }),
+    ).toEqual({ requires: { env: ["CANONICAL_KEY"] } });
+  });
+
+  it("preserves optional array declarations and does not merge scalar fallback into structured blocks", () => {
+    expect(
+      parseClawdisMetadata({ env: [{ name: "OPTIONAL_KEY", required: false }] })?.envVars,
+    ).toEqual([{ name: "OPTIONAL_KEY", required: false }]);
+    for (const namespace of ["openclaw", "clawdbot", "clawdis"]) {
+      expect(
+        parseClawdisMetadata({
+          env: "LEGACY_KEY",
+          metadata: { [namespace]: { envVars: [{ name: "OPTIONAL_KEY", required: false }] } },
+        })?.envVars,
+      ).toEqual([{ name: "OPTIONAL_KEY", required: false }]);
+    }
   });
 
   it("parses dependencies from clawdis block", () => {

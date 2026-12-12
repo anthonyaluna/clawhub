@@ -1,8 +1,8 @@
 ---
-summary: "Skill folder format, required files, allowed file types, limits."
+summary: "Skill folder format, required files, supporting artifacts, limits."
 read_when:
   - Publishing skills
-  - Debugging publish/sync failures
+  - Debugging publish failures
 ---
 
 # Skill format
@@ -13,13 +13,20 @@ A skill is a folder.
 
 Required:
 
-- `SKILL.md` (or `skill.md`)
+- `SKILL.md` (or `skill.md`; legacy `skills.md` is also accepted)
 
 Optional:
 
-- any supporting _text-based_ files (see “Allowed files”)
-- `.clawhubignore` (ignore patterns for publish/sync, legacy `.clawdhubignore`)
+- any supporting regular files (see “Skill files”)
+- `.clawhubignore` (ignore patterns for publishing, legacy `.clawdhubignore`)
 - `.gitignore` (also honored)
+
+## GitHub import
+
+The web GitHub importer is stricter than local publish/sync. It only discovers
+`SKILL.md` or legacy `skills.md` files in public, non-fork repositories owned by
+the signed-in GitHub account. It does not import private repos, forks,
+archived/disabled repos, or third-party public repos.
 
 Local install metadata (written by the CLI):
 
@@ -34,6 +41,12 @@ Workdir install state (written by the CLI):
 - Markdown with optional YAML frontmatter.
 - The server extracts metadata from frontmatter during publish.
 - `description` is used as the skill summary in the UI/search.
+
+For portable Agent Skills, `name` should match the parent directory and use
+1–64 lowercase letters, numbers, or hyphens. ClawHub keeps the routable slug and
+catalog display name separate, so existing names from other clients remain
+publishable and are not silently rewritten. Catalog lists may shorten long names
+visually without changing the stored name.
 
 ## Frontmatter metadata
 
@@ -69,6 +82,8 @@ metadata:
 ```
 
 Use `requires.env` for environment variables that must be present before the skill can run. Use `envVars` when you need per-variable metadata, including optional variables with `required: false`.
+
+A top-level scalar such as `env: TODOIST_API_KEY` is also accepted as a single required environment variable when no structured metadata block (`metadata.openclaw`, `metadata.clawdbot`, `metadata.clawdis`, or top-level `clawdis`) is present. Use `metadata.openclaw.requires.env` for new skills and for declaring multiple required variables.
 
 ### Full field reference
 
@@ -155,23 +170,27 @@ metadata:
 ---
 ```
 
-## Allowed files
+## Skill files
 
-Only “text-based” files are accepted by publish.
+Publish accepts all regular files in the skill folder, regardless of extension. Ignore files,
+hidden paths, symlinks, macOS metadata, and server-side size limits still apply.
 
-- Extension allowlist is in `packages/schema/src/textFiles.ts` (`TEXT_FILE_EXTENSIONS`).
-- Script files are still scanned after upload; PowerShell `.ps1`, `.psm1`, and `.psd1` files are accepted as text.
-- Content types starting with `text/` are treated as text; plus a small allowlist (JSON/YAML/TOML/JS/TS/Markdown/SVG).
+- Bounded files that contain valid UTF-8 can be previewed as escaped plain text and are included
+  in bounded text analysis.
+- Other files keep their exact bytes and are available to download.
+- Security scanners receive the complete stored artifact; text detection is a rendering and
+  analysis concern, not an upload allowlist.
 
 Limits (server-side):
 
 - Total bundle size: 50MB.
-- Embedding text includes `SKILL.md` + up to ~40 non-`.md` files (best-effort cap).
+- Embedding text includes `SKILL.md` + up to ~40 bounded UTF-8 files (best-effort cap).
 
 ## Slugs
 
 - Derived from folder name by default.
-- Must be lowercase and URL-safe: `^[a-z0-9][a-z0-9-]*$`.
+- Package scopes must match the ClawHub publisher handle exactly. Publisher handles can use lowercase letters, numbers, hyphens, dots, and underscores; they must start and end with a lowercase letter or number.
+- Package slugs must be lowercase and npm-safe, for example `@example.tools/demo-plugin` or `demo-plugin`.
 
 ## Versioning + tags
 

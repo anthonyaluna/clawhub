@@ -5,8 +5,6 @@ export type ArtifactDisplayStatus = {
   variant: "default" | "pending" | "warning" | "destructive" | "success";
 };
 
-type ArtifactScanSignalStatus = "clean" | "suspicious" | "malicious" | null;
-
 type SkillArtifactStatusInput = {
   moderationStatus?: string;
   moderationReason?: string;
@@ -16,9 +14,7 @@ type SkillArtifactStatusInput = {
   pendingReview?: boolean;
   qualityDecision?: "pass" | "quarantine" | "reject";
   latestVersion?: {
-    vtStatus: string | null;
     llmStatus: string | null;
-    staticScanStatus: ArtifactScanSignalStatus;
   } | null;
 };
 
@@ -26,9 +22,7 @@ type PackageArtifactStatusInput = {
   scanStatus?: "clean" | "suspicious" | "malicious" | "pending" | "not-run";
   pendingReview?: boolean;
   latestRelease?: {
-    vtStatus: string | null;
     llmStatus: string | null;
-    staticScanStatus: ArtifactScanSignalStatus;
   } | null;
 };
 
@@ -123,16 +117,16 @@ export function skillArtifactStatus(skill: SkillArtifactStatusInput): ArtifactDi
 }
 
 export function packageArtifactStatus(pkg: PackageArtifactStatusInput): ArtifactDisplayStatus {
-  const releaseStatuses = new Set([pkg.latestRelease?.llmStatus]);
+  const scanStatus = pkg.scanStatus ?? pkg.latestRelease?.llmStatus;
 
-  if (pkg.scanStatus === "malicious" || releaseStatuses.has("malicious")) {
+  if (scanStatus === "malicious") {
     return {
       label: "Blocked",
       description: "Security checks found malicious content.",
       variant: "destructive",
     };
   }
-  if (pkg.scanStatus === "suspicious" || releaseStatuses.has("suspicious")) {
+  if (scanStatus === "suspicious") {
     return {
       label: "Review",
       description:
@@ -140,14 +134,14 @@ export function packageArtifactStatus(pkg: PackageArtifactStatusInput): Artifact
       variant: "warning",
     };
   }
-  if (pkg.scanStatus === "pending" || pkg.pendingReview) {
+  if (scanStatus === "pending" || pkg.pendingReview) {
     return {
       label: "Pending checks",
       description: "Security verification is still running.",
       variant: "pending",
     };
   }
-  if (pkg.scanStatus === "clean") {
+  if (scanStatus === "clean") {
     return {
       label: "Visible",
       description: "Available on public catalog surfaces.",

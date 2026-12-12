@@ -1,31 +1,32 @@
 import {
   ApiCliSkillDeleteResponseSchema,
-  ApiCliTelemetrySyncResponseSchema,
+  ApiCliTelemetryInstallResponseSchema,
+  CliTelemetryInstallRequestSchema,
   CliPublishRequestSchema,
   CliSkillDeleteRequestSchema,
-  CliTelemetrySyncRequestSchema,
   parseArk,
 } from "clawhub-schema";
+import { ConvexError } from "convex/values";
 import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import type { ActionCtx } from "./_generated/server";
+import { assertFullDeviceScope } from "./cliDeviceAuth";
 import { httpAction } from "./functions";
+import {
+  ambiguousSkillSlugMessage,
+  json,
+  text,
+  toOptionalNumber,
+  transientConvexErrorResponse,
+} from "./httpApiV1/shared";
 import { requireApiTokenUser, requirePackagePublishAuth } from "./lib/apiTokenAuth";
-import { corsHeaders, mergeHeaders } from "./lib/httpHeaders";
+import { serializeCanonicalSkillSearchResults } from "./lib/canonicalSkillSearchResponse";
 import { applyRateLimit } from "./lib/httpRateLimit";
 import { parseBooleanQueryParam, resolveBooleanQueryParam } from "./lib/httpUtils";
 import { publishVersionForUser } from "./skills";
 
-type SearchSkillEntry = {
-  score: number;
-  skill: {
-    slug?: string;
-    displayName?: string;
-    summary?: string | null;
-    updatedAt?: number;
-  } | null;
-  version: { version?: string } | null;
-};
+const LEGACY_TELEMETRY_BATCH_SIZE = 100;
+const MAX_LEGACY_TELEMETRY_SKILLS = 5_000;
 
 type GetBySlugResult = {
   skill: {
@@ -40,6 +41,13 @@ type GetBySlugResult = {
   } | null;
   latestVersion: { version: string; createdAt: number; changelog: string } | null;
   owner: { handle?: string; displayName?: string; image?: string } | null;
+  ambiguous?: boolean;
+} | null;
+
+type ResolveVersionResult = {
+  match: { version: string } | null;
+  latestVersion: { version: string } | null;
+  ambiguous?: boolean;
 } | null;
 
 async function searchSkillsHandler(ctx: ActionCtx, request: Request) {
@@ -61,18 +69,9 @@ async function searchSkillsHandler(ctx: ActionCtx, request: Request) {
     limit,
     highlightedOnly: highlightedOnly || undefined,
     nonSuspiciousOnly: nonSuspiciousOnly || undefined,
-  })) as SearchSkillEntry[];
+  })) as unknown[];
 
-  return json({
-    results: results.map((result) => ({
-      score: result.score,
-      slug: result.skill?.slug,
-      displayName: result.skill?.displayName,
-      summary: result.skill?.summary ?? null,
-      version: result.version?.version ?? null,
-      updatedAt: result.skill?.updatedAt,
-    })),
-  });
+  return json({ results: serializeCanonicalSkillSearchResults(results) });
 }
 
 export const searchSkillsHttp = httpAction(searchSkillsHandler);
@@ -80,10 +79,27 @@ export const searchSkillsHttp = httpAction(searchSkillsHandler);
 async function getSkillHandler(ctx: ActionCtx, request: Request) {
   const url = new URL(request.url);
   const slug = url.searchParams.get("slug")?.trim().toLowerCase();
+  const ownerHandle =
+    (url.searchParams.get("ownerHandle") ?? url.searchParams.get("owner"))
+      ?.trim()
+      .replace(/^@+/, "") || undefined;
   if (!slug) return text("Missing slug", 400);
 
-  const result = (await ctx.runQuery(api.skills.getBySlug, { slug })) as GetBySlugResult;
-  if (!result?.skill) return text("Skill not found", 404);
+  const result = (await ctx.runQuery(api.skills.getBySlug, {
+    slug,
+    ...(ownerHandle ? { ownerHandle } : {}),
+  })) as GetBySlugResult;
+  if (!result?.skill) {
+    return result?.ambiguous
+      ? text(
+          ambiguousSkillSlugMessage(
+            slug,
+            `/api/skill?slug=${encodeURIComponent(slug)}&ownerHandle=<owner>`,
+          ),
+          409,
+        )
+      : text("Skill not found", 404);
+  }
 
   return json({
     skill: {
@@ -117,12 +133,29 @@ export const getSkillHttp = httpAction(getSkillHandler);
 async function resolveSkillVersionHandler(ctx: ActionCtx, request: Request) {
   const url = new URL(request.url);
   const slug = url.searchParams.get("slug")?.trim().toLowerCase();
+  const ownerHandle =
+    (url.searchParams.get("ownerHandle") ?? url.searchParams.get("owner"))
+      ?.trim()
+      .replace(/^@+/, "") || undefined;
   const hash = url.searchParams.get("hash")?.trim().toLowerCase();
   if (!slug || !hash) return text("Missing slug or hash", 400);
   if (!/^[a-f0-9]{64}$/.test(hash)) return text("Invalid hash", 400);
 
-  const resolved = await ctx.runQuery(api.skills.resolveVersionByHash, { slug, hash });
+  const resolved = (await ctx.runQuery(api.skills.resolveVersionByHash, {
+    slug,
+    hash,
+    ...(ownerHandle ? { ownerHandle } : {}),
+  })) as ResolveVersionResult;
   if (!resolved) return text("Skill not found", 404);
+  if (resolved.ambiguous) {
+    return text(
+      ambiguousSkillSlugMessage(
+        slug,
+        `/api/skill/resolve?slug=${encodeURIComponent(slug)}&ownerHandle=<owner>&hash=${hash}`,
+      ),
+      409,
+    );
+  }
 
   return json({ slug, match: resolved.match, latestVersion: resolved.latestVersion });
 }
@@ -140,7 +173,7 @@ async function cliWhoamiHandler(ctx: ActionCtx, request: Request) {
       },
     });
   } catch (error) {
-    return text(formatAuthFailure(error), 401);
+    return transientConvexErrorResponse(error) ?? text(formatAuthFailure(error), 401);
   }
 }
 
@@ -159,6 +192,9 @@ async function cliUploadUrlHandler(ctx: ActionCtx, request: Request) {
           });
     return json(upload);
   } catch (error) {
+    // A platform failure while minting the ticket is not an auth failure.
+    const transient = transientConvexErrorResponse(error);
+    if (transient) return transient;
     return text(formatAuthFailure(error), 401);
   }
 }
@@ -166,6 +202,9 @@ async function cliUploadUrlHandler(ctx: ActionCtx, request: Request) {
 export const cliUploadUrlHttp = httpAction(cliUploadUrlHandler);
 
 async function cliPublishHandler(ctx: ActionCtx, request: Request) {
+  // Once files persist, a failed publish discards them, so resending the same
+  // storage IDs can never succeed.
+  let filesPersisted = false;
   let body: unknown;
   try {
     body = await request.json();
@@ -179,9 +218,37 @@ async function cliPublishHandler(ctx: ActionCtx, request: Request) {
     if (!hasAcceptedLegacyLicenseTerms(args.acceptLicenseTerms)) {
       return text("MIT-0 license terms must be accepted to publish skills", 400);
     }
-    const result = await publishVersionForUser(ctx, userId, args);
+    const { ownerHandle, sourceOwnerHandle, migrateOwner, ...publishPayload } = args;
+    const target = ownerHandle
+      ? ((await ctx.runMutation(internal.publishers.resolvePublishTargetForUserInternal, {
+          actorUserId: userId,
+          ownerHandle,
+          minimumRole: "publisher",
+        })) as { publisherId: Id<"publishers"> })
+      : null;
+    const source =
+      target && migrateOwner === true && sourceOwnerHandle && sourceOwnerHandle !== ownerHandle
+        ? ((await ctx.runMutation(internal.publishers.resolvePublishTargetForUserInternal, {
+            actorUserId: userId,
+            ownerHandle: sourceOwnerHandle,
+            minimumRole: "publisher",
+          })) as { publisherId: Id<"publishers"> })
+        : null;
+    const shouldMigrateOwner = Boolean(target && source);
+    const result = await publishVersionForUser(ctx, userId, publishPayload, {
+      ...(target ? { ownerPublisherId: target.publisherId } : {}),
+      ...(source ? { sourceOwnerPublisherId: source.publisherId } : {}),
+      ...(shouldMigrateOwner ? { migrateOwner: true } : {}),
+      onFilesPersisted: () => {
+        filesPersisted = true;
+      },
+    });
     return json({ ok: true, ...result });
   } catch (error) {
+    const transient = transientConvexErrorResponse(error, undefined, {
+      restartRequired: filesPersisted,
+    });
+    if (transient) return transient;
     const message = error instanceof Error ? error.message : "Publish failed";
     if (message.toLowerCase().includes("unauthorized")) return text(formatAuthFailure(error), 401);
     return text(message, 400);
@@ -204,6 +271,17 @@ async function cliSkillDeleteHandler(ctx: ActionCtx, request: Request, deleted: 
 
   try {
     const { userId } = await requireApiTokenUser(ctx, request);
+    if (
+      body !== null &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      Object.prototype.hasOwnProperty.call(body, "version")
+    ) {
+      return text(
+        "Legacy skill delete does not support versions; use the version-scoped v1 endpoint.",
+        400,
+      );
+    }
     const args = parseArk(CliSkillDeleteRequestSchema, body, "Delete payload");
     await ctx.runMutation(internal.skills.setSkillSoftDeletedInternal, {
       userId,
@@ -237,19 +315,51 @@ async function cliTelemetryInstallHandler(ctx: ActionCtx, request: Request) {
 
   try {
     const { userId } = await requireApiTokenUser(ctx, request);
-    const args = parseArk(CliTelemetrySyncRequestSchema, body, "Telemetry payload");
-    await ctx.runMutation(internal.telemetry.reportCliSyncInternal, {
-      userId,
-      roots: args.roots.map((root) => ({
-        rootId: root.rootId,
-        label: root.label,
-        skills: root.skills.map((skill) => ({
-          slug: skill.slug,
-          version: skill.version ?? undefined,
-        })),
-      })),
-    });
-    const ok = parseArk(ApiCliTelemetrySyncResponseSchema, { ok: true }, "Telemetry response");
+    const args = parseArk(CliTelemetryInstallRequestSchema, body, "Install telemetry payload");
+    if ("roots" in args) {
+      const skillCount = args.roots.reduce((total, root) => total + root.skills.length, 0);
+      if (skillCount > MAX_LEGACY_TELEMETRY_SKILLS) {
+        throw new Error(
+          `Legacy install telemetry supports at most ${MAX_LEGACY_TELEMETRY_SKILLS} skills`,
+        );
+      }
+      // Legacy snapshots are presence-only so stale or partial reports cannot deactivate installs.
+      for (const root of args.roots) {
+        for (let offset = 0; offset < root.skills.length; offset += LEGACY_TELEMETRY_BATCH_SIZE) {
+          await ctx.runMutation(internal.telemetry.reportCliLegacyInstallBatchInternal, {
+            userId,
+            skills: root.skills
+              .slice(offset, offset + LEGACY_TELEMETRY_BATCH_SIZE)
+              .map((skill) => ({
+                slug: skill.slug,
+                version: skill.version ?? undefined,
+              })),
+          });
+        }
+      }
+    } else if (args.event === "plugin_install") {
+      await ctx.runMutation(internal.telemetry.reportCliPluginInstallInternal, {
+        userId,
+        packageName: args.packageName,
+        version: args.version,
+      });
+    } else {
+      await ctx.runMutation(internal.telemetry.reportCliInstallInternal, {
+        userId,
+        slug: args.slug,
+        ownerHandle: args.ownerHandle,
+        sourceRef: args.sourceRef,
+        sourceKind: args.sourceKind,
+        sourceRepository: args.sourceRepository,
+        sourcePath: args.sourcePath,
+        sourceUrl: args.sourceUrl,
+        canonicalRef: args.canonicalRef,
+        clawhubScan: args.clawhubScan,
+        trustLabel: args.trustLabel,
+        version: args.version,
+      });
+    }
+    const ok = parseArk(ApiCliTelemetryInstallResponseSchema, { ok: true }, "Telemetry response");
     return json(ok);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Telemetry failed";
@@ -258,9 +368,7 @@ async function cliTelemetryInstallHandler(ctx: ActionCtx, request: Request) {
   }
 }
 
-const cliTelemetrySyncHandler = cliTelemetryInstallHandler;
 export const cliTelemetryInstallHttp = httpAction(cliTelemetryInstallHandler);
-export const cliTelemetrySyncHttp = httpAction(cliTelemetryInstallHandler);
 
 async function cliDeviceCodeHandler(ctx: ActionCtx, request: Request) {
   if (request.method !== "POST") return text("Method not allowed", 405);
@@ -272,8 +380,17 @@ async function cliDeviceCodeHandler(ctx: ActionCtx, request: Request) {
     label?: unknown;
     site_url?: unknown;
   };
+  const scope = typeof body.scope === "string" ? body.scope : undefined;
+  try {
+    assertFullDeviceScope(scope);
+  } catch (error) {
+    if (error instanceof ConvexError && typeof error.data === "string") {
+      return text(error.data, 400, rate.headers);
+    }
+    throw error;
+  }
   const result = await ctx.runMutation(internal.cliDeviceAuth.createInternal, {
-    scope: typeof body.scope === "string" ? body.scope : undefined,
+    scope,
     label: typeof body.label === "string" ? body.label : undefined,
     siteUrl: typeof body.site_url === "string" ? body.site_url : undefined,
   });
@@ -316,44 +433,10 @@ async function cliDeviceTokenHandler(ctx: ActionCtx, request: Request) {
 
 export const cliDeviceTokenHttp = httpAction(cliDeviceTokenHandler);
 
-function json(value: unknown, status = 200, headers?: HeadersInit) {
-  return new Response(JSON.stringify(value), {
-    status,
-    headers: mergeHeaders(
-      {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-      },
-      headers,
-      corsHeaders(),
-    ),
-  });
-}
-
-function text(value: string, status: number, headers?: HeadersInit) {
-  return new Response(value, {
-    status,
-    headers: mergeHeaders(
-      {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store",
-      },
-      headers,
-      corsHeaders(),
-    ),
-  });
-}
-
 function formatAuthFailure(error: unknown) {
   const message = error instanceof Error ? error.message.trim() : "";
   if (!message || /^unauthorized$/i.test(message)) return "Unauthorized";
   return message.replace(/^ConvexError:\s*/i, "").trim() || "Unauthorized";
-}
-
-function toOptionalNumber(value: string | null) {
-  if (!value) return undefined;
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function parsePublishBody(body: unknown) {
@@ -363,6 +446,9 @@ function parsePublishBody(body: unknown) {
   return {
     slug: parsed.slug,
     displayName: parsed.displayName,
+    ownerHandle: parsed.ownerHandle?.trim().replace(/^@+/, "") || undefined,
+    sourceOwnerHandle: parsed.sourceOwnerHandle?.trim().replace(/^@+/, "") || undefined,
+    migrateOwner: parsed.migrateOwner === true ? true : undefined,
     version: parsed.version,
     changelog: parsed.changelog,
     acceptLicenseTerms: parsed.acceptLicenseTerms,
@@ -371,6 +457,7 @@ function parsePublishBody(body: unknown) {
     forkOf: parsed.forkOf
       ? {
           slug: parsed.forkOf.slug,
+          ownerHandle: parsed.forkOf.ownerHandle?.trim().replace(/^@+/, "") || undefined,
           version: parsed.forkOf.version ?? undefined,
         }
       : undefined,
@@ -395,7 +482,6 @@ export const __handlers = {
   cliPublishHandler,
   cliSkillDeleteHandler,
   cliTelemetryInstallHandler,
-  cliTelemetrySyncHandler,
   cliDeviceCodeHandler,
   cliDeviceTokenHandler,
 };

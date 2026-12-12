@@ -1,13 +1,20 @@
 /* @vitest-environment node */
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 
 vi.mock("./skillStatEvents", () => ({
   insertStatEvent: vi.fn(),
 }));
 
+vi.mock("./lib/skillHourlyStats", () => ({
+  bumpLiveHourlySkillStats: vi.fn(),
+  ensureHourlyStatsState: vi.fn(async () => ({ activeGeneration: 1 })),
+}));
+
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
+  authTables: {},
 }));
 
 vi.mock("./functions", () => ({
@@ -17,33 +24,19 @@ vi.mock("./functions", () => ({
 }));
 
 const { insertStatEvent } = await import("./skillStatEvents");
-const { isStarred: isSoulStarred } = await import("./soulStars");
+const { bumpLiveHourlySkillStats, ensureHourlyStatsState } = await import("./lib/skillHourlyStats");
 const { addStarInternal, isStarred, removeStarInternal, toggle } = await import("./stars");
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
-const toggleHandler = (
-  toggle as unknown as WrappedHandler<{ skillId: string }, { starred: boolean }>
-)._handler;
-const addStarInternalHandler = (
-  addStarInternal as unknown as WrappedHandler<
-    { userId: string; skillId: string },
-    { ok: true; starred: boolean; alreadyStarred: boolean }
-  >
-)._handler;
-const removeStarInternalHandler = (
-  removeStarInternal as unknown as WrappedHandler<
-    { userId: string; skillId: string },
-    { ok: true; unstarred: boolean; alreadyUnstarred: boolean }
-  >
-)._handler;
-const isStarredHandler = (isStarred as unknown as WrappedHandler<{ skillId: string }, boolean>)
-  ._handler;
-const isSoulStarredHandler = (
-  isSoulStarred as unknown as WrappedHandler<{ soulId: string }, boolean>
-)._handler;
+const toggleHandler = getTestHandler<{ skillId: string }, { starred: boolean }>(toggle);
+const addStarInternalHandler = getTestHandler<
+  { userId: string; skillId: string },
+  { ok: true; starred: boolean; alreadyStarred: boolean }
+>(addStarInternal);
+const removeStarInternalHandler = getTestHandler<
+  { userId: string; skillId: string },
+  { ok: true; unstarred: boolean; alreadyUnstarred: boolean }
+>(removeStarInternal);
+const isStarredHandler = getTestHandler<{ skillId: string }, boolean>(isStarred);
 
 function makeSkill(overrides: Record<string, unknown> = {}) {
   return {
@@ -89,7 +82,7 @@ function makeCtx(params: {
   const deleteDoc = vi.fn();
   const patch = vi.fn();
   const query = vi.fn((table: string) => {
-    if (table !== "stars" && table !== "soulStars") throw new Error(`unexpected table ${table}`);
+    if (table !== "stars") throw new Error(`unexpected table ${table}`);
     return {
       withIndex: () => ({
         unique: async () => params.existingStar ?? null,
@@ -106,6 +99,19 @@ describe("stars mutations", () => {
   afterEach(() => {
     vi.mocked(getAuthUserId).mockReset();
     vi.mocked(insertStatEvent).mockReset();
+    vi.mocked(bumpLiveHourlySkillStats).mockReset();
+    vi.mocked(ensureHourlyStatsState).mockClear();
+  });
+
+  it("does not star a hidden skill", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:viewer" as never);
+    const { ctx, db } = makeCtx({
+      existingStar: null,
+      skill: makeSkill({ moderationStatus: "hidden" }),
+    });
+
+    await expect(toggleHandler(ctx, { skillId: "skills:1" })).rejects.toThrow("Skill not found");
+    expect(db.insert).not.toHaveBeenCalled();
   });
 
   it("toggle inserts a star row and updates denormalized star counts synchronously", async () => {
@@ -119,6 +125,7 @@ describe("stars mutations", () => {
       skillId: "skills:1",
       userId: "users:viewer",
       createdAt: expect.any(Number),
+      hourlyStatsRecordedAt: expect.any(Number),
     });
     expect(db.patch).toHaveBeenCalledWith(
       "skills:1",
@@ -132,6 +139,15 @@ describe("stars mutations", () => {
       expect.objectContaining({ totalStars: 3 }),
     );
     expect(insertStatEvent).not.toHaveBeenCalled();
+    expect(bumpLiveHourlySkillStats).toHaveBeenCalledWith(
+      ctx,
+      {
+        skillId: "skills:1",
+        occurredAt: expect.any(Number),
+        bookmarks: 1,
+      },
+      { state: { activeGeneration: 1 } },
+    );
   });
 
   it("toggle deletes a star row and decrements counts without going below zero", async () => {
@@ -148,7 +164,13 @@ describe("stars mutations", () => {
           comments: 0,
         },
       }),
-      existingStar: { _id: "stars:1", skillId: "skills:1", userId: "users:viewer" },
+      existingStar: {
+        _id: "stars:1",
+        skillId: "skills:1",
+        userId: "users:viewer",
+        createdAt: 1234,
+        hourlyStatsRecordedAt: 1200,
+      },
     });
 
     const result = await toggleHandler(ctx, { skillId: "skills:1" });
@@ -163,6 +185,32 @@ describe("stars mutations", () => {
       }),
     );
     expect(insertStatEvent).not.toHaveBeenCalled();
+    expect(bumpLiveHourlySkillStats).toHaveBeenCalledWith(
+      ctx,
+      {
+        skillId: "skills:1",
+        occurredAt: 1234,
+        bookmarks: -1,
+      },
+      { state: { activeGeneration: 1 } },
+    );
+  });
+
+  it("does not write an unmatched hourly decrement for an unbackfilled legacy star", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:viewer" as never);
+    const { ctx } = makeCtx({
+      existingStar: {
+        _id: "stars:legacy",
+        skillId: "skills:1",
+        userId: "users:viewer",
+        createdAt: 1234,
+      },
+    });
+
+    await expect(toggleHandler(ctx, { skillId: "skills:1" })).resolves.toEqual({
+      starred: false,
+    });
+    expect(bumpLiveHourlySkillStats).not.toHaveBeenCalled();
   });
 
   it("addStarInternal is idempotent and increments only when inserting a row", async () => {
@@ -231,30 +279,12 @@ describe("stars queries", () => {
     ).resolves.toBe(false);
   });
 
-  it("returns false instead of throwing when soul star auth is stale", async () => {
-    vi.mocked(getAuthUserId).mockResolvedValue("users:viewer" as never);
-
-    await expect(
-      isSoulStarredHandler(makeCtx({ user: null }), { soulId: "souls:demo" }),
-    ).resolves.toBe(false);
-  });
-
   it("still reports existing stars for active users", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue("users:viewer" as never);
 
     await expect(
       isStarredHandler(makeCtx({ existingStar: { _id: "stars:demo" } }), {
         skillId: "skills:demo",
-      }),
-    ).resolves.toBe(true);
-  });
-
-  it("still reports existing soul stars for active users", async () => {
-    vi.mocked(getAuthUserId).mockResolvedValue("users:viewer" as never);
-
-    await expect(
-      isSoulStarredHandler(makeCtx({ existingStar: { _id: "soulStars:demo" } }), {
-        soulId: "souls:demo",
       }),
     ).resolves.toBe(true);
   });

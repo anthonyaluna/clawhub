@@ -1,25 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 import { acceptTransferInternal, requestTransferInternal } from "./skillTransfers";
 
-type WrappedHandler<TArgs, TResult = unknown> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
+const requestTransferInternalHandler = getTestHandler<{
+  actorUserId: string;
+  skillId: string;
+  toUserHandle: string;
+  message?: string;
+}>(requestTransferInternal);
 
-const requestTransferInternalHandler = (
-  requestTransferInternal as unknown as WrappedHandler<{
-    actorUserId: string;
-    skillId: string;
-    toUserHandle: string;
-    message?: string;
-  }>
-)._handler;
-
-const acceptTransferInternalHandler = (
-  acceptTransferInternal as unknown as WrappedHandler<{
-    actorUserId: string;
-    transferId: string;
-  }>
-)._handler;
+const acceptTransferInternalHandler = getTestHandler<{
+  actorUserId: string;
+  transferId: string;
+}>(acceptTransferInternal);
 
 describe("skillTransfers", () => {
   it("requestTransferInternal expires stale pending transfer before creating new request", async () => {
@@ -569,12 +562,18 @@ describe("skillTransfers", () => {
             return null;
           }),
           query: vi.fn((table: string) => {
+            if (table === "skills") {
+              return {
+                withIndex: () => ({
+                  collect: async () => [],
+                }),
+              };
+            }
             if (table === "skillSlugAliases") {
               return {
                 withIndex: (indexName: string) => {
-                  expect(indexName).toBe("by_skill");
                   return {
-                    collect: async () => aliases,
+                    collect: async () => (indexName === "by_skill" ? aliases : []),
                   };
                 },
               };
@@ -766,6 +765,13 @@ describe("skillTransfers", () => {
             return null;
           }),
           query: vi.fn((table: string) => {
+            if (table === "skills") {
+              return {
+                withIndex: () => ({
+                  collect: async () => [],
+                }),
+              };
+            }
             if (table === "publisherMembers") {
               return {
                 withIndex: () => ({

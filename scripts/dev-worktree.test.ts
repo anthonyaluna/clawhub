@@ -1,3 +1,5 @@
+/* @vitest-environment node */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   applyLocalDevWorkerToken,
@@ -7,29 +9,24 @@ import {
   buildEnvFileCandidates,
   buildViteArgs,
   applyLocalConvexEnvForUrl,
-  isConvexFunctionUnavailableOutput,
   isLocalConvexUrl,
   isRunningPid,
   parseArgs,
-  parseEnv,
+  shouldSeedLocalData,
   shouldStartDevWorkers,
 } from "./dev-worktree";
+import { isConvexFunctionUnavailableOutput } from "./seed";
 
 describe("dev-worktree helpers", () => {
-  it("parses env files without treating inline comments as values", () => {
-    expect(
-      parseEnv(`
-        CONVEX_DEPLOYMENT=local:local-amantus-clawdhub # team: amantus, project: clawdhub
-        SITE_URL=http://localhost:3000
-        HASH_VALUE=abc#123
-        QUOTED_HASH="value # kept"
-      `),
-    ).toEqual({
-      CONVEX_DEPLOYMENT: "local:local-amantus-clawdhub",
-      SITE_URL: "http://localhost:3000",
-      HASH_VALUE: "abc#123",
-      QUOTED_HASH: "value # kept",
-    });
+  it("seeds local fixtures and public corpus when Worktrunk starts dev services", () => {
+    const config = readFileSync(".config/wt.toml", "utf8");
+
+    expect(config).toContain(
+      '[post-start]\ndev = "bun scripts/dev-worktree.ts --detach --seed --port',
+    );
+    expect(config).toContain(
+      '[aliases]\ndev = "wt --yes hook pre-start && bun scripts/dev-worktree.ts --detach --seed --port',
+    );
   });
 
   it("uses only the local checkout env unless an env file is explicit", () => {
@@ -95,6 +92,7 @@ describe("dev-worktree helpers", () => {
       "127.0.0.1",
       "--port",
       "3999",
+      "--strictPort",
     ]);
   });
 
@@ -123,7 +121,7 @@ describe("dev-worktree helpers", () => {
     expect(byName.DEV_AUTH_ENABLED).toBe("1");
     expect(byName.DEV_AUTH_CONVEX_DEPLOYMENT).toBe("anonymous:anonymous-agent");
     expect(byName.SECURITY_SCAN_WORKER_TOKEN).toBe("local-dev-worker-token");
-    expect(byName.SECURITY_SCAN_DEFAULT_VT_WAIT_MS).toBe("0");
+    expect(byName.CLAWHUB_SKILLS_SH_ROLLOUT_MODE).toBe("test");
     expect(byName.AUTH_GITHUB_ID).toBe("local-dev");
     expect(byName.AUTH_GITHUB_SECRET).toBe("local-dev");
     expect(byName.JWT_PRIVATE_KEY).toContain("BEGIN PRIVATE KEY");
@@ -131,6 +129,16 @@ describe("dev-worktree helpers", () => {
       keys: [expect.objectContaining({ use: "sig" })],
     });
     expect(byName.CONVEX_SITE_URL).toBeUndefined();
+  });
+
+  it("preserves an explicit local skills.sh rollout override", () => {
+    const changes = buildLocalConvexEnvChanges({
+      CONVEX_DEPLOYMENT: "anonymous:anonymous-agent",
+      CLAWHUB_SKILLS_SH_ROLLOUT_MODE: "off",
+    });
+    const byName = Object.fromEntries(changes.map((change) => [change.name, change.value]));
+
+    expect(byName.CLAWHUB_SKILLS_SH_ROLLOUT_MODE).toBe("off");
   });
 
   it("does not apply local dev auth overrides for cloud Convex URLs", () => {
@@ -162,6 +170,114 @@ describe("dev-worktree helpers", () => {
     expect(shouldStartDevWorkers({ workers: false }, "http://127.0.0.1:3210")).toEqual({
       start: false,
       reason: "--no-workers was passed",
+    });
+  });
+
+  it("seeds local data only for local Convex URLs", () => {
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: false },
+        "http://127.0.0.1:3210",
+        "anonymous:anonymous-agent",
+      ),
+    ).toEqual({
+      seed: true,
+      fatal: false,
+      reason: null,
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: false, seedOnly: false },
+        "http://127.0.0.1:3210",
+        "anonymous:anonymous-agent",
+      ),
+    ).toEqual({
+      seed: false,
+      fatal: false,
+      reason: "--seed was not passed",
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: false },
+        "https://example.convex.cloud",
+        "prod:shared-deployment",
+      ),
+    ).toEqual({
+      seed: false,
+      fatal: false,
+      reason: "VITE_CONVEX_URL is not local",
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: true },
+        "https://example.convex.cloud",
+        "prod:shared-deployment",
+      ),
+    ).toEqual({
+      seed: false,
+      fatal: true,
+      reason: "VITE_CONVEX_URL is not local",
+    });
+
+    expect(
+      shouldSeedLocalData({ seed: true, seedOnly: false }, "http://127.0.0.1:3210", null),
+    ).toEqual({
+      seed: false,
+      fatal: false,
+      reason: "CONVEX_DEPLOYMENT is missing or not local",
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: false },
+        "http://127.0.0.1:3210",
+        "prod:shared-deployment",
+      ),
+    ).toEqual({
+      seed: false,
+      fatal: false,
+      reason: "CONVEX_DEPLOYMENT is missing or not local",
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: true },
+        "http://127.0.0.1:3210",
+        "prod:shared-deployment",
+      ),
+    ).toEqual({
+      seed: false,
+      fatal: true,
+      reason: "CONVEX_DEPLOYMENT is missing or not local",
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: false },
+        "http://127.0.0.1:3210",
+        "anonymous:anonymous-agent",
+        "anonymous:anonymous-agent\nhttp://127.0.0.1:3210",
+      ),
+    ).toEqual({
+      seed: false,
+      fatal: false,
+      reason: "local seed already completed for this Convex deployment",
+    });
+
+    expect(
+      shouldSeedLocalData(
+        { seed: true, seedOnly: true },
+        "http://127.0.0.1:3210",
+        "anonymous:anonymous-agent",
+        "anonymous:anonymous-agent\nhttp://127.0.0.1:3210",
+      ),
+    ).toEqual({
+      seed: true,
+      fatal: false,
+      reason: null,
     });
   });
 

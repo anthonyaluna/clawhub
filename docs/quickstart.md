@@ -25,7 +25,7 @@ openclaw skills search "calendar"
 Install a skill:
 
 ```bash
-openclaw skills install <skill-slug>
+openclaw skills install @openclaw/demo
 ```
 
 Update installed skills:
@@ -45,7 +45,7 @@ Search from OpenClaw:
 openclaw plugins search "calendar"
 ```
 
-Install a ClawHub-hosted plugin with an explicit ClawHub source:
+On released OpenClaw versions through `2026.10.4`, use an explicit ClawHub source:
 
 ```bash
 openclaw plugins install clawhub:<package>
@@ -57,8 +57,21 @@ Update installed plugins:
 openclaw plugins update --all
 ```
 
-Use the `clawhub:` prefix when you want OpenClaw to resolve the package through
-ClawHub rather than npm or another source.
+Updated main/dev builds with ClawHub-default support accept the shorter command:
+
+```bash
+openclaw plugins install @composio/composio
+```
+
+The shorter form is not supported as a ClawHub default by released versions
+through `2026.11.2`. The explicit `clawhub:<package>` form works on both old and
+updated builds. Use `openclaw plugins install npm:<package>` to install directly
+from npm.
+
+For an unscoped package, use `openclaw plugins install clawhub:episodic-claw@latest`.
+ClawHub pages use the explicit `clawhub:` source and include `@latest`
+on unscoped names to distinguish registry packages from OpenClaw's bundled plugin
+shortcuts.
 
 ## Sign in for publishing
 
@@ -92,13 +105,27 @@ files.
 clawhub skill publish ./my-skill \
   --slug my-skill \
   --name "My Skill" \
-  --version 1.0.0 \
   --changelog "Initial release"
 ```
+
+The command skips unchanged content. New skills start at `1.0.0`; later changes
+automatically publish the next patch version. Use `--dry-run` to preview or
+`--version` to choose an explicit version.
 
 Before publishing, check the metadata in `SKILL.md`. Declare required
 environment variables, tools, and permissions so users can understand what the
 skill needs before they install it. See [Skill format](./skill-format.md).
+
+For repositories containing multiple skills, the reusable GitHub workflow calls
+`skill publish` for each immediate skill folder under `skills/`:
+
+```yaml
+jobs:
+  preview:
+    uses: openclaw/clawhub/.github/workflows/skill-publish.yml@main
+    with:
+      dry_run: true
+```
 
 ## Publish a plugin
 
@@ -116,39 +143,13 @@ fields, source attribution, and upload plan without publishing.
 Code plugins must include OpenClaw compatibility metadata in `package.json`,
 including `openclaw.compat.pluginApi` and `openclaw.build.openclawVersion`.
 
-## Sync skills you maintain
-
-`sync` scans skill folders and publishes new or changed skills that are not
-already synchronized.
-
-```bash
-clawhub sync --all --dry-run
-clawhub sync --all
-```
-
-For catalog repos, ClawHub also provides a reusable GitHub workflow. By
-default it scans `skills/`; pass `skill_path` to process one folder.
-
-```yaml
-jobs:
-  dry-run:
-    uses: openclaw/clawhub/.github/workflows/skill-publish.yml@v1
-    with:
-      owner: nvidia
-      dry_run: true
-```
-
-When you are signed in, `sync` may also send a minimal install snapshot for
-aggregate install counts. See [Telemetry](./telemetry.md) for what is reported
-and how to opt out.
-
 ## Inspect before installing
 
 Before installing, use the ClawHub web page or CLI detail commands to inspect
 metadata, source links, versions, changelogs, and scan status:
 
 ```bash
-clawhub inspect <skill-slug>
+clawhub inspect @openclaw/demo
 clawhub package inspect <package>
 ```
 

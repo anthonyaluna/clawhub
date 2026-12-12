@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { chainEq } from "../src/__tests__/helpers/convexQuery";
 import { formatReservedSlugCooldownMessage } from "./lib/reservedSlugs";
 
 vi.mock("@convex-dev/auth/server", () => ({
@@ -9,10 +11,6 @@ vi.mock("@convex-dev/auth/server", () => ({
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { checkSlugAvailability } from "./skills";
 
-type WrappedHandler<TArgs> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<unknown>;
-};
-
 type SkillDoc = {
   _id: string;
   slug: string;
@@ -22,7 +20,19 @@ type SkillDoc = {
   hiddenBy?: string;
   unpublishedSlugReservedUntil?: number;
   moderationStatus?: "active" | "hidden" | "removed";
+  moderationReason?: string;
   moderationFlags?: string[];
+  moderationVerdict?: "clean" | "suspicious" | "malicious";
+};
+
+type OwnerDoc = {
+  _id: string;
+  handle?: string | null;
+  name?: string | null;
+  displayName?: string | null;
+  email?: string | null;
+  deletedAt?: number;
+  deactivatedAt?: number;
 };
 
 type ReservationDoc = {
@@ -42,9 +52,31 @@ type AliasDoc = {
   ownerPublisherId?: string;
 };
 
-const checkSlugAvailabilityHandler = (
-  checkSlugAvailability as unknown as WrappedHandler<{ slug: string; ownerHandle?: string }>
-)._handler;
+const checkSlugAvailabilityHandler = getTestHandler<{ slug: string; ownerHandle: string }>(
+  checkSlugAvailability,
+);
+
+function makeAvailabilitySkill(overrides: Partial<SkillDoc> = {}): SkillDoc {
+  return {
+    _id: "skills:1",
+    slug: "taken-skill",
+    ownerUserId: "users:owner",
+    softDeletedAt: undefined,
+    moderationStatus: "active",
+    moderationFlags: undefined,
+    ...overrides,
+  };
+}
+
+function makeAvailabilityOwner(overrides: Partial<OwnerDoc> = {}): OwnerDoc {
+  return {
+    _id: "users:owner",
+    handle: "alice",
+    deletedAt: undefined,
+    deactivatedAt: undefined,
+    ...overrides,
+  };
+}
 
 function createCtx(options: {
   skill: SkillDoc | null;
@@ -53,15 +85,7 @@ function createCtx(options: {
   aliases?: AliasDoc[];
   aliasedSkill?: SkillDoc | null;
   reservation?: ReservationDoc | null;
-  owner?: {
-    _id: string;
-    handle?: string | null;
-    name?: string | null;
-    displayName?: string | null;
-    email?: string | null;
-    deletedAt?: number;
-    deactivatedAt?: number;
-  } | null;
+  owner?: OwnerDoc | null;
   callerId?: string;
   publisherMembership?: { role: "owner" | "admin" | "publisher" } | null;
   publisher?: {
@@ -74,6 +98,7 @@ function createCtx(options: {
   } | null;
   ownerProviderAccountId?: string | null;
   callerProviderAccountId?: string | null;
+  usersById?: Record<string, Record<string, unknown>>;
 }) {
   const callerId = options.callerId ?? "users:caller";
   let authAccountLookupCount = 0;
@@ -84,12 +109,7 @@ function createCtx(options: {
     callback?: (query: { eq: (field: string, value: unknown) => unknown }) => unknown,
   ) => {
     const constraints: Record<string, unknown> = {};
-    const query = {
-      eq: (field: string, value: unknown) => {
-        constraints[field] = value;
-        return query;
-      },
-    };
+    const query = chainEq(constraints);
     callback?.(query);
     return constraints;
   };
@@ -136,6 +156,7 @@ function createCtx(options: {
     get: vi.fn(async (id: string) => {
       if (options.publisher && id === options.publisher._id) return options.publisher;
       if (options.owner && id === options.owner._id) return options.owner;
+      if (options.usersById?.[id]) return options.usersById[id];
       if (id === callerId) {
         return { _id: callerId, deletedAt: undefined, deactivatedAt: undefined };
       }
@@ -172,7 +193,10 @@ function createCtx(options: {
             const constraints = captureConstraints(callback);
             return {
               unique: async () => {
-                const candidates = [options.owner].filter(Boolean);
+                const candidates = [
+                  options.owner,
+                  makeAvailabilityOwner({ _id: callerId, handle: "caller" }),
+                ].filter(Boolean);
                 return candidates.find((user) => user?.handle === constraints.handle) ?? null;
               },
             };
@@ -264,16 +288,16 @@ function createCtx(options: {
               throw new Error(`unexpected authAccounts index ${name}`);
             }
             return {
-              unique: async () => {
+              take: async () => {
                 authAccountLookupCount += 1;
                 if (authAccountLookupCount === 1) {
                   return options.ownerProviderAccountId
-                    ? { providerAccountId: options.ownerProviderAccountId }
-                    : null;
+                    ? [{ providerAccountId: options.ownerProviderAccountId }]
+                    : [];
                 }
                 return options.callerProviderAccountId
-                  ? { providerAccountId: options.callerProviderAccountId }
-                  : null;
+                  ? [{ providerAccountId: options.callerProviderAccountId }]
+                  : [];
               },
             };
           },
@@ -300,24 +324,12 @@ describe("skills.checkSlugAvailability", () => {
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: 123,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill({ softDeletedAt: 123 }),
+        owner: makeAvailabilityOwner(),
         ownerProviderAccountId: "owner-gh",
         callerProviderAccountId: "caller-gh",
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -350,8 +362,12 @@ describe("skills.checkSlugAvailability", () => {
           moderationStatus: "hidden",
           moderationFlags: undefined,
         },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
       }) as never,
-      { slug: "unpublished-skill" } as never,
+      { slug: "unpublished-skill", ownerHandle: "owner" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -387,8 +403,12 @@ describe("skills.checkSlugAvailability", () => {
           moderationStatus: "hidden",
           moderationFlags: undefined,
         },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
       }) as never,
-      { slug: "unpublished-skill" } as never,
+      { slug: "unpublished-skill", ownerHandle: "owner" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -404,7 +424,7 @@ describe("skills.checkSlugAvailability", () => {
     });
   });
 
-  it("returns taken when a stale owner reservation remains on a moderation hide", async () => {
+  it("returns taken when a moderation hide has no unpublished reservation", async () => {
     const now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
@@ -417,7 +437,6 @@ describe("skills.checkSlugAvailability", () => {
           ownerUserId: "users:owner",
           softDeletedAt: now - 120_000,
           hiddenBy: undefined,
-          unpublishedSlugReservedUntil: now - 60_000,
           moderationStatus: "hidden",
           moderationFlags: ["blocked.malware"],
         },
@@ -426,7 +445,7 @@ describe("skills.checkSlugAvailability", () => {
           handle: "owner",
         },
       }) as never,
-      { slug: "moderated-skill" } as never,
+      { slug: "moderated-skill", ownerHandle: "owner" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -442,29 +461,259 @@ describe("skills.checkSlugAvailability", () => {
     });
   });
 
-  it("returns taken with URL for public collisions", async () => {
+  it("returns taken when moderation owns a stale unpublished reservation", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
         skill: {
           _id: "skills:1",
-          slug: "taken-skill",
+          slug: "moderated-skill",
           ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
+          softDeletedAt: now - 120_000,
+          hiddenBy: "users:owner",
+          unpublishedSlugReservedUntil: now - 60_000,
+          moderationStatus: "hidden",
+          moderationFlags: ["blocked.malware"],
         },
         owner: {
           _id: "users:owner",
-          handle: "alice",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
+          handle: "owner",
         },
+      }) as never,
+      { slug: "moderated-skill", ownerHandle: "owner" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: false,
+      reason: "taken",
+      message: "Slug is already taken. Choose a different slug.",
+      url: null,
+    });
+  });
+
+  it("returns taken when a moderator re-hides a skill with a stale unpublished reservation", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: {
+          _id: "skills:1",
+          slug: "moderated-skill",
+          ownerUserId: "users:owner",
+          softDeletedAt: now - 120_000,
+          hiddenBy: "users:mod",
+          unpublishedSlugReservedUntil: now - 60_000,
+          moderationStatus: "hidden",
+        },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
+        usersById: {
+          "users:mod": { _id: "users:mod", role: "moderator" },
+        },
+      }) as never,
+      { slug: "moderated-skill", ownerHandle: "owner" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: false,
+      reason: "taken",
+      message: "Slug is already taken. Choose a different slug.",
+      url: null,
+    });
+  });
+
+  it("returns taken when a malicious verdict owns a stale unpublished reservation", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: {
+          _id: "skills:1",
+          slug: "malicious-skill",
+          ownerUserId: "users:owner",
+          softDeletedAt: now - 120_000,
+          hiddenBy: "users:owner",
+          unpublishedSlugReservedUntil: now - 60_000,
+          moderationStatus: "hidden",
+          moderationVerdict: "malicious",
+        },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
+      }) as never,
+      { slug: "malicious-skill", ownerHandle: "owner" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: false,
+      reason: "taken",
+      message: "Slug is already taken. Choose a different slug.",
+      url: null,
+    });
+  });
+
+  it("returns available when an owner-deleted reservation with non-blocking flags expires", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: {
+          _id: "skills:1",
+          slug: "reviewed-skill",
+          ownerUserId: "users:owner",
+          softDeletedAt: now - 120_000,
+          hiddenBy: "users:owner",
+          unpublishedSlugReservedUntil: now - 60_000,
+          moderationStatus: "hidden",
+          moderationFlags: ["flagged.suspicious"],
+        },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
+      }) as never,
+      { slug: "reviewed-skill", ownerHandle: "owner" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string | null;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: true,
+      reason: "available",
+      message: null,
+      url: null,
+    });
+  });
+
+  it("returns available when an owner-deleted reservation with a stale benign reason expires", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: {
+          _id: "skills:1",
+          slug: "reviewed-skill",
+          ownerUserId: "users:owner",
+          softDeletedAt: now - 120_000,
+          hiddenBy: "users:owner",
+          unpublishedSlugReservedUntil: now - 60_000,
+          moderationStatus: "hidden",
+          moderationReason: "scanner.aggregate.clean",
+        },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
+      }) as never,
+      { slug: "reviewed-skill", ownerHandle: "owner" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string | null;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: true,
+      reason: "available",
+      message: null,
+      url: null,
+    });
+  });
+
+  it("returns available when an org-owner reservation expires after the deleting admin is removed", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: {
+          _id: "skills:1",
+          slug: "org-skill",
+          ownerUserId: "users:owner",
+          ownerPublisherId: "publishers:org",
+          softDeletedAt: now - 120_000,
+          hiddenBy: "users:former-admin",
+          unpublishedSlugReservedUntil: now - 60_000,
+          moderationStatus: "hidden",
+        },
+        owner: {
+          _id: "users:owner",
+          handle: "owner",
+        },
+        publisher: {
+          _id: "publishers:org",
+          handle: "org",
+          kind: "org",
+        },
+        usersById: {
+          "users:former-admin": {
+            _id: "users:former-admin",
+            role: "user",
+            deactivatedAt: now - 30_000,
+          },
+        },
+      }) as never,
+      { slug: "org-skill", ownerHandle: "org" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string | null;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: true,
+      reason: "available",
+      message: null,
+      url: null,
+    });
+  });
+
+  it("returns taken with URL for public collisions", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner(),
         ownerProviderAccountId: "owner-gh",
         callerProviderAccountId: "caller-gh",
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -485,22 +734,10 @@ describe("skills.checkSlugAvailability", () => {
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner(),
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -521,16 +758,9 @@ describe("skills.checkSlugAvailability", () => {
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:caller",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
+        skill: makeAvailabilitySkill({ ownerUserId: "users:caller" }),
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "caller" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -551,20 +781,8 @@ describe("skills.checkSlugAvailability", () => {
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "legacy-skill",
-          ownerUserId: "users:caller",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:caller",
-          handle: "legacy-user",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill({ slug: "legacy-skill", ownerUserId: "users:caller" }),
+        owner: makeAvailabilityOwner({ _id: "users:caller", handle: "legacy-user" }),
         publisher: null,
       }) as never,
       { slug: "legacy-skill", ownerHandle: "legacy-user" } as never,
@@ -620,7 +838,30 @@ describe("skills.checkSlugAvailability", () => {
     });
   });
 
-  it("returns a validation result instead of throwing when duplicate slugs exist", async () => {
+  it("requires an owner namespace for availability checks", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
+
+    const result = (await checkSlugAvailabilityHandler(
+      createCtx({
+        skill: null,
+      }) as never,
+      { slug: "available-skill" } as never,
+    )) as {
+      available: boolean;
+      reason: string;
+      message: string | null;
+      url: string | null;
+    };
+
+    expect(result).toEqual({
+      available: false,
+      reason: "taken",
+      message: "Owner is required to check skill slug availability.",
+      url: null,
+    });
+  });
+
+  it("allows a duplicate slug when the requested owner namespace does not contain it", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
 
     const result = (await checkSlugAvailabilityHandler(
@@ -661,14 +902,14 @@ describe("skills.checkSlugAvailability", () => {
     };
 
     expect(result).toEqual({
-      available: false,
-      reason: "taken",
-      message: "Slug is already used by multiple publishers. Choose a specific owner.",
+      available: true,
+      reason: "available",
+      message: null,
       url: null,
     });
   });
 
-  it("returns taken when publisher membership does not match the requested owner", async () => {
+  it("returns available when a different requested owner does not contain the slug", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
 
     const result = (await checkSlugAvailabilityHandler(
@@ -682,12 +923,7 @@ describe("skills.checkSlugAvailability", () => {
           moderationStatus: "active",
           moderationFlags: undefined,
         },
-        owner: {
-          _id: "users:original",
-          handle: "original",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
-        },
+        owner: makeAvailabilityOwner({ _id: "users:original", handle: "original" }),
         publisherMembership: { role: "publisher" },
         publisher: {
           _id: "publishers:other-org",
@@ -704,11 +940,10 @@ describe("skills.checkSlugAvailability", () => {
     };
 
     expect(result).toEqual({
-      available: false,
-      reason: "taken",
-      message:
-        "Slug is already taken. Choose a different slug. Existing skill: /original/mapv-three",
-      url: "/original/mapv-three",
+      available: true,
+      reason: "available",
+      message: null,
+      url: null,
     });
   });
 
@@ -720,6 +955,15 @@ describe("skills.checkSlugAvailability", () => {
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
         skill: null,
+        owner: makeAvailabilityOwner({ handle: "owner" }),
+        publisher: {
+          _id: "publishers:owner",
+          handle: "owner",
+          kind: "user",
+          linkedUserId: "users:owner",
+          deletedAt: undefined,
+          deactivatedAt: undefined,
+        },
         reservation: {
           _id: "reservedSlugs:1",
           slug: "taken-skill",
@@ -729,7 +973,7 @@ describe("skills.checkSlugAvailability", () => {
           releasedAt: undefined,
         },
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "owner" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -753,6 +997,15 @@ describe("skills.checkSlugAvailability", () => {
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
         skill: null,
+        owner: makeAvailabilityOwner({ handle: "owner" }),
+        publisher: {
+          _id: "publishers:owner",
+          handle: "owner",
+          kind: "user",
+          linkedUserId: "users:owner",
+          deletedAt: undefined,
+          deactivatedAt: undefined,
+        },
         reservation: {
           _id: "reservedSlugs:1",
           slug: "taken-skill",
@@ -762,7 +1015,7 @@ describe("skills.checkSlugAvailability", () => {
           releasedAt: undefined,
         },
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "owner" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -785,7 +1038,7 @@ describe("skills.checkSlugAvailability", () => {
       createCtx({
         skill: null,
       }) as never,
-      { slug: "openclaw-helper" } as never,
+      { slug: "openclaw-helper", ownerHandle: "caller" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -820,7 +1073,7 @@ describe("skills.checkSlugAvailability", () => {
           releasedAt: undefined,
         },
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "caller" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -836,29 +1089,17 @@ describe("skills.checkSlugAvailability", () => {
     });
   });
 
-  it("returns available when owner is deleted but GitHub identity matches", async () => {
+  it("returns owner-not-found when requested owner is deleted even if GitHub identity matches", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: 123,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner({ deletedAt: 123 }),
         ownerProviderAccountId: "shared-gh",
         callerProviderAccountId: "shared-gh",
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -867,36 +1108,24 @@ describe("skills.checkSlugAvailability", () => {
     };
 
     expect(result).toEqual({
-      available: true,
-      reason: "available",
-      message: null,
+      available: false,
+      reason: "taken",
+      message: "Owner @alice was not found.",
       url: null,
     });
   });
 
-  it("returns available when owner is deactivated but GitHub identity matches", async () => {
+  it("returns owner-not-found when requested owner is deactivated even if GitHub identity matches", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: undefined,
-          deactivatedAt: 123,
-        },
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner({ deactivatedAt: 123 }),
         ownerProviderAccountId: "shared-gh",
         callerProviderAccountId: "shared-gh",
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -905,36 +1134,24 @@ describe("skills.checkSlugAvailability", () => {
     };
 
     expect(result).toEqual({
-      available: true,
-      reason: "available",
-      message: null,
+      available: false,
+      reason: "taken",
+      message: "Owner @alice was not found.",
       url: null,
     });
   });
 
-  it("returns taken with contact message when owner is deleted and identity does not match", async () => {
+  it("returns owner-not-found when requested owner is deleted and identity does not match", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue("users:caller" as never);
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: 123,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner({ deletedAt: 123 }),
         ownerProviderAccountId: "owner-gh",
         callerProviderAccountId: "caller-gh",
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -945,34 +1162,20 @@ describe("skills.checkSlugAvailability", () => {
     expect(result).toEqual({
       available: false,
       reason: "taken",
-      message:
-        "This slug is locked to a deleted or banned account. " +
-        "If you believe you are the rightful owner, open a GitHub issue to reclaim it: https://github.com/openclaw/clawhub/issues/new.",
+      message: "Owner @alice was not found.",
       url: null,
     });
   });
 
-  it("returns taken with contact message when owner is deleted and caller is unauthenticated", async () => {
+  it("returns owner-not-found when requested owner is deleted and caller is unauthenticated", async () => {
     vi.mocked(getAuthUserId).mockResolvedValue(null as never);
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: 123,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner({ deletedAt: 123 }),
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -983,9 +1186,7 @@ describe("skills.checkSlugAvailability", () => {
     expect(result).toEqual({
       available: false,
       reason: "taken",
-      message:
-        "This slug is locked to a deleted or banned account. " +
-        "If you believe you are the rightful owner, open a GitHub issue to reclaim it: https://github.com/openclaw/clawhub/issues/new.",
+      message: "Owner @alice was not found.",
       url: null,
     });
   });
@@ -995,24 +1196,12 @@ describe("skills.checkSlugAvailability", () => {
 
     const result = (await checkSlugAvailabilityHandler(
       createCtx({
-        skill: {
-          _id: "skills:1",
-          slug: "taken-skill",
-          ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
-        },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
-        },
+        skill: makeAvailabilitySkill(),
+        owner: makeAvailabilityOwner(),
         ownerProviderAccountId: "shared-gh",
         callerProviderAccountId: "shared-gh",
       }) as never,
-      { slug: "taken-skill" } as never,
+      { slug: "taken-skill", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;
@@ -1038,23 +1227,12 @@ describe("skills.checkSlugAvailability", () => {
           _id: "skillSlugAliases:1",
           slug: "demo-old",
           skillId: "skills:target",
-        },
-        aliasedSkill: {
-          _id: "skills:target",
-          slug: "demo",
           ownerUserId: "users:owner",
-          softDeletedAt: undefined,
-          moderationStatus: "active",
-          moderationFlags: undefined,
         },
-        owner: {
-          _id: "users:owner",
-          handle: "alice",
-          deletedAt: undefined,
-          deactivatedAt: undefined,
-        },
+        aliasedSkill: makeAvailabilitySkill({ _id: "skills:target", slug: "demo" }),
+        owner: makeAvailabilityOwner(),
       }) as never,
-      { slug: "demo-old" } as never,
+      { slug: "demo-old", ownerHandle: "alice" } as never,
     )) as {
       available: boolean;
       reason: string;

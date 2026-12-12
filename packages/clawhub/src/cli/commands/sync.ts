@@ -1,14 +1,13 @@
 import { isAbsolute, relative } from "node:path";
 import { intro, outro } from "@clack/prompts";
-import { hashSkillFiles, listTextFiles, readSkillOrigin } from "../../skills.js";
+import { hashSkillFiles, readSkillOrigin } from "../../skills.js";
 import { getOptionalAuthToken, requireAuthToken } from "../authToken.js";
-import { resolveClawdbotSkillRoots } from "../clawdbotConfig.js";
+import { resolveGitHubPublishSource } from "../githubSource.js";
 import { getRegistry } from "../registry.js";
 import { getFallbackSkillRoots } from "../scanSkills.js";
 import type { GlobalOpts } from "../types.js";
-import { createSpinner, fail, formatError, isInteractive } from "../ui.js";
-import { normalizeGitHubRepo } from "./github.js";
-import { cmdPublish } from "./publish.js";
+import { createCrabLoader, fail, formatError, isInteractive } from "../ui.js";
+import { cmdPublish, prepareSkillFilesForPublish, resolveDefaultOwnerHandle } from "./publish.js";
 import {
   buildScanRoots,
   checkRegistrySyncState,
@@ -19,12 +18,9 @@ import {
   formatList,
   formatSyncedDisplay,
   formatSyncedSummary,
-  getRegistryWithAuth,
   mapWithConcurrency,
-  mergeScan,
   normalizeConcurrency,
   printSection,
-  reportTelemetryIfEnabled,
   resolvePublishMeta,
   scanRootsWithLabels,
   selectToUpload,
@@ -36,36 +32,29 @@ export async function cmdSync(opts: GlobalOpts, options: SyncOptions, inputAllow
   const allowPrompt = !jsonMode && isInteractive() && inputAllowed !== false;
   if (!jsonMode) intro("ClawHub sync");
 
-  const token = options.dryRun ? await getOptionalAuthToken() : await requireAuthToken();
-
-  const registry = token
-    ? await getRegistryWithAuth(opts, token)
-    : await getRegistry(opts, { cache: true });
+  const registry = await getRegistry(opts, { cache: true });
+  const token = options.dryRun
+    ? await getOptionalAuthToken(registry)
+    : await requireAuthToken(registry);
+  const ownerHandle = await resolveSyncOwnerHandle(registry, token, options.owner);
   const selectedRoots = buildScanRoots(opts, options.root);
-  const includeClawdbotRoots = options.clawdbotRoots !== false;
-  const clawdbotRoots = includeClawdbotRoots
-    ? await resolveClawdbotSkillRoots()
-    : { roots: [], labels: {} };
-  const combinedRoots = Array.from(
-    new Set([...selectedRoots, ...clawdbotRoots.roots].map((root) => root.trim()).filter(Boolean)),
-  );
   const concurrency = normalizeConcurrency(options.concurrency);
 
-  const spinner = jsonMode ? null : createSpinner("Scanning for local skills");
-  const primaryScan = await scanRootsWithLabels(combinedRoots, clawdbotRoots.labels);
+  const spinner = jsonMode ? null : createCrabLoader("Scanning for local skills");
+  const primaryScan = await scanRootsWithLabels(selectedRoots);
   let scan = primaryScan;
-  let telemetryScan = primaryScan;
+  let outputRoots = primaryScan.roots;
   if (primaryScan.skills.length === 0) {
-    if (!includeClawdbotRoots) {
-      fail("No skills found (checked configured roots)");
-    }
-    const fallback = getFallbackSkillRoots(opts.workdir);
-    const fallbackScan = await scanRootsWithLabels(fallback);
+    const fallbackScan = await scanRootsWithLabels(getFallbackSkillRoots(opts.workdir));
     spinner?.stop();
-    telemetryScan = mergeScan(primaryScan, fallbackScan);
     scan = fallbackScan;
-    if (fallbackScan.skills.length === 0)
-      fail("No skills found (checked workdir and known Clawdis/Clawd locations)");
+    outputRoots = fallbackScan.roots;
+    if (fallbackScan.skills.length === 0) fail("No skills found (checked configured roots)");
+    if (!options.dryRun && options.all) {
+      fail(
+        "Refusing to publish fallback skill roots with --all. Pass --root for the skills to sync.",
+      );
+    }
     if (!jsonMode) {
       printSection(
         `No skills in workdir. Found ${fallbackScan.skills.length} in fallback locations.`,
@@ -74,31 +63,27 @@ export async function cmdSync(opts: GlobalOpts, options: SyncOptions, inputAllow
     }
   } else {
     spinner?.stop();
-    const labeledRoots = primaryScan.rootsWithSkills
-      .map((root) => {
-        const label = primaryScan.rootLabels?.[root];
-        return label ? `${label} (${root})` : root;
-      })
-      .filter(Boolean);
-    if (!jsonMode && labeledRoots.length > 0) {
-      printSection("Roots with skills", formatList(labeledRoots, 10));
+    if (!jsonMode && primaryScan.rootsWithSkills.length > 0) {
+      printSection("Roots with skills", formatList(primaryScan.rootsWithSkills, 10));
     }
   }
+
   const deduped = dedupeSkillsBySlug(scan.skills);
   const skills = deduped.skills;
   if (!jsonMode && deduped.duplicates.length > 0) {
     printSection("Skipped duplicate slugs", formatCommaList(deduped.duplicates, 16));
   }
-  const parsingSpinner = jsonMode ? null : createSpinner("Parsing local skills");
+
+  const parsingLoader = jsonMode ? null : createCrabLoader("Parsing local skills");
   const locals: LocalSkill[] = [];
   try {
     let done = 0;
     const parsed = await mapWithConcurrency(skills, Math.min(concurrency, 12), async (skill) => {
-      const filesOnDisk = await listTextFiles(skill.folder);
+      const filesOnDisk = await prepareSkillFilesForPublish(skill.folder);
       const hashed = hashSkillFiles(filesOnDisk);
       const origin = await readSkillOrigin(skill.folder);
       done += 1;
-      if (parsingSpinner) parsingSpinner.text = `Parsing local skills ${done}/${skills.length}`;
+      if (parsingLoader) parsingLoader.text = `Parsing local skills ${done}/${skills.length}`;
       return {
         ...skill,
         fingerprint: hashed.fingerprint,
@@ -108,42 +93,32 @@ export async function cmdSync(opts: GlobalOpts, options: SyncOptions, inputAllow
     });
     locals.push(...parsed);
   } catch (error) {
-    parsingSpinner?.fail(formatError(error));
+    parsingLoader?.fail(formatError(error));
     throw error;
   } finally {
-    parsingSpinner?.stop();
+    parsingLoader?.stop();
   }
 
-  const candidatesSpinner = jsonMode ? null : createSpinner("Checking registry sync state");
+  const candidatesLoader = jsonMode ? null : createCrabLoader("Checking registry sync state");
   const candidates: Candidate[] = [];
-  const resolveSupport: { value: boolean | null } = { value: null };
   try {
     let done = 0;
     const resolved = await mapWithConcurrency(locals, Math.min(concurrency, 16), async (skill) => {
       try {
-        return await checkRegistrySyncState(registry, skill, resolveSupport, token);
+        return await checkRegistrySyncState(registry, skill, ownerHandle, token);
       } finally {
         done += 1;
-        if (candidatesSpinner) {
-          candidatesSpinner.text = `Checking registry sync state ${done}/${locals.length}`;
+        if (candidatesLoader) {
+          candidatesLoader.text = `Checking registry sync state ${done}/${locals.length}`;
         }
       }
     });
     candidates.push(...resolved);
   } catch (error) {
-    candidatesSpinner?.fail(formatError(error));
+    candidatesLoader?.fail(formatError(error));
     throw error;
   } finally {
-    candidatesSpinner?.stop();
-  }
-
-  if (token) {
-    await reportTelemetryIfEnabled({
-      token,
-      registry,
-      scan: telemetryScan,
-      candidates,
-    });
+    candidatesLoader?.stop();
   }
 
   const synced = candidates.filter((candidate) => candidate.status === "synced");
@@ -151,27 +126,15 @@ export async function cmdSync(opts: GlobalOpts, options: SyncOptions, inputAllow
   const bump = options.bump ?? "patch";
 
   if (actionable.length === 0) {
-    if (jsonMode) {
-      writeSyncJson(
-        buildSyncJsonOutput({
-          ok: true,
-          dryRun: Boolean(options.dryRun),
-          registry,
-          roots: combinedRoots,
-          owner: normalizeOwner(options.owner),
-          duplicates: deduped.duplicates,
-          alreadySynced: synced.map(formatSyncedJson),
-          wouldPublish: [],
-          published: [],
-          failed: [],
-        }),
-      );
-      return;
-    }
-    if (synced.length > 0) {
-      printSection("Already synced", formatCommaList(synced.map(formatSyncedSummary), 16));
-    }
-    outro("Nothing to sync.");
+    writeNoActionOutput({
+      jsonMode,
+      dryRun: Boolean(options.dryRun),
+      registry,
+      roots: outputRoots,
+      owner: ownerHandle,
+      duplicates: deduped.duplicates,
+      synced,
+    });
     return;
   }
 
@@ -188,96 +151,93 @@ export async function cmdSync(opts: GlobalOpts, options: SyncOptions, inputAllow
     printSection("Already synced", formatSyncedDisplay(synced));
   }
 
+  if (!options.dryRun && !options.all && !allowPrompt) {
+    fail("Pass --all to publish every detected local skill without prompting.");
+  }
+
   const selected = await selectToUpload(actionable, {
     allowPrompt,
     all: Boolean(options.all),
     bump,
   });
   if (selected.length === 0) {
-    if (jsonMode) {
-      writeSyncJson(
-        buildSyncJsonOutput({
-          ok: true,
-          dryRun: Boolean(options.dryRun),
-          registry,
-          roots: combinedRoots,
-          owner: normalizeOwner(options.owner),
-          duplicates: deduped.duplicates,
-          alreadySynced: synced.map(formatSyncedJson),
-          wouldPublish: [],
-          published: [],
-          failed: [],
-        }),
-      );
-      return;
-    }
-    outro("Nothing selected.");
+    writeNoActionOutput({
+      jsonMode,
+      dryRun: Boolean(options.dryRun),
+      registry,
+      roots: outputRoots,
+      owner: ownerHandle,
+      duplicates: deduped.duplicates,
+      synced,
+      outroText: "Nothing selected.",
+    });
     return;
   }
 
   const plannedPublishes = selected.map((skill) => {
-    const source = buildSourceProvenance(opts, skill, options);
+    const source = buildSourceProvenance(opts, skill, options, outputRoots);
     return { skill, source };
   });
 
   if (options.dryRun) {
-    const wouldPublish = await Promise.all(
-      plannedPublishes.map(async ({ skill, source }) => {
-        const { publishVersion } = await resolvePublishMeta(skill, {
-          bump,
-          allowPrompt,
-          changelogFlag: options.changelog,
-        });
-        return formatPublishJson(skill, publishVersion, source);
-      }),
-    );
+    const wouldPublish = plannedPublishes.map(({ skill, source }) => {
+      const { publishVersion } = resolvePublishMeta(skill, {
+        bump,
+        changelogFlag: options.changelog,
+      });
+      return formatPublishJson(skill, publishVersion, source);
+    });
     if (jsonMode) {
       writeSyncJson(
         buildSyncJsonOutput({
           ok: true,
           dryRun: true,
           registry,
-          roots: combinedRoots,
-          owner: normalizeOwner(options.owner),
+          roots: outputRoots,
+          owner: ownerHandle,
           duplicates: deduped.duplicates,
           alreadySynced: synced.map(formatSyncedJson),
           wouldPublish,
           published: [],
+          submitted: [],
           failed: [],
         }),
       );
       return;
     }
-    outro(`Dry run: would upload ${selected.length} skill(s).`);
+    outro(`Dry run: would publish ${selected.length} skill(s).`);
     return;
   }
 
   const tags = options.tags ?? "latest";
   const failedUploads: Array<{ slug: string; message: string }> = [];
-  let uploaded = 0;
-
   const published: Array<{ slug: string; folder: string; version: string }> = [];
+  const submitted: Array<{
+    slug: string;
+    folder: string;
+    version: string;
+    status: "pending-publication" | "submitted";
+    publicationStatus?: "pending";
+  }> = [];
+  const racedNoOps: Array<{ slug: string; folder: string; version: string }> = [];
+
   for (const { skill, source } of plannedPublishes) {
-    const { publishVersion, changelog } = await resolvePublishMeta(skill, {
+    const { publishVersion, changelog } = resolvePublishMeta(skill, {
       bump,
-      allowPrompt,
       changelogFlag: options.changelog,
     });
-    const forkOf =
-      skill.origin && normalizeRegistry(skill.origin.registry) === normalizeRegistry(registry)
-        ? skill.origin.slug !== skill.slug
-          ? `${skill.origin.slug}@${skill.origin.installedVersion}`
-          : undefined
-        : undefined;
+    const forkOf = buildForkOf(skill, registry, ownerHandle);
     try {
-      await cmdPublish(opts, skill.folder, {
+      const previousExitCode = process.exitCode;
+      const result = await cmdPublish(opts, skill.folder, {
         slug: skill.slug,
         name: skill.displayName,
-        owner: normalizeOwner(options.owner),
+        owner: ownerHandle,
         version: publishVersion,
         changelog,
         tags,
         forkOf,
+        quiet: jsonMode,
         ...(source
           ? {
               sourceRepo: options.sourceRepo,
@@ -287,71 +247,145 @@ export async function cmdSync(opts: GlobalOpts, options: SyncOptions, inputAllow
             }
           : {}),
       });
-      uploaded += 1;
-      published.push({ slug: skill.slug, folder: skill.folder, version: publishVersion });
+      const publishExitCode = process.exitCode;
+      if (isNonZeroExitCode(publishExitCode) && publishExitCode !== previousExitCode) {
+        process.exitCode = previousExitCode;
+        failedUploads.push({
+          slug: skill.slug,
+          message: `Publish command exited with code ${String(publishExitCode)}`,
+        });
+        continue;
+      }
+      if (result?.status === "unchanged") {
+        racedNoOps.push({
+          slug: skill.slug,
+          folder: skill.folder,
+          version: result.version ?? publishVersion,
+        });
+        continue;
+      }
+      const output = {
+        slug: skill.slug,
+        folder: skill.folder,
+        version: result?.version ?? publishVersion,
+      };
+      if (result?.status === "published") {
+        published.push(output);
+      } else {
+        submitted.push({
+          ...output,
+          status: result?.status === "pending-publication" ? "pending-publication" : "submitted",
+          ...(result?.publicationStatus === "pending" ? { publicationStatus: "pending" } : {}),
+        });
+      }
     } catch (error) {
       failedUploads.push({ slug: skill.slug, message: formatError(error) });
     }
   }
 
+  if (jsonMode) {
+    writeSyncJson(
+      buildSyncJsonOutput({
+        ok: failedUploads.length === 0,
+        dryRun: false,
+        registry,
+        roots: outputRoots,
+        owner: ownerHandle,
+        duplicates: deduped.duplicates,
+        alreadySynced: [...synced.map(formatSyncedJson), ...racedNoOps],
+        wouldPublish: [],
+        published,
+        submitted,
+        failed: failedUploads,
+      }),
+    );
+    if (failedUploads.length > 0) process.exitCode = 1;
+    return;
+  }
+
   if (failedUploads.length > 0) {
-    if (jsonMode) {
-      writeSyncJson(
-        buildSyncJsonOutput({
-          ok: false,
-          dryRun: false,
-          registry,
-          roots: combinedRoots,
-          owner: normalizeOwner(options.owner),
-          duplicates: deduped.duplicates,
-          alreadySynced: synced.map(formatSyncedJson),
-          wouldPublish: [],
-          published,
-          failed: failedUploads,
-        }),
-      );
-      process.exitCode = 1;
-      return;
-    }
     printSection(
-      "Failed to upload",
+      "Failed to publish",
       formatBulletList(
         failedUploads.map((failure) => `${failure.slug}: ${failure.message}`),
         20,
       ),
     );
-    outro(`Uploaded ${uploaded} of ${selected.length} skill(s). ${failedUploads.length} failed.`);
+    outro(formatSyncPublishSummary({ published, submitted, selected, failedUploads }));
     process.exitCode = 1;
     return;
   }
 
-  if (jsonMode) {
+  if (racedNoOps.length > 0) {
+    outro(formatSyncPublishSummary({ published, submitted, selected, racedNoOps }));
+  } else {
+    outro(formatSyncPublishSummary({ published, submitted }));
+  }
+}
+
+function writeNoActionOutput(params: {
+  jsonMode: boolean;
+  dryRun: boolean;
+  registry: string;
+  roots: string[];
+  owner?: string;
+  duplicates: string[];
+  synced: Candidate[];
+  outroText?: string;
+}) {
+  if (params.jsonMode) {
     writeSyncJson(
       buildSyncJsonOutput({
         ok: true,
-        dryRun: false,
-        registry,
-        roots: combinedRoots,
-        owner: normalizeOwner(options.owner),
-        duplicates: deduped.duplicates,
-        alreadySynced: synced.map(formatSyncedJson),
+        dryRun: params.dryRun,
+        registry: params.registry,
+        roots: params.roots,
+        owner: params.owner,
+        duplicates: params.duplicates,
+        alreadySynced: params.synced.map(formatSyncedJson),
         wouldPublish: [],
-        published,
+        published: [],
+        submitted: [],
         failed: [],
       }),
     );
     return;
   }
-
-  outro(`Uploaded ${selected.length} skill(s).`);
+  if (params.synced.length > 0) {
+    printSection("Already synced", formatCommaList(params.synced.map(formatSyncedSummary), 16));
+  }
+  outro(params.outroText ?? "Nothing to sync.");
 }
 
 function normalizeRegistry(value: string) {
   return value.trim().replace(/\/+$/, "").toLowerCase();
 }
 
+function buildForkOf(skill: Candidate, registry: string, ownerHandle: string | undefined) {
+  const origin = skill.origin;
+  if (!origin || normalizeRegistry(origin.registry) !== normalizeRegistry(registry))
+    return undefined;
+  const originOwner = normalizeOwner(origin.ownerHandle);
+  const publishOwner = normalizeOwner(ownerHandle);
+  if (origin.slug === skill.slug && originOwner === publishOwner) return undefined;
+  const ref = `${origin.slug}@${origin.installedVersion}`;
+  return originOwner ? `@${originOwner}/${ref}` : ref;
+}
+
+function isNonZeroExitCode(value: string | number | null | undefined) {
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") return value.trim() !== "" && value.trim() !== "0";
+  return false;
+}
+
 function normalizeOwner(value: string | undefined) {
   return value?.trim().replace(/^@+/, "") || undefined;
+}
+
+async function resolveSyncOwnerHandle(registry: string, token: string | undefined, owner?: string) {
+  const explicitOwner = normalizeOwner(owner);
+  if (explicitOwner || !token) return explicitOwner;
+  return await resolveDefaultOwnerHandle(registry, token);
 }
 
 function formatSyncedJson(candidate: Candidate) {
@@ -380,30 +414,40 @@ function formatPublishJson(
   };
 }
 
-function buildSourceProvenance(opts: GlobalOpts, skill: Candidate, options: SyncOptions) {
+function buildSourceProvenance(
+  opts: GlobalOpts,
+  skill: Candidate,
+  options: SyncOptions,
+  scanRoots: string[],
+) {
   const rawRepo = options.sourceRepo?.trim();
   const commit = options.sourceCommit?.trim();
   if (!rawRepo && !commit && !options.sourceRef?.trim()) return undefined;
   if (!rawRepo || !commit) fail("--source-repo and --source-commit must be provided together");
-  const repo = normalizeGitHubRepo(rawRepo);
-  if (!repo) fail("--source-repo must be a GitHub repo or URL");
+  const source = resolveGitHubPublishSource(rawRepo, commit, options.sourceRef?.trim());
+  if (!source) fail("--source-repo must be a GitHub repo or URL");
   return {
-    kind: "github" as const,
-    url: `https://github.com/${repo}`,
-    repo,
-    ref: options.sourceRef?.trim() || commit,
-    commit,
-    path: sourcePathForSkill(opts, skill.folder),
+    ...source,
+    path: sourcePathForSkill(opts, skill.folder, scanRoots),
   };
 }
 
-function sourcePathForSkill(opts: GlobalOpts, folder: string) {
-  return (
-    relativeInside(process.cwd(), folder) ??
-    relativeInside(opts.workdir, folder) ??
-    relativeInside(opts.dir, folder) ??
-    normalizeSourcePath(folder)
+function sourcePathForSkill(opts: GlobalOpts, folder: string, scanRoots: string[]) {
+  const bases = Array.from(
+    new Set([opts.workdir, opts.dir, ...scanRoots, process.cwd()].map(normalizeSourcePathBase)),
   );
+  for (const base of bases) {
+    const rel = relativeInside(base, folder);
+    if (rel) return rel;
+  }
+  fail(
+    "Source provenance requires each skill folder to be inside the current directory, --workdir, configured skills directory, or a --root directory.",
+  );
+  throw new Error("unreachable");
+}
+
+function normalizeSourcePathBase(value: string) {
+  return value.replace(/\/+$/, "") || "/";
 }
 
 function relativeInside(base: string, target: string) {
@@ -431,6 +475,13 @@ function buildSyncJsonOutput(params: {
   alreadySynced: Array<{ slug: string; folder: string; version: string }>;
   wouldPublish: Array<ReturnType<typeof formatPublishJson>>;
   published: Array<{ slug: string; folder: string; version: string }>;
+  submitted: Array<{
+    slug: string;
+    folder: string;
+    version: string;
+    status: "pending-publication" | "submitted";
+    publicationStatus?: "pending";
+  }>;
   failed: Array<{ slug: string; message: string }>;
 }) {
   const skipped = params.duplicates.map((duplicate) => ({
@@ -447,16 +498,39 @@ function buildSyncJsonOutput(params: {
     summary: {
       wouldPublish: params.wouldPublish.length,
       published: params.published.length,
+      submitted: params.submitted.length,
       alreadySynced: params.alreadySynced.length,
       skipped: skipped.length,
       failed: params.failed.length,
     },
     wouldPublish: params.wouldPublish,
     published: params.published,
+    submitted: params.submitted,
     alreadySynced: params.alreadySynced,
     skipped,
     failed: params.failed,
   };
+}
+
+function formatSyncPublishSummary(params: {
+  published: unknown[];
+  submitted: unknown[];
+  selected?: unknown[];
+  racedNoOps?: unknown[];
+  failedUploads?: unknown[];
+}) {
+  const selectedSuffix = params.selected ? ` of ${params.selected.length}` : "";
+  const parts = [`Published ${params.published.length}${selectedSuffix} skill(s).`];
+  if (params.submitted.length > 0) {
+    parts.push(`Submitted ${params.submitted.length} update(s).`);
+  }
+  if (params.racedNoOps && params.racedNoOps.length > 0) {
+    parts.push(`${params.racedNoOps.length} already synced.`);
+  }
+  if (params.failedUploads && params.failedUploads.length > 0) {
+    parts.push(`${params.failedUploads.length} failed.`);
+  }
+  return parts.join(" ");
 }
 
 function writeSyncJson(value: unknown) {

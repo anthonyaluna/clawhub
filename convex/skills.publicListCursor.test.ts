@@ -1,6 +1,7 @@
-/* @vitest-environment node */
-
 import { beforeEach, describe, expect, it, vi } from "vitest";
+/* @vitest-environment node */
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { indexedUnique } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
@@ -26,13 +27,10 @@ const {
   listRelatedByCategory,
 } = await import("./skills");
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
 type PublicListArgs = {
   cursor?: string;
   numItems?: number;
+  prefix?: string;
   sort?:
     | "default"
     | "recommended"
@@ -44,9 +42,13 @@ type PublicListArgs = {
     | "name";
   dir?: "asc" | "desc";
   highlightedOnly?: boolean;
+  officialOnly?: boolean;
+  createdAfter?: number;
   nonSuspiciousOnly?: boolean;
   capabilityTag?: string;
+  topic?: string;
   categorySlug?: string;
+  officialFirst?: boolean;
   categoryKeywords?: string[];
   excludeCategoryKeywords?: string[];
 };
@@ -63,30 +65,22 @@ type PublicApiListResult = {
 };
 
 const getPageMock = pagination.getPage as unknown as ReturnType<typeof vi.fn>;
-const listPublicPageV4Handler = (
-  listPublicPageV4 as unknown as WrappedHandler<PublicListArgs, PublicListResult>
-)._handler;
-const listPublicApiPageV1Handler = (
-  listPublicApiPageV1 as unknown as WrappedHandler<PublicListArgs, PublicApiListResult>
-)._handler;
-const listRelatedByCategoryHandler = (
-  listRelatedByCategory as unknown as WrappedHandler<
-    { skillId: string; categorySlug?: string; keywords: string[]; limit?: number },
-    { items: Array<{ skill: { slug: string }; ownerHandle: string | null }> }
-  >
-)._handler;
-const listPublicTrendingPageHandler = (
-  listPublicTrendingPage as unknown as WrappedHandler<
-    { limit?: number; nonSuspiciousOnly?: boolean },
-    PublicApiListResult
-  >
-)._handler;
-const listAuditPageHandler = (
-  listAuditPage as unknown as WrappedHandler<
-    { paginationOpts: { cursor: string | null; numItems: number } },
-    PublicListResult
-  >
-)._handler;
+const listPublicPageV4Handler = getTestHandler<PublicListArgs, PublicListResult>(listPublicPageV4);
+const listPublicApiPageV1Handler = getTestHandler<PublicListArgs, PublicApiListResult>(
+  listPublicApiPageV1,
+);
+const listRelatedByCategoryHandler = getTestHandler<
+  { skillId: string; categorySlug?: string; keywords: string[]; limit?: number },
+  { items: Array<{ skill: { slug: string }; ownerHandle: string | null }> }
+>(listRelatedByCategory);
+const listPublicTrendingPageHandler = getTestHandler<
+  { limit?: number; nonSuspiciousOnly?: boolean },
+  PublicApiListResult
+>(listPublicTrendingPage);
+const listAuditPageHandler = getTestHandler<
+  { paginationOpts: { cursor: string | null; numItems: number } },
+  PublicListResult
+>(listAuditPage);
 
 function makeSearchDigest(overrides: Record<string, unknown> = {}) {
   return {
@@ -133,6 +127,88 @@ function makeSearchDigest(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function makeOfficialFirstCategoryCtx(curatedDigests: Array<ReturnType<typeof makeSearchDigest>>) {
+  const digestsBySkillId = new Map(curatedDigests.map((digest) => [digest.skillId, digest]));
+  const query = vi.fn((table: string) => {
+    if (table === "officialPublishers") return { withIndex: () => ({ take: async () => [] }) };
+    if (table === "skillSearchDigest") {
+      return {
+        withIndex: vi.fn(
+          (
+            _indexName: string,
+            builder: (q: { eq: (field: string, value: string) => unknown }) => unknown,
+          ) => {
+            let skillId = "";
+            const queryBuilder = {
+              eq: (_field: string, value: string) => {
+                skillId = value;
+                return queryBuilder;
+              },
+            };
+            builder(queryBuilder);
+            return {
+              unique: vi.fn().mockResolvedValue(digestsBySkillId.get(skillId) ?? null),
+            };
+          },
+        ),
+      };
+    }
+    throw new Error(`Unexpected table: ${table}`);
+  });
+  return {
+    db: {
+      query,
+    },
+  };
+}
+
+function makeTopicFilteredCtx(
+  digests: Array<ReturnType<typeof makeSearchDigest>>,
+  options: { missingRecommendedScores?: boolean } = {},
+) {
+  const digestsBySkillId = new Map(digests.map((digest) => [digest.skillId, digest]));
+  const withIndex = vi.fn(
+    (
+      indexName: string,
+      builder: (q: {
+        eq: (field: string, value: unknown) => unknown;
+        lt: (field: string, value: unknown) => unknown;
+      }) => unknown,
+    ) => {
+      let skillId = "";
+      const queryBuilder = {
+        eq: (field: string, value: unknown) => {
+          if (field === "skillId") skillId = String(value);
+          return queryBuilder;
+        },
+        lt: () => queryBuilder,
+      };
+      builder(queryBuilder);
+      return {
+        first: vi
+          .fn()
+          .mockResolvedValue(
+            options.missingRecommendedScores && indexName.includes("recommended_score")
+              ? makeSearchDigest({ recommendedScore: undefined })
+              : null,
+          ),
+        unique: vi.fn().mockResolvedValue(digestsBySkillId.get(skillId) ?? null),
+      };
+    },
+  );
+  return {
+    withIndex,
+    db: {
+      query: vi.fn((table: string) => {
+        if (table !== "skillSearchDigest") throw new Error(`Unexpected table: ${table}`);
+        return {
+          withIndex,
+        };
+      }),
+    },
+  };
+}
+
 function legacyCursor(key: unknown[]): string {
   return JSON.stringify(key);
 }
@@ -147,7 +223,7 @@ class TestEqBuilder {
   }
 }
 
-function makeMissingRecommendedRankStatsCtx() {
+function makeMissingRecommendedScoresCtx() {
   const first = vi.fn(async () => makeSearchDigest({ statsStars: undefined }));
   const withIndex = vi.fn((_indexName: string, build: (q: TestEqBuilder) => unknown) => {
     build(new TestEqBuilder());
@@ -172,29 +248,615 @@ describe("public skill list deterministic cursors", () => {
     getPageMock.mockResolvedValue({ page: [], hasMore: false, indexKeys: [] });
   });
 
-  it("falls back to the updated index while default rank stats are missing", async () => {
-    const { ctx, withIndex } = makeMissingRecommendedRankStatsCtx();
+  it("rejects invalid topic filters instead of returning an unfiltered page", async () => {
+    const result = await listPublicPageV4Handler({} as never, {
+      topic: "!!!",
+      numItems: 10,
+    });
+
+    expect(result).toEqual({ page: [], hasMore: false, nextCursor: null });
+    expect(getPageMock).not.toHaveBeenCalled();
+  });
+
+  it("includes official publisher status on browse owners", async () => {
+    const digest = makeSearchDigest({
+      ownerPublisherId: "publishers:openclaw",
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+      ownerName: undefined,
+      ownerDisplayName: "OpenClaw",
+    });
+    getPageMock.mockResolvedValueOnce({
+      page: [digest],
+      hasMore: false,
+      indexKeys: [[undefined, digest.updatedAt, digest._id]],
+    });
+
+    const result = await listPublicPageV4Handler(
+      {
+        db: {
+          get: vi.fn().mockResolvedValue({ kind: "org" }),
+          query: vi.fn((table: string) => {
+            if (table !== "officialPublishers") {
+              throw new Error(`Unexpected table: ${table}`);
+            }
+            return indexedUnique(() => ({ publisherId: "publishers:openclaw" }));
+          }),
+        },
+      } as never,
+      { sort: "updated", numItems: 10 },
+    );
+
+    expect((result.page as Array<{ owner?: { official?: boolean } }>)[0]?.owner?.official).toBe(
+      true,
+    );
+  });
+
+  it("applies Official and New eligibility at the backend cursor boundary", async () => {
+    const officialNew = makeSearchDigest({
+      skillId: "skills:official-new",
+      slug: "official-new",
+      badges: { official: { byUserId: "users:admin", at: 200 } },
+      createdAt: 200,
+    });
+    const communityNew = makeSearchDigest({
+      skillId: "skills:community-new",
+      slug: "community-new",
+      createdAt: 200,
+    });
+    const officialOld = makeSearchDigest({
+      skillId: "skills:official-old",
+      slug: "official-old",
+      badges: { official: { byUserId: "users:admin", at: 50 } },
+      createdAt: 50,
+    });
+    getPageMock.mockResolvedValueOnce({
+      page: [officialNew, communityNew, officialOld],
+      hasMore: false,
+      indexKeys: [
+        [undefined, 200, officialNew.updatedAt, officialNew._id],
+        [undefined, 200, communityNew.updatedAt, communityNew._id],
+        [undefined, 50, officialOld.updatedAt, officialOld._id],
+      ],
+    });
+
+    const result = await listPublicPageV4Handler(
+      makeOfficialFirstCategoryCtx([officialNew, communityNew, officialOld]) as never,
+      {
+        officialOnly: true,
+        createdAfter: 100,
+        sort: "newest",
+        numItems: 10,
+      },
+    );
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official-new"]);
+  });
+
+  it("reads Official pages from the indexed curated projection", async () => {
+    const official = makeSearchDigest({
+      skillId: "skills:official",
+      slug: "official",
+      badges: { official: { byUserId: "users:admin", at: 2 } },
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const highlighted = makeSearchDigest({
+      skillId: "skills:highlighted",
+      slug: "highlighted",
+      badges: { highlighted: { byUserId: "users:admin", at: 1 } },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const ctx = makeOfficialFirstCategoryCtx([official, highlighted]);
+    getPageMock.mockResolvedValueOnce({
+      page: [official, highlighted],
+      hasMore: false,
+      indexKeys: [
+        [undefined, official.createdAt, official.updatedAt, "curatedSkillSearchDigest:official"],
+        [
+          undefined,
+          highlighted.createdAt,
+          highlighted.updatedAt,
+          "curatedSkillSearchDigest:highlighted",
+        ],
+      ],
+    });
+
+    const result = await listPublicPageV4Handler(ctx as never, {
+      officialOnly: true,
+      sort: "newest",
+      dir: "desc",
+      numItems: 10,
+    });
+
+    expect(getPageMock).toHaveBeenCalledTimes(1);
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      table: "curatedSkillSearchDigest",
+      index: "by_active_created",
+    });
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official"]);
+  });
+
+  it("continues through highlighted-only curated windows to reach Official rows", async () => {
+    const highlighted = makeSearchDigest({
+      skillId: "skills:highlighted",
+      slug: "highlighted",
+      badges: { highlighted: { byUserId: "users:admin", at: 2 } },
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const official = makeSearchDigest({
+      skillId: "skills:official",
+      slug: "official",
+      badges: { official: { byUserId: "users:admin", at: 1 } },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const highlightedIndexKey = [
+      undefined,
+      highlighted.createdAt,
+      highlighted.updatedAt,
+      "curatedSkillSearchDigest:highlighted",
+    ];
+    const ctx = makeOfficialFirstCategoryCtx([highlighted, official]);
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [highlighted],
+        hasMore: true,
+        indexKeys: [highlightedIndexKey],
+      })
+      .mockResolvedValueOnce({
+        page: [official],
+        hasMore: false,
+        indexKeys: [
+          [undefined, official.createdAt, official.updatedAt, "curatedSkillSearchDigest:official"],
+        ],
+      });
+
+    const result = await listPublicPageV4Handler(ctx as never, {
+      officialOnly: true,
+      sort: "newest",
+      numItems: 1,
+    });
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official"]);
+    expect(getPageMock).toHaveBeenCalledTimes(2);
+    expect(getPageMock.mock.calls[1]?.[1]).toMatchObject({
+      table: "curatedSkillSearchDigest",
+      startIndexKey: highlightedIndexKey,
+      startInclusive: false,
+    });
+  });
+
+  it("tags Official projection cursors before continuing on the curated index", async () => {
+    const official = makeSearchDigest({
+      skillId: "skills:official",
+      slug: "official",
+      badges: { official: { byUserId: "users:admin", at: 2 } },
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const indexKey = [
+      undefined,
+      official.createdAt,
+      official.updatedAt,
+      "curatedSkillSearchDigest:official",
+    ];
+    const ctx = makeOfficialFirstCategoryCtx([official]);
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [official],
+        hasMore: true,
+        indexKeys: [indexKey],
+      })
+      .mockResolvedValueOnce({ page: [], hasMore: false, indexKeys: [] });
+
+    const first = await listPublicPageV4Handler(ctx as never, {
+      officialOnly: true,
+      sort: "newest",
+      numItems: 1,
+    });
+    const second = await listPublicPageV4Handler(ctx as never, {
+      cursor: first.nextCursor!,
+      officialOnly: true,
+      sort: "newest",
+      numItems: 1,
+    });
+
+    expect(first.nextCursor).toMatch(/^skillofficial:/);
+    expect(second.nextCursor).toBeNull();
+    expect(getPageMock.mock.calls[1]?.[1]).toMatchObject({
+      table: "curatedSkillSearchDigest",
+      startIndexKey: indexKey,
+      startInclusive: false,
+    });
+  });
+
+  it("keeps pre-deploy Official cursors on the legacy projection", async () => {
+    const indexKey = [undefined, 2, 2, "skillSearchDigest:official"];
+    const legacyOfficialCursor = cursorForIndex("by_active_created", [
+      { __undef: 1 },
+      2,
+      2,
+      "skillSearchDigest:official",
+    ]);
+
+    await listPublicPageV4Handler(makeOfficialFirstCategoryCtx([]) as never, {
+      cursor: legacyOfficialCursor,
+      officialOnly: true,
+      sort: "newest",
+      numItems: 1,
+    });
+
+    expect(getPageMock).toHaveBeenCalledTimes(1);
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      table: "skillSearchDigest",
+      startIndexKey: indexKey,
+      startInclusive: false,
+    });
+  });
+
+  it("preserves the Official creation cutoff for non-creation sorts", async () => {
+    const recent = makeSearchDigest({
+      skillId: "skills:recent-official",
+      slug: "recent-official",
+      badges: { official: { byUserId: "users:admin", at: 2 } },
+      createdAt: 200,
+      updatedAt: 1,
+    });
+    const old = makeSearchDigest({
+      skillId: "skills:old-official",
+      slug: "old-official",
+      badges: { official: { byUserId: "users:admin", at: 1 } },
+      createdAt: 50,
+      updatedAt: 2,
+    });
+    getPageMock.mockResolvedValueOnce({
+      page: [old, recent],
+      hasMore: false,
+      indexKeys: [
+        [undefined, old.updatedAt, old._id],
+        [undefined, recent.updatedAt, recent._id],
+      ],
+    });
+
+    const result = await listPublicPageV4Handler(
+      makeOfficialFirstCategoryCtx([recent, old]) as never,
+      {
+        officialOnly: true,
+        createdAfter: 100,
+        sort: "updated",
+        numItems: 10,
+      },
+    );
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["recent-official"]);
+  });
+
+  it("starts ascending Official creation scans at the requested cutoff", async () => {
+    await listPublicPageV4Handler(makeOfficialFirstCategoryCtx([]) as never, {
+      officialOnly: true,
+      createdAfter: 100,
+      sort: "newest",
+      dir: "asc",
+      numItems: 10,
+    });
+
+    expect(getPageMock).toHaveBeenCalledTimes(1);
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      table: "curatedSkillSearchDigest",
+      index: "by_active_created",
+      startIndexKey: [undefined, 100],
+      startInclusive: true,
+    });
+  });
+
+  it("ends descending New pagination when the creation window boundary is reached", async () => {
+    const recent = makeSearchDigest({
+      skillId: "skills:recent",
+      slug: "recent",
+      createdAt: 200,
+    });
+    const old = makeSearchDigest({
+      skillId: "skills:old",
+      slug: "old",
+      createdAt: 99,
+    });
+    getPageMock.mockResolvedValueOnce({
+      page: [recent, old],
+      hasMore: true,
+      indexKeys: [
+        [undefined, recent.createdAt, recent.updatedAt, recent._id],
+        [undefined, old.createdAt, old.updatedAt, old._id],
+      ],
+    });
+
+    const result = await listPublicPageV4Handler({} as never, {
+      createdAfter: 100,
+      sort: "newest",
+      dir: "desc",
+      numItems: 10,
+    });
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["recent"]);
+    expect(result.hasMore).toBe(false);
+    expect(result.nextCursor).toBeNull();
+    expect(getPageMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the topic digest index for topic-filtered recommended browse", async () => {
+    const digest = makeSearchDigest({
+      skillId: "skills:calendar",
+      slug: "calendar",
+      topics: ["Calendar", "Official"],
+    });
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        {
+          skillId: digest.skillId,
+          topic: "calendar",
+          softDeletedAt: undefined,
+          isSuspicious: false,
+          updatedAt: digest.updatedAt,
+        },
+      ],
+      hasMore: false,
+      indexKeys: [[undefined, "calendar", digest.updatedAt, "skillTopicSearchDigest:calendar"]],
+    });
+
+    const result = await listPublicPageV4Handler(makeTopicFilteredCtx([digest]) as never, {
+      topic: "calendar",
+      sort: "recommended",
+      numItems: 10,
+    });
+
+    expect(getPageMock).toHaveBeenCalledTimes(1);
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      table: "skillTopicSearchDigest",
+      index: "by_active_topic_recommended_score",
+      startIndexKey: [undefined, "calendar"],
+      endIndexKey: [undefined, "calendar"],
+    });
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["calendar"]);
+  });
+
+  it("uses the selected sort index for topic-filtered browse", async () => {
+    const digest = makeSearchDigest({
+      skillId: "skills:calendar",
+      slug: "calendar",
+      topics: ["Calendar"],
+      statsDownloads: 42,
+    });
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        {
+          skillId: digest.skillId,
+          topic: "calendar",
+          statsDownloads: digest.statsDownloads,
+          updatedAt: digest.updatedAt,
+        },
+      ],
+      hasMore: false,
+      indexKeys: [
+        [
+          undefined,
+          "calendar",
+          digest.statsDownloads,
+          digest.updatedAt,
+          "skillTopicSearchDigest:calendar",
+        ],
+      ],
+    });
+
+    await listPublicPageV4Handler(makeTopicFilteredCtx([digest]) as never, {
+      topic: "calendar",
+      sort: "downloads",
+      numItems: 10,
+    });
+
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      table: "skillTopicSearchDigest",
+      index: "by_active_topic_downloads",
+      startIndexKey: [undefined, "calendar"],
+      endIndexKey: [undefined, "calendar"],
+    });
+  });
+
+  it("keeps topic recommended browse on the recommended score index when scores are missing", async () => {
+    const firstDigest = makeSearchDigest({
+      skillId: "skills:calendar-one",
+      slug: "calendar-one",
+      topics: ["Calendar"],
+      updatedAt: 10,
+    });
+    const secondDigest = makeSearchDigest({
+      skillId: "skills:calendar-two",
+      slug: "calendar-two",
+      topics: ["Calendar"],
+      updatedAt: 9,
+    });
+    const firstIndexKey = [
+      undefined,
+      "calendar",
+      firstDigest.updatedAt,
+      100,
+      "skillTopicSearchDigest:calendar-one",
+    ];
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [
+          {
+            skillId: firstDigest.skillId,
+            topic: "calendar",
+            updatedAt: firstDigest.updatedAt,
+          },
+        ],
+        hasMore: true,
+        indexKeys: [firstIndexKey],
+      })
+      .mockResolvedValueOnce({
+        page: [
+          {
+            skillId: secondDigest.skillId,
+            topic: "calendar",
+            updatedAt: secondDigest.updatedAt,
+          },
+        ],
+        hasMore: false,
+        indexKeys: [
+          [
+            undefined,
+            "calendar",
+            secondDigest.updatedAt,
+            200,
+            "skillTopicSearchDigest:calendar-two",
+          ],
+        ],
+      });
+    const ctx = makeTopicFilteredCtx([firstDigest, secondDigest], {
+      missingRecommendedScores: true,
+    }) as never;
+
+    const first = await listPublicPageV4Handler(ctx, {
+      topic: "calendar",
+      sort: "recommended",
+      numItems: 1,
+    });
+    const second = await listPublicPageV4Handler(ctx, {
+      cursor: first.nextCursor!,
+      topic: "calendar",
+      sort: "recommended",
+      numItems: 1,
+    });
+
+    expect(first.nextCursor).not.toBeNull();
+    expect(second.nextCursor).toBeNull();
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      index: "by_active_topic_recommended_score",
+      startIndexKey: [undefined, "calendar"],
+      startInclusive: true,
+    });
+    expect(getPageMock.mock.calls[1]?.[1]).toMatchObject({
+      index: "by_active_topic_recommended_score",
+      startIndexKey: firstIndexKey,
+      startInclusive: false,
+    });
+  });
+
+  it("paginates topic browse from the selected sort's full self-describing cursor", async () => {
+    const firstDigest = makeSearchDigest({
+      skillId: "skills:calendar-one",
+      slug: "calendar-one",
+      topics: ["Calendar"],
+      statsDownloads: 42,
+      updatedAt: 10,
+    });
+    const secondDigest = makeSearchDigest({
+      skillId: "skills:calendar-two",
+      slug: "calendar-two",
+      topics: ["Calendar"],
+      statsDownloads: 21,
+      updatedAt: 9,
+    });
+    const firstIndexKey = [
+      undefined,
+      "calendar",
+      firstDigest.statsDownloads,
+      firstDigest.updatedAt,
+      100,
+      "skillTopicSearchDigest:calendar-one",
+    ];
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [
+          {
+            skillId: firstDigest.skillId,
+            topic: "calendar",
+            statsDownloads: firstDigest.statsDownloads,
+            updatedAt: firstDigest.updatedAt,
+          },
+        ],
+        hasMore: true,
+        indexKeys: [firstIndexKey],
+      })
+      .mockResolvedValueOnce({
+        page: [
+          {
+            skillId: secondDigest.skillId,
+            topic: "calendar",
+            statsDownloads: secondDigest.statsDownloads,
+            updatedAt: secondDigest.updatedAt,
+          },
+        ],
+        hasMore: false,
+        indexKeys: [
+          [
+            undefined,
+            "calendar",
+            secondDigest.statsDownloads,
+            secondDigest.updatedAt,
+            200,
+            "skillTopicSearchDigest:calendar-two",
+          ],
+        ],
+      });
+    const ctx = makeTopicFilteredCtx([firstDigest, secondDigest]) as never;
+
+    const first = await listPublicPageV4Handler(ctx, {
+      topic: "calendar",
+      sort: "downloads",
+      numItems: 1,
+    });
+    const second = await listPublicPageV4Handler(ctx, {
+      cursor: first.nextCursor!,
+      topic: "calendar",
+      sort: "downloads",
+      numItems: 1,
+    });
+
+    expect(first.nextCursor).not.toBeNull();
+    expect(second.nextCursor).toBeNull();
+    expect(getPageMock.mock.calls[1]?.[1]).toMatchObject({
+      index: "by_active_topic_downloads",
+      startIndexKey: firstIndexKey,
+      startInclusive: false,
+    });
+  });
+
+  it("falls back to the recommended rank index while recommendation scores are missing", async () => {
+    const { ctx, withIndex } = makeMissingRecommendedScoresCtx();
 
     await listPublicPageV4Handler(ctx, {
       numItems: 10,
     });
 
     expect(withIndex.mock.calls.map(([indexName]) => indexName)).toEqual([
-      "by_active_stats_stars",
-      "by_active_stats_installs_all_time",
-      "by_active_stats_downloads",
+      "by_active_recommended_score",
     ]);
     expect(getPageMock).toHaveBeenCalledTimes(1);
     expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
-      index: "by_active_updated",
+      index: "by_active_recommended_rank",
       startIndexKey: [undefined],
       endIndexKey: [undefined],
       startInclusive: true,
     });
   });
 
-  it("falls back to the non-suspicious updated index while default rank stats are missing", async () => {
-    const { ctx, withIndex } = makeMissingRecommendedRankStatsCtx();
+  it("falls back to the non-suspicious recommended rank index while recommendation scores are missing", async () => {
+    const { ctx, withIndex } = makeMissingRecommendedScoresCtx();
 
     await listPublicApiPageV1Handler(ctx, {
       numItems: 10,
@@ -203,13 +865,11 @@ describe("public skill list deterministic cursors", () => {
     });
 
     expect(withIndex.mock.calls.map(([indexName]) => indexName)).toEqual([
-      "by_nonsuspicious_stars",
-      "by_nonsuspicious_installs",
-      "by_nonsuspicious_downloads",
+      "by_nonsuspicious_recommended_score",
     ]);
     expect(getPageMock).toHaveBeenCalledTimes(1);
     expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
-      index: "by_nonsuspicious_updated",
+      index: "by_nonsuspicious_recommended_rank",
       startIndexKey: [undefined, false],
       endIndexKey: [undefined, false],
       startInclusive: true,
@@ -348,7 +1008,78 @@ describe("public skill list deterministic cursors", () => {
     });
   });
 
-  it("applies token-based category filters while scanning public list pages", async () => {
+  it("paginates a slug prefix through the normalized-slug index", async () => {
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [],
+        hasMore: true,
+        indexKeys: [[undefined, "aigroup-alpha", 200, "skillSearchDigest:alpha"]],
+      })
+      .mockResolvedValueOnce({
+        page: [],
+        hasMore: false,
+        indexKeys: [[undefined, "aigroup-beta", 300, "skillSearchDigest:beta"]],
+      });
+
+    const first = await listPublicApiPageV1Handler({} as never, {
+      prefix: "aigroup-",
+      numItems: 1,
+    });
+
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      index: "by_active_normalized_slug",
+      startIndexKey: [undefined, "aigroup-"],
+      startInclusive: true,
+      endIndexKey: [undefined, "aigroup-\uffff"],
+      endInclusive: false,
+      order: "asc",
+    });
+    expect(first.nextCursor).not.toBeNull();
+
+    const second = await listPublicApiPageV1Handler({} as never, {
+      prefix: "aigroup-",
+      cursor: first.nextCursor!,
+      numItems: 1,
+    });
+
+    expect(getPageMock.mock.calls[1]?.[1]).toMatchObject({
+      index: "by_active_normalized_slug",
+      startIndexKey: [undefined, "aigroup-alpha", 200, "skillSearchDigest:alpha"],
+      startInclusive: false,
+    });
+    expect(second.nextCursor).toBeNull();
+  });
+
+  it("does not reuse a prefix cursor for a different prefix", async () => {
+    getPageMock.mockResolvedValueOnce({
+      page: [],
+      hasMore: false,
+      indexKeys: [],
+    });
+    const cursor = `skillprefix:${JSON.stringify({
+      prefix: "aigroup-",
+      cursor: cursorForIndex("by_active_normalized_slug", [
+        { __undef: 1 },
+        "aigroup-alpha",
+        200,
+        "skillSearchDigest:alpha",
+      ]),
+    })}`;
+
+    await listPublicApiPageV1Handler({} as never, {
+      prefix: "ai",
+      cursor,
+      numItems: 1,
+    });
+
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      index: "by_active_normalized_slug",
+      startIndexKey: [undefined, "ai"],
+      startInclusive: true,
+    });
+  });
+
+  it("does not apply inferred category filters while scanning public list pages", async () => {
     getPageMock.mockResolvedValueOnce({
       page: [
         makeDigest({
@@ -375,7 +1106,7 @@ describe("public skill list deterministic cursors", () => {
       {} as never,
       {
         categoryKeywords: ["dev", "debug", "lint", "test", "build"],
-        categorySlug: "dev-tools",
+        categorySlug: "development",
         nonSuspiciousOnly: false,
         numItems: 10,
         sort: "downloads",
@@ -389,9 +1120,331 @@ describe("public skill list deterministic cursors", () => {
         index: "by_active_stats_downloads",
       }),
     );
+    expect(result.page).toEqual([]);
+  });
+
+  it("uses a stored category without requiring matching inference keywords", async () => {
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        makeDigest({
+          slug: "navigation-without-screens",
+          displayName: "Navigation Without Screens",
+          summary: "Physical navigation skills without digital devices.",
+          categories: ["development"],
+          statsDownloads: 22,
+        }),
+      ],
+      hasMore: false,
+      indexKeys: [[undefined, 22, 1]],
+    });
+
+    const result = await listPublicPageV4Handler({} as never, {
+      categoryKeywords: ["dev", "debug", "lint", "test", "build"],
+      categorySlug: "development",
+      nonSuspiciousOnly: false,
+      numItems: 10,
+      sort: "downloads",
+    });
+
     expect(
       (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
-    ).toEqual(["developer-utils"]);
+    ).toEqual(["navigation-without-screens"]);
+  });
+
+  it("does not exclude Other skills by inferred keywords", async () => {
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        makeDigest({
+          slug: "explicit-code-calendar-helper",
+          displayName: "Explicit Code Calendar Helper",
+          summary: "API utilities for calendar workflows.",
+          categories: ["other"],
+          statsDownloads: 22,
+        }),
+        makeDigest({
+          slug: "implicit-code-calendar-helper",
+          displayName: "Implicit Code Calendar Helper",
+          summary: "API utilities for calendar workflows.",
+          statsDownloads: 21,
+        }),
+      ],
+      hasMore: false,
+      indexKeys: [
+        [undefined, 22, 1],
+        [undefined, 21, 2],
+      ],
+    });
+
+    const result = await listPublicPageV4Handler({} as never, {
+      categorySlug: "other",
+      excludeCategoryKeywords: ["code", "api", "calendar"],
+      nonSuspiciousOnly: false,
+      numItems: 10,
+      sort: "downloads",
+    });
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["explicit-code-calendar-helper", "implicit-code-calendar-helper"]);
+  });
+
+  it("paginates curated category skills before community fallback", async () => {
+    const official = makeSearchDigest({
+      skillId: "skills:official-dev",
+      slug: "official-dev",
+      displayName: "Official Dev",
+      categories: ["development"],
+      badges: { official: { byUserId: "users:admin", at: 1 } },
+      updatedAt: 1,
+    });
+    const community = makeSearchDigest({
+      skillId: "skills:community-dev",
+      slug: "community-dev",
+      displayName: "Community Dev",
+      categories: ["development"],
+      updatedAt: 2,
+    });
+    const ctx = makeOfficialFirstCategoryCtx([official]);
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [official],
+        hasMore: false,
+        indexKeys: [[undefined, 1, 1, "curatedSkillSearchDigest:official-dev"]],
+      })
+      .mockResolvedValueOnce({
+        page: [community, official],
+        hasMore: false,
+        indexKeys: [
+          [undefined, 2, 2, "skillSearchDigest:community-dev"],
+          [undefined, 1, 1, "skillSearchDigest:official-dev"],
+        ],
+      })
+      .mockResolvedValueOnce({
+        page: [community, official],
+        hasMore: false,
+        indexKeys: [
+          [undefined, 2, 2, "skillSearchDigest:community-dev"],
+          [undefined, 1, 1, "skillSearchDigest:official-dev"],
+        ],
+      })
+      .mockResolvedValueOnce({
+        page: [official],
+        hasMore: false,
+        indexKeys: [[undefined, 1, 1, "skillSearchDigest:official-dev"]],
+      });
+
+    const first = await listPublicPageV4Handler(ctx as never, {
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+    expect(
+      (first.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official-dev"]);
+    expect(first.hasMore).toBe(true);
+
+    const second = await listPublicPageV4Handler(ctx as never, {
+      cursor: first.nextCursor!,
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+    expect(
+      (second.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["community-dev"]);
+    expect(second.hasMore).toBe(true);
+
+    const third = await listPublicPageV4Handler(ctx as never, {
+      cursor: second.nextCursor!,
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+    expect(third.page).toEqual([]);
+    expect(third.nextCursor).toBeNull();
+  });
+
+  it("does not advertise an empty community page after a full curated category page", async () => {
+    const official = makeSearchDigest({
+      skillId: "skills:official-dev",
+      slug: "official-dev",
+      displayName: "Official Dev",
+      categories: ["development"],
+      badges: { official: { byUserId: "users:admin", at: 1 } },
+      updatedAt: 1,
+    });
+    const ctx = makeOfficialFirstCategoryCtx([official]);
+    getPageMock.mockResolvedValue({
+      page: [official],
+      hasMore: false,
+      indexKeys: [[undefined, 1, 1, "skillSearchDigest:official-dev"]],
+    });
+
+    const result = await listPublicPageV4Handler(ctx as never, {
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official-dev"]);
+    expect(result.hasMore).toBe(false);
+    expect(result.nextCursor).toBeNull();
+  });
+
+  it("uses the indexed curated projection instead of a capped badge list", async () => {
+    const official = makeSearchDigest({
+      skillId: "skills:older-official-dev",
+      slug: "older-official-dev",
+      displayName: "Older Official Dev",
+      categories: ["development"],
+      badges: { official: { byUserId: "users:admin", at: 1 } },
+      updatedAt: 1,
+    });
+    const ctx = makeOfficialFirstCategoryCtx([official]);
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [official],
+        hasMore: false,
+        indexKeys: [[undefined, 1, 1, "curatedSkillSearchDigest:older-official-dev"]],
+      })
+      .mockResolvedValueOnce({ page: [], hasMore: false, indexKeys: [] });
+
+    const result = await listPublicPageV4Handler(ctx as never, {
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["older-official-dev"]);
+    expect(getPageMock.mock.calls[0]?.[1]).toMatchObject({
+      table: "curatedSkillSearchDigest",
+      index: "by_active_updated",
+    });
+    expect(ctx.db.query).not.toHaveBeenCalledWith("skillBadges");
+  });
+
+  it("hydrates only curated rows that match the requested category page", async () => {
+    const research = makeSearchDigest({
+      skillId: "skills:official-research",
+      slug: "official-research",
+      displayName: "Official Research",
+      categories: ["research"],
+      badges: { official: { byUserId: "users:admin", at: 2 } },
+      updatedAt: 2,
+    });
+    const development = makeSearchDigest({
+      skillId: "skills:official-dev",
+      slug: "official-dev",
+      displayName: "Official Dev",
+      categories: ["development"],
+      badges: { highlighted: { byUserId: "users:admin", at: 1 } },
+      updatedAt: 1,
+    });
+    const ctx = makeOfficialFirstCategoryCtx([research, development]);
+    getPageMock
+      .mockResolvedValueOnce({
+        page: [research, development],
+        hasMore: false,
+        indexKeys: [
+          [undefined, 2, 2, "curatedSkillSearchDigest:official-research"],
+          [undefined, 1, 1, "curatedSkillSearchDigest:official-dev"],
+        ],
+      })
+      .mockResolvedValueOnce({ page: [], hasMore: false, indexKeys: [] });
+
+    const result = await listPublicPageV4Handler(ctx as never, {
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+
+    expect(
+      (result.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official-dev"]);
+    expect(ctx.db.query).toHaveBeenCalledTimes(1);
+    expect(ctx.db.query).toHaveBeenCalledWith("skillSearchDigest");
+  });
+
+  it("preserves community scan progress after a sparse category probe", async () => {
+    const official = makeSearchDigest({
+      skillId: "skills:official-dev",
+      slug: "official-dev",
+      displayName: "Official Dev",
+      categories: ["development"],
+      badges: { official: { byUserId: "users:admin", at: 1 } },
+      updatedAt: 1,
+    });
+    const community = makeSearchDigest({
+      skillId: "skills:community-dev",
+      slug: "community-dev",
+      displayName: "Community Dev",
+      categories: ["development"],
+      updatedAt: 2,
+    });
+    const ctx = makeOfficialFirstCategoryCtx([official]);
+    getPageMock.mockResolvedValueOnce({
+      page: [official],
+      hasMore: false,
+      indexKeys: [[undefined, 1, 1, "curatedSkillSearchDigest:official-dev"]],
+    });
+    for (let downloads = 100; downloads > 96; downloads -= 1) {
+      getPageMock.mockResolvedValueOnce({
+        page: [
+          makeSearchDigest({
+            skillId: `skills:research-${downloads}`,
+            slug: `research-${downloads}`,
+            categories: ["research"],
+            statsDownloads: downloads,
+          }),
+        ],
+        hasMore: true,
+        indexKeys: [[undefined, downloads, downloads, `skillSearchDigest:research-${downloads}`]],
+      });
+    }
+    getPageMock.mockResolvedValueOnce({
+      page: [community],
+      hasMore: false,
+      indexKeys: [[undefined, 2, 2, "skillSearchDigest:community-dev"]],
+    });
+
+    const first = await listPublicPageV4Handler(ctx as never, {
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+    expect(
+      (first.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["official-dev"]);
+    expect(first.hasMore).toBe(true);
+
+    const second = await listPublicPageV4Handler(ctx as never, {
+      cursor: first.nextCursor!,
+      categorySlug: "development",
+      officialFirst: true,
+      numItems: 1,
+      sort: "updated",
+    });
+
+    expect(
+      (second.page as Array<{ skill: { slug: string } }>).map((entry) => entry.skill.slug),
+    ).toEqual(["community-dev"]);
+    expect(getPageMock.mock.calls[5]?.[1].startIndexKey).toEqual([
+      undefined,
+      97,
+      97,
+      "skillSearchDigest:research-97",
+    ]);
   });
 
   it("continues filtered public list pagination across empty scan windows", async () => {
@@ -454,6 +1507,32 @@ describe("public skill list deterministic cursors", () => {
     expect(result.items[0]).toMatchObject({ latestVersion: null });
   });
 
+  it("carries author topics through the public API list", async () => {
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        makeSearchDigest({
+          topics: ["Calendar", "Official"],
+        }),
+      ],
+      hasMore: false,
+      indexKeys: [],
+    });
+
+    const result = await listPublicApiPageV1Handler({} as never, {
+      numItems: 10,
+      sort: "updated",
+    });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      ownerHandle: "owner",
+      skill: {
+        slug: "demo",
+        topics: ["Calendar", "Official"],
+      },
+    });
+  });
+
   it("keeps verified legacy API list latest versions without owner markers", async () => {
     getPageMock.mockResolvedValueOnce({
       page: [
@@ -487,6 +1566,111 @@ describe("public skill list deterministic cursors", () => {
     expect(result.items[0]).toMatchObject({
       latestVersion: {
         version: "1.0.0",
+      },
+    });
+  });
+
+  it("carries denormalized latest-version descriptions through the public API list", async () => {
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        makeSearchDigest({
+          latestVersionSummary: {
+            version: "1.0.0",
+            createdAt: 9,
+            changelog: "initial",
+            changelogSource: "user",
+            description: "Long-form frontmatter description.",
+            clawdis: {
+              requires: { env: ["HA_TOKEN"] },
+            },
+          },
+        }),
+      ],
+      hasMore: false,
+      indexKeys: [],
+    });
+
+    const result = await listPublicApiPageV1Handler({} as never, {
+      numItems: 10,
+      sort: "updated",
+    });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      latestVersion: {
+        parsed: {
+          description: "Long-form frontmatter description.",
+          clawdis: {
+            requires: { env: ["HA_TOKEN"] },
+          },
+        },
+      },
+    });
+  });
+
+  it("loads the approved digest version directly for a pending update", async () => {
+    const get = vi.fn(async (id: string) =>
+      id === "skillVersions:approved"
+        ? {
+            _id: id,
+            skillId: "skills:demo",
+            version: "1.0.0",
+            createdAt: 8,
+            changelog: "approved",
+            softDeletedAt: undefined,
+          }
+        : null,
+    );
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        makeSearchDigest({
+          moderationReason: "pending.scan",
+          stats: { downloads: 0, stars: 0, versions: 2, comments: 0 },
+          latestVersionId: "skillVersions:pending",
+          publicVersion: {
+            status: "available",
+            versionId: "skillVersions:approved",
+          },
+        }),
+      ],
+      hasMore: false,
+      indexKeys: [],
+    });
+
+    const result = await listPublicApiPageV1Handler({ db: { get } } as never, {
+      numItems: 10,
+      sort: "updated",
+    });
+
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith("skillVersions:approved");
+    expect(result.items[0]).toMatchObject({
+      latestVersion: {
+        version: "1.0.0",
+      },
+    });
+  });
+
+  it("carries topics through the public API list projection", async () => {
+    getPageMock.mockResolvedValueOnce({
+      page: [
+        makeSearchDigest({
+          topics: ["Calendar", "Scheduling"],
+        }),
+      ],
+      hasMore: false,
+      indexKeys: [],
+    });
+
+    const result = await listPublicApiPageV1Handler({} as never, {
+      numItems: 10,
+      sort: "updated",
+    });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      skill: {
+        topics: ["Calendar", "Scheduling"],
       },
     });
   });
@@ -531,6 +1715,97 @@ describe("public skill list deterministic cursors", () => {
 
     expect(result.items).toHaveLength(1);
     expect(result.items[0]).toMatchObject({ latestVersion: null });
+  });
+
+  it("falls back to the general trending snapshot during non-suspicious rollout", async () => {
+    const digest = makeSearchDigest();
+    const requestedKinds: string[] = [];
+    const ctx = {
+      db: {
+        query: vi.fn((table: string) => {
+          if (table === "skillLeaderboards") {
+            return {
+              withIndex: vi.fn(
+                (
+                  _indexName: string,
+                  builder: (q: { eq: (field: string, value: string) => unknown }) => unknown,
+                ) => {
+                  const queryBuilder = {
+                    eq: (_field: string, value: string) => {
+                      requestedKinds.push(value);
+                      return queryBuilder;
+                    },
+                  };
+                  builder(queryBuilder);
+                  return {
+                    order: () => ({
+                      first: async () =>
+                        requestedKinds.at(-1) === "trending_non_suspicious"
+                          ? null
+                          : { items: [{ skillId: "skills:demo" }] },
+                    }),
+                  };
+                },
+              ),
+            };
+          }
+          if (table === "skillSearchDigest") {
+            return {
+              withIndex: () => ({
+                unique: async () => digest,
+              }),
+            };
+          }
+          throw new Error(`unexpected table ${table}`);
+        }),
+      },
+    };
+
+    const result = await listPublicTrendingPageHandler(ctx as never, {
+      limit: 10,
+      nonSuspiciousOnly: true,
+    });
+
+    expect(requestedKinds).toEqual(["trending_non_suspicious", "trending"]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ skill: { slug: "demo" } });
+  });
+
+  it("warms trending with recent public skills before the first snapshot exists", async () => {
+    const digest = makeSearchDigest({ updatedAt: 12 });
+    const ctx = {
+      db: {
+        query: vi.fn((table: string) => {
+          if (table === "skillLeaderboards") {
+            return {
+              withIndex: () => ({
+                order: () => ({
+                  first: async () => null,
+                }),
+              }),
+            };
+          }
+          if (table === "skillSearchDigest") {
+            return {
+              withIndex: () => ({
+                order: () => ({
+                  take: async () => [digest],
+                }),
+              }),
+            };
+          }
+          throw new Error(`unexpected table ${table}`);
+        }),
+      },
+    };
+
+    const result = await listPublicTrendingPageHandler(ctx as never, {
+      limit: 10,
+      nonSuspiciousOnly: true,
+    });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({ skill: { slug: "demo" } });
   });
 
   it("keeps verified legacy trending latest versions without owner markers", async () => {
@@ -581,11 +1856,49 @@ describe("public skill list deterministic cursors", () => {
     });
   });
 
+  it("orders public audit skills by downloads", async () => {
+    const digest = makeSearchDigest({ latestVersionId: undefined });
+    const withIndex = vi.fn(() => ({
+      order: vi.fn(() => ({
+        paginate: vi.fn().mockResolvedValue({
+          page: [digest],
+          isDone: true,
+          continueCursor: "",
+        }),
+      })),
+    }));
+    const ctx = {
+      db: {
+        query: vi.fn((table: string) => {
+          if (table !== "skillSearchDigest") throw new Error(`unexpected table ${table}`);
+          return { withIndex };
+        }),
+        get: vi.fn(),
+      },
+    };
+
+    const result = await listAuditPageHandler(ctx as never, {
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(result.page).toHaveLength(1);
+    expect(withIndex).toHaveBeenCalledWith("by_active_stats_downloads", expect.any(Function));
+  });
+
   it("drops audit latest versions that resolve to another skill", async () => {
     const digest = makeSearchDigest({
       latestVersionId: "skillVersions:other",
       latestVersionSkillId: undefined,
     });
+    const withIndex = vi.fn(() => ({
+      order: vi.fn(() => ({
+        paginate: vi.fn().mockResolvedValue({
+          page: [digest],
+          isDone: true,
+          continueCursor: "",
+        }),
+      })),
+    }));
     const ctx = {
       db: {
         get: vi.fn(async (id: string) => {
@@ -607,17 +1920,7 @@ describe("public skill list deterministic cursors", () => {
         }),
         query: vi.fn((table: string) => {
           if (table !== "skillSearchDigest") throw new Error(`unexpected table ${table}`);
-          return {
-            withIndex: vi.fn(() => ({
-              order: vi.fn(() => ({
-                paginate: vi.fn().mockResolvedValue({
-                  page: [digest],
-                  isDone: true,
-                  continueCursor: "",
-                }),
-              })),
-            })),
-          };
+          return { withIndex };
         }),
       },
     };
@@ -719,6 +2022,9 @@ describe("skills.listRelatedByCategory", () => {
       return { order };
     });
     const query = vi.fn((table: string) => {
+      if (table === "officialPublishers") {
+        return indexedUnique(() => null);
+      }
       if (table !== "skillSearchDigest") throw new Error(`Unexpected query table: ${table}`);
       return { withIndex };
     });
@@ -740,7 +2046,7 @@ describe("skills.listRelatedByCategory", () => {
     expect(result.items[0]?.ownerHandle).toBe("owner");
   });
 
-  it("does not match generated dev slug prefixes as Dev Tools suggestions", async () => {
+  it("does not use inferred categories for related skill suggestions", async () => {
     const digests = [
       makeDigest({
         skillId: "skills:current",
@@ -788,20 +2094,52 @@ describe("skills.listRelatedByCategory", () => {
       return { order };
     });
     const query = vi.fn((table: string) => {
+      if (table === "officialPublishers") {
+        return indexedUnique(() => null);
+      }
       if (table !== "skillSearchDigest") throw new Error(`Unexpected query table: ${table}`);
       return { withIndex };
     });
 
     const result = await listRelatedByCategoryHandler({ db: { query } } as never, {
       skillId: "skills:current",
-      categorySlug: "dev-tools",
+      categorySlug: "development",
       keywords: ["dev", "debug", "lint", "test", "build"],
       limit: 3,
     });
 
-    expect(result.items.map((entry) => entry.skill.slug)).toEqual([
-      "developer-utils",
-      "build-runner",
-    ]);
+    expect(result.items).toEqual([]);
+  });
+
+  it("uses explicit categories without requiring inference keywords for suggestions", async () => {
+    const explicitlyCategorized = makeDigest({
+      slug: "navigation-without-screens",
+      displayName: "Navigation Without Screens",
+      summary: "Physical navigation skills without digital devices.",
+      categories: ["development"],
+      statsDownloads: 22,
+    });
+    const take = vi.fn().mockResolvedValue([explicitlyCategorized]);
+    const order = vi.fn(() => ({ take }));
+    const eq = vi.fn(() => ({ eq }));
+    const withIndex = vi.fn((_index: string, builder: (q: { eq: typeof eq }) => void) => {
+      builder({ eq });
+      return { order };
+    });
+    const query = vi.fn((table: string) => {
+      if (table === "officialPublishers") {
+        return indexedUnique(() => null);
+      }
+      return { withIndex };
+    });
+
+    const result = await listRelatedByCategoryHandler({ db: { query } } as never, {
+      skillId: "skills:current",
+      categorySlug: "development",
+      keywords: ["dev", "debug", "lint", "test", "build"],
+      limit: 3,
+    });
+
+    expect(result.items.map((entry) => entry.skill.slug)).toEqual(["navigation-without-screens"]);
   });
 });

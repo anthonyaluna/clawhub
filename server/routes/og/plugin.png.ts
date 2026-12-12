@@ -1,18 +1,17 @@
-import { Resvg } from "@resvg/resvg-wasm";
 import { defineEventHandler, getQuery, getRequestHost, setHeader } from "h3";
-import { fetchImageDataUrl } from "../../og/fetchImageDataUrl";
+import { fetchImageDataUrl, fetchPublisherProfileImageDataUrl } from "../../og/fetchImageDataUrl";
 import { fetchPluginOgMeta } from "../../og/fetchPluginOgMeta";
-import { formatOgStat } from "../../og/formatOgStats";
+import { resolveOgDownloadsDisplay } from "../../og/formatOgStats";
 import {
   ensureResvgWasm,
-  FONT_MONO,
-  FONT_SANS,
   getFontBuffers,
   getMarkDataUrl,
   getWatermarkDataUrl,
 } from "../../og/ogAssets";
+import { cleanString, getApiBase } from "../../og/ogRequest";
 import { buildPluginOgSvg } from "../../og/pluginOgSvg";
 import { pngResponse } from "../../og/pngResponse";
+import { buildOgDownloadsStat } from "../../og/registryOgSvg";
 
 type OgQuery = {
   name?: string;
@@ -20,37 +19,10 @@ type OgQuery = {
   title?: string;
   description?: string;
   downloads?: string;
-  audit?: string;
+  installs?: string;
   avatar?: string;
   v?: string;
 };
-
-function cleanString(value: unknown) {
-  if (typeof value !== "string") return "";
-  return value.trim();
-}
-
-function getApiBase(eventHost: string | null) {
-  const direct = process.env.VITE_CONVEX_SITE_URL?.trim();
-  if (direct) return direct;
-
-  const site = process.env.SITE_URL?.trim() || process.env.VITE_SITE_URL?.trim();
-  if (site) return site;
-
-  if (eventHost) return `https://${eventHost}`;
-  return "https://clawhub.ai";
-}
-
-function getAuditLabel(status: string | null | undefined) {
-  const normalized = status?.trim().toLowerCase();
-  if (normalized === "malicious") return "Audit BLOCK";
-  if (normalized === "suspicious") return "Audit REVIEW";
-  if (normalized === "clean" || normalized === "benign" || normalized === "pass") {
-    return "Audit PASS";
-  }
-  if (normalized === "pending" || normalized === "not-run") return "Audit PENDING";
-  return "Audit UNKNOWN";
-}
 
 export default defineEventHandler(async (event) => {
   const query = getQuery(event) as OgQuery;
@@ -63,8 +35,6 @@ export default defineEventHandler(async (event) => {
   const ownerFromQuery = cleanString(query.owner);
   const titleFromQuery = cleanString(query.title);
   const descriptionFromQuery = cleanString(query.description);
-  const downloadsFromQuery = cleanString(query.downloads);
-  const auditFromQuery = cleanString(query.audit);
   const avatarFromQuery = cleanString(query.avatar);
   const needFetch = !ownerFromQuery || !titleFromQuery || !descriptionFromQuery;
   const meta = needFetch ? await fetchPluginOgMeta(name, getApiBase(getRequestHost(event))) : null;
@@ -83,7 +53,12 @@ export default defineEventHandler(async (event) => {
     getWatermarkDataUrl(),
     ensureResvgWasm().then(() => getFontBuffers()),
   ]);
-  const avatarDataUrl = await fetchImageDataUrl(avatarFromQuery || meta?.ownerImage);
+  // The card shows the plugin's own icon; the publisher avatar is only a fallback.
+  const pluginIconDataUrl = avatarFromQuery
+    ? null
+    : await fetchPublisherProfileImageDataUrl(meta?.icon);
+  const avatarDataUrl =
+    pluginIconDataUrl ?? (await fetchImageDataUrl(avatarFromQuery || meta?.ownerImage));
 
   const svg = buildPluginOgSvg({
     markDataUrl,
@@ -98,31 +73,8 @@ export default defineEventHandler(async (event) => {
       action: "install",
       target: `clawhub:${packageName}`,
     },
-    stats: [
-      {
-        value: downloadsFromQuery || formatOgStat(meta?.stats.downloads),
-        label: "Downloads",
-      },
-      {
-        value: (auditFromQuery || getAuditLabel(meta?.verification?.scanStatus)).replace(
-          /^Audit\s+/i,
-          "",
-        ),
-        label: "Audit",
-      },
-    ],
+    stats: [buildOgDownloadsStat(resolveOgDownloadsDisplay(query, meta?.stats.downloads))],
   });
 
-  const resvg = new Resvg(svg, {
-    fitTo: { mode: "width", value: 1200 },
-    font: {
-      fontBuffers,
-      defaultFontFamily: FONT_SANS,
-      sansSerifFamily: FONT_SANS,
-      monospaceFamily: FONT_MONO,
-    },
-  });
-  const png = resvg.render().asPng();
-  resvg.free();
-  return pngResponse(png, cacheKey);
+  return pngResponse(svg, fontBuffers, cacheKey, { mode: "width", value: 1200 });
 });

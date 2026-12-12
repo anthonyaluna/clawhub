@@ -1,22 +1,16 @@
+import "./arkConfig.js";
 import { type inferred, type } from "arktype";
 import { SkillPlatformLicenseSchema } from "./license.js";
+import {
+  type ClawdisRequires,
+  ClawdisRequiresSchema,
+  type EnvVarDeclaration,
+  EnvVarDeclarationSchema,
+  type SkillInstallSpec,
+  SkillInstallSpecSchema,
+} from "./schemaShared.js";
 
-export const GlobalConfigSchema = type({
-  registry: "string",
-  token: "string?",
-});
-export type GlobalConfig = (typeof GlobalConfigSchema)[inferred];
-
-export const WellKnownConfigSchema = type({
-  apiBase: "string",
-  authBase: "string?",
-  minCliVersion: "string?",
-}).or({
-  registry: "string",
-  authBase: "string?",
-  minCliVersion: "string?",
-});
-export type WellKnownConfig = (typeof WellKnownConfigSchema)[inferred];
+export * from "./schemaShared.js";
 
 export const LockfileSchema = type({
   version: "1",
@@ -24,6 +18,8 @@ export const LockfileSchema = type({
     "[string]": {
       version: "string|null",
       installedAt: "number",
+      ownerHandle: "string?",
+      sourceRef: "string?",
       pinned: "boolean?",
       pinReason: "string?",
     },
@@ -31,182 +27,17 @@ export const LockfileSchema = type({
 });
 export type Lockfile = (typeof LockfileSchema)[inferred];
 
-export const ApiCliWhoamiResponseSchema = type({
-  user: {
-    handle: "string|null",
-  },
-});
-
-export const ApiSearchResponseSchema = type({
-  results: type({
-    slug: "string?",
-    displayName: "string?",
-    version: "string|null?",
-    score: "number",
-  }).array(),
-});
-
-export const ApiSkillMetaResponseSchema = type({
-  latestVersion: type({
-    version: "string",
-  }).optional(),
-  skill: "unknown|null?",
-});
-
-export const ApiCliUploadUrlResponseSchema = type({
-  uploadUrl: "string",
-  uploadTicket: "string",
-});
-
-export const ApiUploadFileResponseSchema = type({
-  storageId: "string",
-});
-
-export const CliPublishFileSchema = type({
-  path: "string",
-  size: "number",
-  storageId: "string",
-  sha256: "string",
-  contentType: "string?",
-});
-export type CliPublishFile = (typeof CliPublishFileSchema)[inferred];
-
-export const PublishSourceSchema = type({
-  kind: '"github"',
-  url: "string",
-  repo: "string",
-  ref: "string",
-  commit: "string",
-  path: "string",
-  importedAt: "number",
-});
-
-export const CliPublishRequestSchema = type({
-  slug: "string",
-  displayName: "string",
-  ownerHandle: "string?",
-  migrateOwner: "boolean?",
-  version: "string",
-  changelog: "string",
-  acceptLicenseTerms: "boolean?",
-  tags: "string[]?",
-  source: PublishSourceSchema.optional(),
-  forkOf: type({
-    slug: "string",
-    version: "string?",
-  }).optional(),
-  files: CliPublishFileSchema.array(),
-});
-export type CliPublishRequest = (typeof CliPublishRequestSchema)[inferred];
-
-export const ApiCliPublishResponseSchema = type({
-  ok: "true",
-  skillId: "string",
-  versionId: "string",
-});
-
-export const CliSkillDeleteRequestSchema = type({
-  slug: "string",
-  reason: "string?",
-});
-export type CliSkillDeleteRequest = (typeof CliSkillDeleteRequestSchema)[inferred];
-
-export const ApiCliSkillDeleteResponseSchema = type({
-  ok: "true",
-  slugReservedUntil: "number?",
-});
-
-export const ApiSkillResolveResponseSchema = type({
-  match: type({ version: "string" }).or("null"),
-  latestVersion: type({ version: "string" }).or("null"),
-});
-
-export const ApiV1SkillInstallResolveResponseSchema = type({
-  ok: "true",
-  slug: "string",
-  installKind: '"archive"',
-  archive: {
-    version: "string",
-    downloadUrl: "string",
-  },
-})
-  .or({
-    ok: "true",
-    slug: "string",
-    installKind: '"github"',
-    github: {
-      repo: "string",
-      path: "string",
-      commit: "string",
-      contentHash: "string",
-      sourceUrl: "string",
-    },
-  })
-  .or({
-    ok: "false",
-    slug: "string",
-    reason:
-      '"archive_version_missing"|"github_source_missing"|"github_upstream_removed"|"github_upstream_missing"|"github_upstream_unknown"|"github_verification_pending"|"github_scan_failed"',
-    message: "string",
-    status: "number",
-  });
-export type ApiV1SkillInstallResolveResponse =
-  (typeof ApiV1SkillInstallResolveResponseSchema)[inferred];
-
-export const CliTelemetrySyncRequestSchema = type({
-  roots: type({
-    rootId: "string",
-    label: "string",
-    skills: type({
-      slug: "string",
-      version: "string|null?",
-    }).array(),
-  }).array(),
-});
-export type CliTelemetrySyncRequest = (typeof CliTelemetrySyncRequestSchema)[inferred];
-
-export const ApiCliTelemetrySyncResponseSchema = type({
-  ok: "true",
-});
-
-export const ApiV1WhoamiResponseSchema = type({
-  user: {
-    handle: "string|null",
-    displayName: "string|null?",
-    image: "string|null?",
-    role: '"admin"|"moderator"|"user"|null?',
-  },
-});
-
-export const ApiV1UserSearchResponseSchema = type({
-  items: type({
-    userId: "string",
-    handle: "string|null",
-    displayName: "string|null?",
-    name: "string|null?",
-    role: '"admin"|"moderator"|"user"|null?',
-  }).array(),
-  total: "number",
-});
-
-export const ApiV1PublisherCreateResponseSchema = type({
-  ok: "true",
-  publisherId: "string",
-  handle: "string",
-  created: "true",
-  trusted: "false",
-});
-export type ApiV1PublisherCreateResponse = (typeof ApiV1PublisherCreateResponseSchema)[inferred];
-
 export const ApiV1SearchResponseSchema = type({
   results: type({
     slug: "string?",
+    ownerHandle: "string|null?",
     displayName: "string?",
     summary: "string|null?",
     version: "string|null?",
     score: "number",
+    categories: "string[]?",
+    downloads: "number?",
     updatedAt: "number?",
-    ownerHandle: "string|null?",
     owner: type({
       handle: "string|null?",
       displayName: "string|null?",
@@ -217,11 +48,25 @@ export const ApiV1SearchResponseSchema = type({
   }).array(),
 });
 
+export const ApiV1SkillCategoriesResponseSchema = type({
+  categories: type({
+    slug: "string",
+    label: "string",
+    icon: "string",
+    description: "string",
+  }).array(),
+});
+
 export const ApiV1SkillListResponseSchema = type({
+  owner: "string?",
   items: type({
+    ownerHandle: "string",
     slug: "string",
     displayName: "string",
     summary: "string|null?",
+    description: "string|null?",
+    categories: "string[]?",
+    topics: "string[]?",
     tags: "unknown",
     stats: "unknown",
     createdAt: "number",
@@ -231,7 +76,17 @@ export const ApiV1SkillListResponseSchema = type({
       createdAt: "number",
       changelog: "string",
       license: SkillPlatformLicenseSchema.or("null").optional(),
-    }).optional(),
+    }).or("null"),
+    metadata: type({
+      setup: type({
+        key: "string",
+        required: "boolean",
+      }).array(),
+      os: "string[]|null?",
+      systems: "string[]|null?",
+    })
+      .or("null")
+      .optional(),
   }).array(),
   nextCursor: "string|null",
 });
@@ -241,6 +96,8 @@ export const ApiV1SkillResponseSchema = type({
     slug: "string",
     displayName: "string",
     summary: "string|null?",
+    description: "string|null?",
+    topics: "string[]?",
     tags: "unknown",
     stats: "unknown",
     createdAt: "number",
@@ -252,6 +109,16 @@ export const ApiV1SkillResponseSchema = type({
     changelog: "string",
     license: SkillPlatformLicenseSchema.or("null").optional(),
   }).or("null"),
+  metadata: type({
+    setup: type({
+      key: "string",
+      required: "boolean",
+    }).array(),
+    os: "string[]|null?",
+    systems: "string[]|null?",
+  })
+    .or("null")
+    .optional(),
   owner: type({
     handle: "string|null",
     displayName: "string|null?",
@@ -270,310 +137,6 @@ export const ApiV1SkillResponseSchema = type({
     .optional(),
 });
 
-export const ApiV1SkillModerationResponseSchema = type({
-  moderation: type({
-    isSuspicious: "boolean",
-    isMalwareBlocked: "boolean",
-    verdict: '"clean"|"suspicious"|"malicious"',
-    reasonCodes: "string[]",
-    updatedAt: "number|null?",
-    engineVersion: "string|null?",
-    summary: "string|null?",
-    legacyReason: "string|null?",
-    evidence: type({
-      code: "string",
-      severity: '"info"|"warn"|"critical"',
-      file: "string",
-      line: "number",
-      message: "string",
-      evidence: "string",
-    }).array(),
-  }).or("null"),
-});
-
-export const SkillReportStatusSchema = type('"open"|"confirmed"|"dismissed"');
-export type SkillReportStatus = (typeof SkillReportStatusSchema)[inferred];
-export const SkillReportFinalActionSchema = type('"none"|"hide"');
-export type SkillReportFinalAction = (typeof SkillReportFinalActionSchema)[inferred];
-
-export const SkillReportListStatusSchema = SkillReportStatusSchema.or('"all"');
-export type SkillReportListStatus = (typeof SkillReportListStatusSchema)[inferred];
-
-export const SkillAppealStatusSchema = type('"open"|"accepted"|"rejected"');
-export type SkillAppealStatus = (typeof SkillAppealStatusSchema)[inferred];
-export const SkillAppealFinalActionSchema = type('"none"|"restore"');
-export type SkillAppealFinalAction = (typeof SkillAppealFinalActionSchema)[inferred];
-
-export const SkillAppealListStatusSchema = SkillAppealStatusSchema.or('"all"');
-export type SkillAppealListStatus = (typeof SkillAppealListStatusSchema)[inferred];
-
-export const SkillAppealRequestSchema = type({
-  version: "string?",
-  message: "string",
-});
-export type SkillAppealRequest = (typeof SkillAppealRequestSchema)[inferred];
-
-export const ApiV1SkillReportResponseSchema = type({
-  ok: "true",
-  reported: "boolean",
-  alreadyReported: "boolean",
-  reportId: "string",
-  skillId: "string",
-  reportCount: "number",
-});
-export type ApiV1SkillReportResponse = (typeof ApiV1SkillReportResponseSchema)[inferred];
-
-export const ApiV1SkillAppealResponseSchema = type({
-  ok: "true",
-  submitted: "boolean",
-  alreadyOpen: "boolean",
-  appealId: "string",
-  skillId: "string",
-  status: SkillAppealStatusSchema,
-});
-export type ApiV1SkillAppealResponse = (typeof ApiV1SkillAppealResponseSchema)[inferred];
-
-export const SkillReportTriageRequestSchema = type({
-  status: SkillReportStatusSchema,
-  note: "string?",
-  finalAction: SkillReportFinalActionSchema.optional(),
-});
-export type SkillReportTriageRequest = (typeof SkillReportTriageRequestSchema)[inferred];
-
-export const SkillAppealResolveRequestSchema = type({
-  status: SkillAppealStatusSchema,
-  note: "string?",
-  finalAction: SkillAppealFinalActionSchema.optional(),
-});
-export type SkillAppealResolveRequest = (typeof SkillAppealResolveRequestSchema)[inferred];
-
-export const ApiV1SkillReportListResponseSchema = type({
-  items: type({
-    reportId: "string",
-    skillId: "string",
-    skillVersionId: "string|null?",
-    slug: "string",
-    displayName: "string",
-    version: "string|null?",
-    reason: "string|null?",
-    status: SkillReportStatusSchema,
-    createdAt: "number",
-    reporter: type({
-      userId: "string",
-      handle: "string|null?",
-      displayName: "string|null?",
-    }),
-    triagedAt: "number|null?",
-    triagedBy: "string|null?",
-    triageNote: "string|null?",
-    actionTaken: SkillReportFinalActionSchema.or("null").optional(),
-  }).array(),
-  nextCursor: "string|null",
-  done: "boolean",
-});
-export type ApiV1SkillReportListResponse = (typeof ApiV1SkillReportListResponseSchema)[inferred];
-
-export const ApiV1SkillReportTriageResponseSchema = type({
-  ok: "true",
-  reportId: "string",
-  skillId: "string",
-  status: SkillReportStatusSchema,
-  reportCount: "number",
-  actionTaken: SkillReportFinalActionSchema.optional(),
-});
-export type ApiV1SkillReportTriageResponse =
-  (typeof ApiV1SkillReportTriageResponseSchema)[inferred];
-
-export const ApiV1SkillAppealListResponseSchema = type({
-  items: type({
-    appealId: "string",
-    skillId: "string",
-    skillVersionId: "string|null?",
-    slug: "string",
-    displayName: "string",
-    version: "string|null?",
-    message: "string",
-    status: SkillAppealStatusSchema,
-    createdAt: "number",
-    submitter: type({
-      userId: "string",
-      handle: "string|null?",
-      displayName: "string|null?",
-    }),
-    resolvedAt: "number|null?",
-    resolvedBy: "string|null?",
-    resolutionNote: "string|null?",
-    actionTaken: SkillAppealFinalActionSchema.or("null").optional(),
-  }).array(),
-  nextCursor: "string|null",
-  done: "boolean",
-});
-export type ApiV1SkillAppealListResponse = (typeof ApiV1SkillAppealListResponseSchema)[inferred];
-
-export const ApiV1SkillAppealResolveResponseSchema = type({
-  ok: "true",
-  appealId: "string",
-  skillId: "string",
-  status: SkillAppealStatusSchema,
-  actionTaken: SkillAppealFinalActionSchema.optional(),
-});
-export type ApiV1SkillAppealResolveResponse =
-  (typeof ApiV1SkillAppealResolveResponseSchema)[inferred];
-
-export const ApiV1SkillRescanResponseSchema = type({
-  ok: "true",
-  slug: "string",
-  version: "string",
-  skillId: "string",
-  skillVersionId: "string",
-  jobId: "string",
-  alreadyQueued: "boolean",
-});
-export type ApiV1SkillRescanResponse = (typeof ApiV1SkillRescanResponseSchema)[inferred];
-
-export const ApiV1SkillScanStatusSchema = type('"queued"|"running"|"succeeded"|"failed"');
-export type ApiV1SkillScanStatus = (typeof ApiV1SkillScanStatusSchema)[inferred];
-
-export const ApiV1SkillScanSourceSchema = type({
-  kind: '"upload"',
-}).or({
-  kind: '"published"',
-  slug: "string",
-  version: "string?",
-});
-export type ApiV1SkillScanSource = (typeof ApiV1SkillScanSourceSchema)[inferred];
-
-export const ApiV1SkillScanSubmitRequestSchema = type({
-  source: ApiV1SkillScanSourceSchema,
-  update: "boolean?",
-});
-export type ApiV1SkillScanSubmitRequest = (typeof ApiV1SkillScanSubmitRequestSchema)[inferred];
-
-export const ApiV1SkillScanQueueSchema = type({
-  queuedAhead: "number",
-  queuedAheadIsEstimate: "boolean?",
-  position: "number|null",
-  running: "number",
-  runningIsEstimate: "boolean?",
-  note: "string",
-});
-export type ApiV1SkillScanQueue = (typeof ApiV1SkillScanQueueSchema)[inferred];
-
-export const ApiV1SkillScanSubmitResponseSchema = type({
-  ok: "true",
-  scanId: "string",
-  jobId: "string?",
-  status: ApiV1SkillScanStatusSchema,
-  sourceKind: '"upload"|"published"',
-  update: "boolean",
-  alreadyQueued: "boolean?",
-  queue: ApiV1SkillScanQueueSchema.optional(),
-});
-export type ApiV1SkillScanSubmitResponse = (typeof ApiV1SkillScanSubmitResponseSchema)[inferred];
-
-export const ApiV1SkillScanStatusResponseSchema = type({
-  ok: "true",
-  scanId: "string",
-  jobId: "string?",
-  status: ApiV1SkillScanStatusSchema,
-  sourceKind: '"upload"|"published"',
-  update: "boolean",
-  writtenBack: "boolean?",
-  artifact: "unknown?",
-  report: "unknown?",
-  queue: ApiV1SkillScanQueueSchema.optional(),
-  lastError: "string?",
-  createdAt: "number",
-  updatedAt: "number",
-  completedAt: "number?",
-});
-export type ApiV1SkillScanStatusResponse = (typeof ApiV1SkillScanStatusResponseSchema)[inferred];
-
-export const ApiV1SkillScanDownloadManifestSchema = type({
-  scanId: "string",
-  sourceKind: '"upload"|"published"',
-  update: "boolean",
-  status: ApiV1SkillScanStatusSchema,
-  artifact: "unknown?",
-  createdAt: "number",
-  updatedAt: "number",
-  completedAt: "number?",
-  writtenBack: "boolean?",
-});
-export type ApiV1SkillScanDownloadManifest =
-  (typeof ApiV1SkillScanDownloadManifestSchema)[inferred];
-
-export const ApiV1SkillBulkRescanBatchRequestSchema = type({
-  mode: '"all-active-latest"?',
-  cursor: "string|null?",
-  batchSize: "number?",
-  dryRun: "boolean?",
-});
-export type ApiV1SkillBulkRescanBatchRequest =
-  (typeof ApiV1SkillBulkRescanBatchRequestSchema)[inferred];
-
-export const ApiV1SkillBulkRescanBatchResponseSchema = type({
-  ok: "true",
-  mode: '"all-active-latest"',
-  queued: "number",
-  alreadyQueued: "number",
-  skipped: "number",
-  jobIds: "string[]",
-  nextCursor: "string|null",
-  done: "boolean",
-  sampleSlugs: "string[]",
-});
-export type ApiV1SkillBulkRescanBatchResponse =
-  (typeof ApiV1SkillBulkRescanBatchResponseSchema)[inferred];
-
-export const ApiV1SkillBulkRescanStatusRequestSchema = type({
-  jobIds: "string[]",
-});
-export type ApiV1SkillBulkRescanStatusRequest =
-  (typeof ApiV1SkillBulkRescanStatusRequestSchema)[inferred];
-
-export const ApiV1SkillBulkRescanStatusResponseSchema = type({
-  ok: "true",
-  total: "number",
-  queued: "number",
-  running: "number",
-  succeeded: "number",
-  failed: "number",
-  missing: "number",
-  terminal: "number",
-  done: "boolean",
-  failedJobIds: "string[]",
-});
-export type ApiV1SkillBulkRescanStatusResponse =
-  (typeof ApiV1SkillBulkRescanStatusResponseSchema)[inferred];
-
-export const ApiV1SkillScanBatchRequestSchema = type({
-  mode: '"all-active-latest"?',
-  cursor: "string|null?",
-  batchSize: "number?",
-  dryRun: "boolean?",
-});
-export type ApiV1SkillScanBatchRequest = (typeof ApiV1SkillScanBatchRequestSchema)[inferred];
-
-export const ApiV1SkillScanBatchResponseSchema = type({
-  ok: "true",
-  mode: '"all-active-latest"',
-  queued: "number",
-  alreadyQueued: "number",
-  skipped: "number",
-  jobIds: "string[]",
-  nextCursor: "string|null",
-  done: "boolean",
-  sampleSlugs: "string[]",
-});
-export type ApiV1SkillScanBatchResponse = (typeof ApiV1SkillScanBatchResponseSchema)[inferred];
-
-export const ApiV1SkillScanBatchStatusRequestSchema = type({
-  jobIds: "string[]",
-});
-export type ApiV1SkillScanBatchStatusRequest =
-  (typeof ApiV1SkillScanBatchStatusRequestSchema)[inferred];
-
 export const ApiV1SkillScanBatchStatusResponseSchema = type({
   ok: "true",
   total: "number",
@@ -585,48 +148,11 @@ export const ApiV1SkillScanBatchStatusResponseSchema = type({
   terminal: "number",
   done: "boolean",
   failedJobIds: "string[]",
+  // Optional for clients talking to servers that predate local worker assignments.
+  queuedJobIds: "string[]?",
 });
 export type ApiV1SkillScanBatchStatusResponse =
   (typeof ApiV1SkillScanBatchStatusResponseSchema)[inferred];
-
-export const ApiV1SkillRepairVtPendingRequestSchema = type({
-  cursor: "string|null?",
-  batchSize: "number?",
-  concurrency: "number?",
-  dryRun: "boolean?",
-});
-export type ApiV1SkillRepairVtPendingRequest =
-  (typeof ApiV1SkillRepairVtPendingRequestSchema)[inferred];
-
-export const ApiV1SkillRepairVtPendingResponseSchema = type({
-  ok: "true",
-  dryRun: "boolean",
-  total: "number",
-  wouldUpdate: "number",
-  updated: "number",
-  noResults: "number",
-  noDecisiveStats: "number",
-  errors: "number",
-  done: "boolean",
-  cursor: "string|null",
-  statusCounts: { "[string]": "number" },
-  sampleUpdated: type({
-    slug: "string",
-    status: "string",
-  }).array(),
-});
-export type ApiV1SkillRepairVtPendingResponse =
-  (typeof ApiV1SkillRepairVtPendingResponseSchema)[inferred];
-
-export const ApiV1SkillVersionListResponseSchema = type({
-  items: type({
-    version: "string",
-    createdAt: "number",
-    changelog: "string",
-    changelogSource: '"auto"|"user"|null?',
-  }).array(),
-  nextCursor: "string|null",
-});
 
 export const SecurityStatusSchema = type({
   status: '"clean" | "suspicious" | "malicious" | "pending" | "error"',
@@ -651,148 +177,6 @@ export const ApiV1SkillVersionResponseSchema = type({
   }).or("null"),
 });
 
-export const ApiV1SkillResolveResponseSchema = type({
-  match: type({ version: "string" }).or("null"),
-  latestVersion: type({ version: "string" }).or("null"),
-});
-
-export const ApiV1SkillVerifyResponseSchema = type({
-  schema: '"clawhub.skill.verify.v1"',
-  ok: "boolean",
-  decision: '"pass"|"fail"',
-  reasons: "string[]",
-  slug: "string",
-  displayName: "string",
-  pageUrl: "string",
-  publisherHandle: "string|null",
-  publisherDisplayName: "string|null",
-  publisherProfileUrl: "string|null",
-  version: "string",
-  resolvedFrom: '"latest"|"version"|"tag"',
-  tag: "string|null",
-  createdAt: "number",
-  card: "unknown",
-  artifact: "unknown",
-  provenance: "unknown",
-  security: "unknown",
-  signature: "unknown",
-});
-
-export const ApiV1PublishResponseSchema = type({
-  ok: "true",
-  skillId: "string",
-  versionId: "string",
-});
-
-export const ApiV1DeleteResponseSchema = type({
-  ok: "true",
-  slugReservedUntil: "number?",
-});
-
-export const ApiV1SkillRenameResponseSchema = type({
-  ok: "true",
-  slug: "string",
-  previousSlug: "string",
-});
-
-export const ApiV1SkillMergeResponseSchema = type({
-  ok: "true",
-  sourceSlug: "string",
-  targetSlug: "string",
-});
-
-export const ApiV1TransferRequestResponseSchema = type({
-  ok: "true",
-  transferId: "string?",
-  toUserHandle: "string?",
-  toPublisherHandle: "string?",
-  skillSlug: "string?",
-  expiresAt: "number?",
-  transferred: "boolean?",
-});
-
-export const ApiV1TransferDecisionResponseSchema = type({
-  ok: "true",
-  skillSlug: "string?",
-});
-
-export const ApiV1TransferListResponseSchema = type({
-  transfers: type({
-    _id: "string",
-    skill: type({
-      _id: "string",
-      slug: "string",
-      displayName: "string",
-    }),
-    fromUser: type({
-      _id: "string",
-      handle: "string|null",
-      displayName: "string|null",
-    }).optional(),
-    toUser: type({
-      _id: "string",
-      handle: "string|null",
-      displayName: "string|null",
-    }).optional(),
-    message: "string?",
-    requestedAt: "number",
-    expiresAt: "number",
-  }).array(),
-});
-
-export const ApiV1SetRoleResponseSchema = type({
-  ok: "true",
-  role: '"admin"|"moderator"|"user"',
-});
-
-export const ApiV1ReclassifyBanResponseSchema = type({
-  ok: "true",
-  dryRun: "boolean",
-  userId: "string",
-  handle: "string|null",
-  previousReason: "string|null",
-  nextReason: "string",
-  changed: "boolean",
-});
-
-export const ApiV1RemediateAutobansResponseSchema = type({
-  ok: "true",
-  dryRun: "boolean",
-  scanned: "number",
-  wouldUnban: "number",
-  unbanned: "number",
-  skipped: "number",
-  restoredSkills: "number",
-  restoredPackages: "number",
-  items: "unknown[]",
-  "nextCursor?": "string|null",
-  "done?": "boolean",
-});
-
-export const ApiV1StarResponseSchema = type({
-  ok: "true",
-  starred: "boolean",
-  alreadyStarred: "boolean",
-});
-
-export const ApiV1UnstarResponseSchema = type({
-  ok: "true",
-  unstarred: "boolean",
-  alreadyUnstarred: "boolean",
-});
-
-export const SkillInstallSpecSchema = type({
-  id: "string?",
-  kind: '"brew"|"node"|"go"|"uv"',
-  label: "string?",
-  bins: "string[]?",
-  formula: "string?",
-  tap: "string?",
-  package: "string?",
-  module: "string?",
-});
-export type SkillInstallSpec = (typeof SkillInstallSpecSchema)[inferred];
-
 export const NixPluginSpecSchema = type({
   plugin: "string",
   systems: "string[]?",
@@ -805,21 +189,6 @@ export const ClawdbotConfigSpecSchema = type({
   example: "string?",
 });
 export type ClawdbotConfigSpec = (typeof ClawdbotConfigSpecSchema)[inferred];
-
-export const ClawdisRequiresSchema = type({
-  bins: "string[]?",
-  anyBins: "string[]?",
-  env: "string[]?",
-  config: "string[]?",
-});
-export type ClawdisRequires = (typeof ClawdisRequiresSchema)[inferred];
-
-export const EnvVarDeclarationSchema = type({
-  name: "string",
-  required: "boolean?",
-  description: "string?",
-});
-export type EnvVarDeclaration = (typeof EnvVarDeclarationSchema)[inferred];
 
 export const DependencyDeclarationSchema = type({
   name: "string",
@@ -856,8 +225,8 @@ export const ClawdisSkillMetadataSchema = type({
   links: SkillLinksSchema.optional(),
 });
 // Explicit interface because ArkType's [inferred] doesn't resolve all fields for TS.
-// The _ClawdisSkillMetadataCheck below will fail to compile if this drifts from the schema.
-export type ClawdisSkillMetadata = {
+// ClawdisSkillMetadata below will fail to compile if this drifts from the schema.
+type _ClawdisSkillMetadataShape = {
   always?: boolean;
   skillKey?: string;
   primaryEnv?: string;
@@ -875,12 +244,15 @@ export type ClawdisSkillMetadata = {
   links?: SkillLinks;
 };
 type _ClawdisInferred = (typeof ClawdisSkillMetadataSchema)[inferred];
+// Must yield `false` (not `never`) on drift: `never` would satisfy `extends true` below.
 type _AssertExactKeys<A, B> = [keyof A] extends [keyof B]
   ? [keyof B] extends [keyof A]
     ? true
-    : never
-  : never;
-type _ClawdisKeysMatch = _AssertExactKeys<ClawdisSkillMetadata, _ClawdisInferred>;
+    : false
+  : false;
+type _RequireKeysMatch<Shape, KeysMatch extends true> = KeysMatch extends true ? Shape : never;
 // If this line errors, ClawdisSkillMetadata is out of sync with ClawdisSkillMetadataSchema
-const _clawdisKeysCheck: _ClawdisKeysMatch = true;
-void _clawdisKeysCheck;
+export type ClawdisSkillMetadata = _RequireKeysMatch<
+  _ClawdisSkillMetadataShape,
+  _AssertExactKeys<_ClawdisSkillMetadataShape, _ClawdisInferred>
+>;

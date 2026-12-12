@@ -1,24 +1,9 @@
-import type { ClawdisSkillMetadata, SkillInstallSpec } from "clawhub-schema";
+import type { SkillInstallSpec } from "clawhub-schema";
 import type { Id } from "../../convex/_generated/dataModel";
+import { buildSkillDetailHref } from "../lib/ownerRoute";
 import { getClawHubSiteUrl } from "../lib/site";
 
-export type SkillPromptMode = "install-only" | "install-and-setup";
-type SkillPackageManager = "npm" | "pnpm" | "bun";
-
-function assertNever(value: never): never {
-  throw new Error(`Unsupported package manager: ${String(value)}`);
-}
-
 type SkillOwnerId = Id<"users"> | Id<"publishers">;
-
-type SkillPromptContext = {
-  mode: SkillPromptMode;
-  skillName: string;
-  slug: string;
-  ownerHandle: string | null;
-  ownerId: SkillOwnerId | null;
-  clawdis?: ClawdisSkillMetadata;
-};
 
 export function buildSkillHref(
   ownerHandle: string | null,
@@ -26,7 +11,7 @@ export function buildSkillHref(
   slug: string,
 ) {
   const owner = ownerHandle?.trim() || (ownerId ? String(ownerId) : "unknown");
-  return `/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`;
+  return buildSkillDetailHref(owner, slug);
 }
 
 export function formatConfigSnippet(raw: string) {
@@ -126,23 +111,6 @@ export function formatOsList(os?: string[]) {
   });
 }
 
-function formatSystemsList(systems?: string[]): string[] {
-  if (!systems?.length) return [];
-  const labels: Record<string, string> = {
-    "aarch64-darwin": "macOS ARM64",
-    "x86_64-darwin": "macOS x86_64",
-    "aarch64-linux": "Linux ARM64",
-    "x86_64-linux": "Linux x86_64",
-  };
-  return systems.map((s) => labels[s.trim()] ?? s);
-}
-
-export function getPlatformLabels(os?: string[], systems?: string[]): string[] {
-  if (systems?.length) return formatSystemsList(systems);
-  if (os?.length) return formatOsList(os);
-  return [];
-}
-
 export function formatInstallLabel(spec: SkillInstallSpec) {
   if (spec.kind === "brew") return "Homebrew";
   if (spec.kind === "node") return "Node";
@@ -172,12 +140,11 @@ export function formatInstallCommand(spec: SkillInstallSpec) {
 
 export function buildSkillInstallTarget(
   ownerHandle: string | null,
-  ownerId: SkillOwnerId | null,
+  _ownerId: SkillOwnerId | null,
   slug: string,
 ) {
   const handle = ownerHandle?.trim();
-  if (handle) return `${handle}/${slug}`;
-  if (ownerId) return `${String(ownerId)}/${slug}`;
+  if (handle) return `@${handle.replace(/^@+/, "")}/${slug}`;
   return slug;
 }
 
@@ -190,7 +157,7 @@ export function buildSkillPageUrl(
   const owner = handle || (ownerId ? String(ownerId) : null);
   if (!owner) return null;
 
-  const path = `/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`;
+  const path = buildSkillDetailHref(owner, slug);
   return new URL(path, getClawHubSiteUrl()).toString();
 }
 
@@ -198,86 +165,14 @@ export function formatOpenClawInstallCommand(slug: string) {
   return `openclaw skills install ${slug}`;
 }
 
-export function formatClawHubInstallCommand(slug: string, pm: SkillPackageManager) {
-  switch (pm) {
-    case "npm":
-      return `npx clawhub@latest install ${slug}`;
-    case "pnpm":
-      return `pnpm dlx clawhub@latest install ${slug}`;
-    case "bun":
-      return `bunx clawhub@latest install ${slug}`;
-  }
-
-  return assertNever(pm);
+export function formatSkillsCliInstallCommand(skillPageUrl: string) {
+  return `npx skills add ${skillPageUrl}`;
 }
 
-export function formatOpenClawPrompt({
-  mode,
-  skillName,
-  slug,
-  ownerHandle,
-  ownerId,
-  clawdis,
-}: SkillPromptContext) {
-  const target = buildSkillInstallTarget(ownerHandle, ownerId, slug);
-  const pageUrl = buildSkillPageUrl(ownerHandle, ownerId, slug);
-  const displayName = skillName.trim() || slug;
-  const requiredEnvVars = new Set(clawdis?.requires?.env ?? []);
-
-  for (const envVar of clawdis?.envVars ?? []) {
-    const name = envVar.name?.trim();
-    if (!name) continue;
-    if (envVar.required === false) continue;
-    requiredEnvVars.add(name);
-  }
-
-  const lines = [
-    "Before installing anything, inspect the ClawHub skill metadata and setup requirements.",
-    "If the skill asks you to install a third-party package or CLI, verify its source, maintainer, and package contents before running the install command.",
-    `Install the skill "${displayName}" (${target}) from ClawHub only after those checks pass.`,
-  ];
-
-  if (pageUrl) {
-    lines.push(`Skill page: ${pageUrl}`);
-  }
-
-  lines.push("Keep the work scoped to this skill only.");
-
-  if (mode === "install-only") {
-    lines.push("Stop after the skill is installed.");
-    return lines.join("\n");
-  }
-
-  lines.push("After install, help me finish setup from verified skill metadata.");
-
-  if (requiredEnvVars.size > 0) {
-    lines.push(`Required env vars: ${Array.from(requiredEnvVars).join(", ")}`);
-  }
-  if (clawdis?.requires?.bins?.length) {
-    lines.push(`Required binaries: ${clawdis.requires.bins.join(", ")}`);
-  }
-  if (clawdis?.requires?.config?.length) {
-    lines.push(`Config paths to check: ${clawdis.requires.config.join(", ")}`);
-  }
-
-  lines.push(
-    "Use only the metadata you can verify from ClawHub; do not invent missing requirements.",
-  );
-  lines.push("Ask before making any broader environment changes.");
-  return lines.join("\n");
-}
-
-export function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes)) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB"];
-  let value = bytes / 1024;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
+// Keep the copied prompt short: the agent resolves, inspects, and installs the
+// named ClawHub skill, plugin or template through its own install flow.
+export function formatOpenClawPrompt(name: string, kind: "skill" | "package" | "template") {
+  return `Install the ${name.trim()} ${kind} from ClawHub`;
 }
 
 export function formatNixInstallSnippet(plugin: string) {

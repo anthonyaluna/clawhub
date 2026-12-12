@@ -1,12 +1,21 @@
 import { getAuthUserId } from "@convex-dev/auth/server";
-import { normalizeTextContentType } from "clawhub-schema";
+import type { ApiV1SkillPublicationResponse, SkillCategorySlug } from "clawhub-schema";
+import {
+  getCatalogTopicSlugs,
+  isSkillCategorySlug,
+  normalizeCatalogTopic,
+  normalizeCatalogTopics,
+  resolveSkillCategories,
+  resolveStoredSkillCategories,
+} from "clawhub-schema/catalogMetadata";
+import { decodeUtf8Text } from "clawhub-schema/textFiles";
 import { getPage, type IndexKey, paginator } from "convex-helpers/server/pagination";
-import { paginationOptsValidator } from "convex/server";
-import { ConvexError, v, type Value } from "convex/values";
+import { paginationOptsValidator, type PaginationResult } from "convex/server";
+import { ConvexError, v } from "convex/values";
 import semver from "semver";
 import { internal } from "./_generated/api";
-import type { Doc, Id } from "./_generated/dataModel";
-import type { ActionCtx, MutationCtx, QueryCtx } from "./_generated/server";
+import type { Doc, Id, TableNames } from "./_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "./_generated/server";
 import {
   action,
   internalAction,
@@ -19,7 +28,7 @@ import {
   assertAdmin,
   assertModerator,
   getOptionalActiveAuthUserId,
-  getOptionalActiveAuthUserIdFromAction,
+  requireActiveUserById,
   requireUser,
   requireUserFromAction,
 } from "./lib/access";
@@ -31,38 +40,55 @@ import {
   readArtifactReportStatus,
   appendSkillModerationEventLog,
 } from "./lib/artifactModeration";
-import { getSkillBadgeMap, getSkillBadgeMaps, isSkillHighlighted } from "./lib/badges";
+import {
+  getOfficialSkillOwner,
+  getSkillBadgeMap,
+  getSkillBadgeMaps,
+  isSkillHighlighted,
+  isSkillOfficial,
+} from "./lib/badges";
+import { upsertSkillBadge, removeSkillBadge, setSkillFeaturedForActor } from "./lib/badgeWrites";
 import { scheduleNextBatchIfNeeded } from "./lib/batching";
+import {
+  type CatalogTextMatch as SkillCatalogSearchMatch,
+  matchCatalogText,
+} from "./lib/catalogTextMatch";
 import { generateChangelogPreview as buildChangelogPreview } from "./lib/changelog";
-import { mergeDepRegistryFinding } from "./lib/depRegistryScan";
+import {
+  ACTIVITY_TREND_DAYS,
+  buildDailyMetricTrends,
+  clampActivityTrendEndDay,
+  getActivityTrendRangeForEndDay,
+} from "./lib/downloadTrend";
 import { embeddingVisibilityFor } from "./lib/embeddingVisibility";
+import { storedFilesValidator } from "./lib/fileValidators";
 import {
   canHealSkillOwnershipByGitHubProviderAccountId,
   getGitHubProviderAccountId,
 } from "./lib/githubIdentity";
+import { deleteGitHubSkillScansForSkill } from "./lib/githubSkillScans";
+import { adjustGlobalPublicSkillsCount, readGlobalPublicSkillsCount } from "./lib/globalStats";
 import {
-  adjustGlobalPublicSkillsCount,
-  getPublicSkillVisibilityDelta,
-  isPublicSkillDoc,
-  readGlobalPublicSkillsCount,
-} from "./lib/globalStats";
+  decodeIndexCursor as decodePublicListCursor,
+  encodeIndexCursor as encodeIndexKey,
+} from "./lib/indexCursor";
 import {
   TRENDING_LEADERBOARD_KIND,
   TRENDING_NON_SUSPICIOUS_LEADERBOARD_KIND,
 } from "./lib/leaderboards";
 import {
-  applyManualOverrideToSkillPatch,
-  isManualOverrideReason,
-  type ManualModerationOverride,
-} from "./lib/manualOverrides";
-import { deriveModerationFlags } from "./lib/moderation";
+  deriveModerationFlags,
+  isPendingSkillFinalizationBlocked,
+  isScannerManagedReason,
+  USER_MODERATION_REASON,
+} from "./lib/moderation";
 import { buildModerationSnapshot } from "./lib/moderationEngine";
 import {
   legacyFlagsFromVerdict,
-  MODERATION_ENGINE_VERSION,
   summarizeReasonCodes,
   verdictFromCodes,
 } from "./lib/moderationReasonCodes";
+import { toPublicPublisherWithOfficial } from "./lib/officialPublishers";
 import {
   type HydratableSkill,
   type PublicPublisher,
@@ -71,12 +97,20 @@ import {
   toPublicUser,
 } from "./lib/public";
 import {
+  hostedSkillMayHavePriorApprovedVersion,
+  isHostedSkillPendingPublicReview,
+  resolvePublicBrowseVersionForSkill,
+  shouldExcludeSkillFromPublicBrowse,
+} from "./lib/publicBrowse";
+import { assertOperationalSkillRetryFinalization } from "./lib/publishAttemptOperationalRecovery";
+import {
   assertCanManageOwnedResource,
   canAccessPublisherOwnerScope,
+  derivePersonalPublisherHandle,
   ensurePersonalPublisherForUser,
-  getActiveUserByHandleOrPersonalPublisher,
-  getOwnerPublisher,
+  getPersonalPublisherForUser,
   getPersonalPublisherForUserOrFallback,
+  getOwnerPublisher,
   getPublisherByHandle,
   getPublisherMembership,
   isPublisherActive,
@@ -84,56 +118,103 @@ import {
   normalizePublisherHandle,
   requirePublisherRole,
 } from "./lib/publishers";
+import { stripUndefinedForStoredPublish } from "./lib/publishStorage";
+import { RECOMMENDATION_SCORE_VERSION } from "./lib/recommendationScore";
+import { MAX_ACTIVE_REPORTS_PER_USER, MAX_REPORT_REASON_LENGTH } from "./lib/reporting";
 import {
-  AUTO_HIDE_REPORT_THRESHOLD,
-  MAX_ACTIVE_REPORTS_PER_USER,
-  MAX_REPORT_REASON_LENGTH,
-} from "./lib/reporting";
-import {
+  canReleaseReservedSlugForPublisher,
   enforceReservedSlugCooldownForNewSkill,
   formatReservedSlugCooldownMessage,
+  getLatestActiveReservedSlugForPublisher,
   getLatestActiveReservedSlug,
   listActiveReservedSlugsForSlug,
+  releaseActiveReservedSlugsForPublisher,
   reserveSlugForHardDeleteFinalize,
   upsertReservedSlugForRightfulOwner,
 } from "./lib/reservedSlugs";
-import { matchesAllTokens, matchesExploratoryTokenPrefixes, tokenize } from "./lib/searchText";
-import { SKILL_CAPABILITY_TAGS } from "./lib/skillCapabilityTags";
 import {
-  selectGeneratedSkillCardFile,
-  selectSkillCardFile,
-  sourceSkillVersionFiles,
-} from "./lib/skillCards";
-import { isPublicSkillVersionAvailableForSkill } from "./lib/skillFileAccess";
-import { normalizeSkillIconValue } from "./lib/skillIcon";
+  compareRankedSearchKeys,
+  isDemotedExactMatch,
+  rankedSearchKey,
+  type SearchTrustSignals,
+} from "./lib/searchRanking";
+import { tokenize } from "./lib/searchText";
 import {
-  fetchText,
-  type PublishResult,
-  publishVersionForUser,
-  queueHighlightedWebhook,
-} from "./lib/skillPublish";
-import { getFrontmatterValue, hashSkillFiles } from "./lib/skills";
+  aigAnalysisValidator,
+  skillSpectorAnalysisValidator,
+} from "./lib/securityAnalysisValidators";
+import { selectGeneratedSkillCardFile } from "./lib/skillCards";
+import {
+  isPublishedSkillVersion,
+  isPublicSkillVersionAvailableForSkill,
+} from "./lib/skillFileAccess";
+import { canReadSkillVersionFiles } from "./lib/skillFileReadAccess";
+import { readSmallOfficialSkillPool, sortOfficialSkillPool } from "./lib/skillOfficialBrowse";
+import {
+  resolveSkillBySlugOrAlias,
+  skillSummaryFromSkillVersion,
+  toPublicSkillVersion,
+  getGeneratedSkillCardPublicFile,
+  resolveSkillBySlugOrAliasForOwner,
+  isDirectSkillOwner,
+  readSkillPageBySlug,
+  toPublicSkillDetailOwner,
+  type PublicSkillVersionParsed,
+} from "./lib/skillPageRead";
+import { isHostedSkillPresentationIconPath } from "./lib/skillPresentation";
+import {
+  readSkillPublicationProgress,
+  readSkillVersionPublicationProgress,
+} from "./lib/skillPublicationProgress";
+import { publishVersionForUser, type SkillPublishResult } from "./lib/skillPublish";
+import {
+  qualityAssessmentValidator,
+  type StoredQualityAssessment,
+} from "./lib/skillQualityContract";
+import { hashSkillFiles } from "./lib/skills/fileHash";
+import { getFrontmatterValue } from "./lib/skills/frontmatterValue";
+import { getPublicSkillMetadataOwner } from "./lib/skills/publicVersions";
+import {
+  getSkillBySlugForPublisher,
+  getSkillSlugAliasBySlugForPublisher,
+  getSkillSlugAliasBySlugScoped,
+  normalizeSkillSlugKey,
+  resolveLegacySkillBySlugOrAlias,
+  resolvePublisherByOwnerHandle,
+} from "./lib/skills/slugResolution";
 import {
   computeIsSuspicious,
+  isSoftDeletedSkillEligibleForAdminTransfer,
   isSkillReviewFlagged,
   isSkillSuspicious,
   isSkillTransferBlockedByModeration,
+  getPublicSkillVisibilityDelta,
+  isPublicSkillDoc,
 } from "./lib/skillSafety";
-import {
-  digestToHydratableSkill,
-  digestToOwnerInfo,
-  extractValidatedDigestFields,
-  upsertSkillSearchDigest,
-} from "./lib/skillSearchDigest";
+import { extractValidatedDigestFields, upsertSkillSearchDigest } from "./lib/skillSearchDigest";
+import { digestToHydratableSkill, digestToOwnerInfo } from "./lib/skillSearchDigestProjection";
 import { assertValidSkillSlug, normalizeSkillSlug } from "./lib/skillSlugValidator";
-import { readCanonicalStat } from "./lib/skillStats";
-import { runStaticPublishScan } from "./lib/staticPublishScan";
+import {
+  createInitialSkillStats,
+  readCanonicalStat,
+  readPublicDownloads,
+  readSkillMetricSources,
+  readSkillStats,
+} from "./lib/skillStats";
+import { normalizeSkillTags } from "./lib/skillTags";
+import { fetchText } from "./lib/storageText";
 import { adjustUserSkillStatsForSkillChange } from "./lib/userSkillStats";
-import schema from "./schema";
+import schema, {
+  llmAnalysisValidator,
+  skillParsedMetadataValidator,
+  skillSourceProvenanceValidator,
+} from "./schema";
+import { consumeSkillPublishUploads } from "./skillPublishUploads";
 
 const MAX_OWNER_SUMMARY_LENGTH = 500;
+const MAX_POINTERLESS_VERSION_SURVIVOR_SCAN = 100;
 
-export { publishVersionForUser } from "./lib/skillPublish";
+export { publishVersionForUser };
 
 type ReadmeResult = { path: string; text: string; sourceBaseUrl?: string };
 type FileTextResult = {
@@ -142,7 +223,12 @@ type FileTextResult = {
   size: number;
   sha256: string;
 };
-const PLATFORM_SKILL_LICENSE = "MIT-0" as const;
+type FilePreviewResult = {
+  path: string;
+  text: string | null;
+  size: number;
+  sha256: string;
+};
 
 const MAX_DIFF_FILE_BYTES = 200 * 1024;
 const MAX_LIST_LIMIT = 50;
@@ -153,6 +239,7 @@ const MAX_LIST_TAKE = 1000;
 const MAX_SKILL_CATALOG_SCAN_DOCUMENTS = 500;
 const MAX_SKILL_CATALOG_SCAN_PAGES = 6;
 const MAX_SKILL_CATALOG_SEARCH_PAGE_SIZE = 200;
+const MAX_DIRECT_SKILL_CATALOG_SEARCH_CANDIDATES = 20;
 const DEFAULT_RELATED_CATEGORY_SKILL_LIMIT = 5;
 const MAX_RELATED_CATEGORY_SKILL_LIMIT = 8;
 const MAX_RELATED_CATEGORY_SCAN_ROWS = 240;
@@ -162,102 +249,19 @@ const HARD_DELETE_LEADERBOARD_BATCH_SIZE = 25;
 const BAN_USER_SKILLS_BATCH_SIZE = 25;
 const MAX_REPORT_REASON_SAMPLE = 5;
 const MAX_APPEAL_MESSAGE_LENGTH = 2_000;
-const RATE_LIMIT_HOUR_MS = 60 * 60 * 1000;
-const RATE_LIMIT_DAY_MS = 24 * RATE_LIMIT_HOUR_MS;
+const RATE_LIMIT_DAY_MS = 24 * 60 * 60 * 1000;
 const SLUG_RESERVATION_DAYS = 90;
 const SLUG_RESERVATION_MS = SLUG_RESERVATION_DAYS * RATE_LIMIT_DAY_MS;
 const UNPUBLISHED_SLUG_RESERVATION_DAYS = 30;
 const UNPUBLISHED_SLUG_RESERVATION_MS = UNPUBLISHED_SLUG_RESERVATION_DAYS * RATE_LIMIT_DAY_MS;
-const MAX_SKILL_SLUG_ALIASES_PER_SKILL = 5;
-const MAX_SKILL_SLUG_ALIASES_PER_OWNER = 25;
-const LOW_TRUST_ACCOUNT_AGE_MS = 30 * RATE_LIMIT_DAY_MS;
-const MAX_MANUAL_OVERRIDE_NOTE_LENGTH = 1200;
+const MAX_SKILL_SLUG_ALIASES_PER_MERGE = 200;
+const MAX_MODERATION_NOTE_LENGTH = 1200;
 const DEFAULT_STAFF_AUDIT_LOG_LIMIT = 10;
 const MAX_STAFF_AUDIT_LOG_LIMIT = 50;
-const USER_MODERATION_REASON = "user.moderation";
 const SKILL_CATALOG_CURSOR_PREFIX = "skillcat:";
-const SKILL_CAPABILITY_TAG_SET = new Set<string>(SKILL_CAPABILITY_TAGS);
-const skillAutobanRemediationInternalRefs = internal as unknown as {
-  skills: {
-    restoreOwnedSkillsForAutobanRemediationBatchInternal: never;
-  };
-};
-
-const vtEngineStatsValidator = v.object({
-  malicious: v.optional(v.number()),
-  suspicious: v.optional(v.number()),
-  undetected: v.optional(v.number()),
-  harmless: v.optional(v.number()),
-});
-
-const vtAnalysisValidator = v.object({
-  status: v.string(),
-  verdict: v.optional(v.string()),
-  analysis: v.optional(v.string()),
-  source: v.optional(v.string()),
-  scanner: v.optional(v.string()),
-  engineStats: v.optional(vtEngineStatsValidator),
-  checkedAt: v.number(),
-});
-
-const skillSpectorIssueValidator = v.object({
-  issueId: v.string(),
-  category: v.optional(v.string()),
-  pattern: v.optional(v.string()),
-  severity: v.string(),
-  confidence: v.optional(v.number()),
-  file: v.optional(v.string()),
-  startLine: v.optional(v.number()),
-  endLine: v.optional(v.number()),
-  explanation: v.string(),
-  remediation: v.optional(v.string()),
-  finding: v.optional(v.string()),
-  codeSnippet: v.optional(v.string()),
-});
-
-const skillSpectorAnalysisValidator = v.object({
-  status: v.string(),
-  score: v.optional(v.number()),
-  severity: v.optional(v.string()),
-  recommendation: v.optional(v.string()),
-  issueCount: v.number(),
-  issues: v.array(skillSpectorIssueValidator),
-  scannerVersion: v.optional(v.string()),
-  summary: v.optional(v.string()),
-  error: v.optional(v.string()),
-  checkedAt: v.number(),
-});
-
-const depRegistryStatusValidator = v.union(
-  v.literal("clean"),
-  v.literal("suspicious"),
-  v.literal("error"),
-);
-
-const depRegistryValidator = v.union(v.literal("pypi"), v.literal("npm"), v.literal("cargo"));
-
-const depRegistryAnalysisValidator = v.object({
-  status: depRegistryStatusValidator,
-  results: v.array(
-    v.object({
-      name: v.string(),
-      registry: depRegistryValidator,
-      source: v.string(),
-      exists: v.boolean(),
-      httpStatus: v.optional(v.number()),
-    }),
-  ),
-  notFoundPackages: v.array(v.string()),
-  unresolvedPackages: v.array(v.string()),
-  summary: v.string(),
-  checkedAt: v.number(),
-});
 
 function buildStructuredModerationPatch(params: {
-  staticScan?: Doc<"skillVersions">["staticScan"];
-  vtAnalysis?: Doc<"skillVersions">["vtAnalysis"];
   llmAnalysis?: Doc<"skillVersions">["llmAnalysis"];
-  vtStatus?: string;
   llmStatus?: string;
   sourceVersionId?: Id<"skillVersions">;
 }): Pick<
@@ -271,9 +275,6 @@ function buildStructuredModerationPatch(params: {
   | "moderationSourceVersionId"
 > {
   const snapshot = buildModerationSnapshot({
-    staticScan: params.staticScan,
-    vtAnalysis: params.vtAnalysis,
-    vtStatus: params.vtStatus,
     llmStatus: params.llmStatus,
     llmAnalysis: params.llmAnalysis,
     sourceVersionId: params.sourceVersionId,
@@ -292,21 +293,28 @@ function buildStructuredModerationPatch(params: {
 
 type SkillModerationPatch = Partial<Doc<"skills">>;
 
-function trimManualOverrideNote(note: string) {
+function trimModerationNote(note: string) {
   const trimmed = note.trim();
   if (!trimmed) {
     throw new ConvexError("Audit note is required.");
   }
-  if (trimmed.length > MAX_MANUAL_OVERRIDE_NOTE_LENGTH) {
-    throw new ConvexError(
-      `Audit note must be at most ${MAX_MANUAL_OVERRIDE_NOTE_LENGTH} characters.`,
-    );
+  if (trimmed.length > MAX_MODERATION_NOTE_LENGTH) {
+    throw new ConvexError(`Audit note must be at most ${MAX_MODERATION_NOTE_LENGTH} characters.`);
   }
   return trimmed;
 }
 
 function normalizeAnalysisStatus(status: string | undefined) {
   return status?.trim().toLowerCase();
+}
+
+// ClawScan is the only scanner whose result can settle a version's moderation.
+// Retired VirusTotal and static publish-scan results are never consulted.
+function hasCompletedScannerResult(version: Pick<Doc<"skillVersions">, "llmAnalysis">) {
+  const completedStatuses = new Set(["clean", "benign", "safe", "suspicious", "malicious"]);
+  return [version.llmAnalysis?.status, version.llmAnalysis?.verdict].some((status) =>
+    completedStatuses.has(normalizeAnalysisStatus(status) ?? ""),
+  );
 }
 
 function hasReviewReasonCode(codes: readonly string[] | undefined) {
@@ -341,78 +349,41 @@ function isObviousJunkSkill(
 }
 
 function resolveScannerModerationReason(params: {
-  vtStatus?: string;
   llmStatus?: string;
   verdict?: Doc<"skills">["moderationVerdict"];
 }) {
-  const vtStatus = normalizeAnalysisStatus(params.vtStatus);
   const llmStatus = normalizeAnalysisStatus(params.llmStatus);
 
-  if (params.verdict === "clean" && (vtStatus === "suspicious" || llmStatus === "suspicious")) {
+  if (params.verdict === "clean" && llmStatus === "suspicious") {
     return "scanner.aggregate.clean";
   }
-  if (vtStatus === "malicious") return "scanner.vt.malicious";
   if (llmStatus === "malicious") return "scanner.llm.malicious";
-  if (vtStatus === "suspicious") return "scanner.vt.suspicious";
   if (llmStatus === "suspicious") return "scanner.llm.suspicious";
-  if (vtStatus === "pending" || vtStatus === "loading" || vtStatus === "not_found") {
-    return "scanner.vt.pending";
-  }
   if (llmStatus === "pending" || llmStatus === "loading") return "scanner.llm.pending";
-  if (vtStatus === "clean") return "scanner.vt.clean";
   if (llmStatus === "clean") return "scanner.llm.clean";
   if (params.verdict === "malicious") return "scanner.aggregate.malicious";
   if (params.verdict === "suspicious") return "scanner.aggregate.suspicious";
   return "scanner.aggregate.clean";
 }
 
-function scannerStatusFromReasonCodes(params: {
-  scanner: "vt" | "llm";
-  status?: string;
-  reasonCodes: readonly string[];
-}) {
-  const scanner = params.scanner;
-  if (params.reasonCodes.includes(`malicious.${scanner}_malicious`)) return "malicious";
-  if (params.reasonCodes.includes(`suspicious.${scanner}_suspicious`)) return "suspicious";
-
-  const status = normalizeAnalysisStatus(params.status);
-  return status === "malicious" || status === "suspicious" ? undefined : status;
-}
-
 function isClawScanMaliciousAnalysis(analysis: Doc<"skillVersions">["llmAnalysis"] | undefined) {
   return normalizeAnalysisStatus(analysis?.verdict ?? analysis?.status) === "malicious";
 }
 
-function buildScannerModerationPatchFromVersion(params: {
+export function buildScannerModerationPatchFromVersion(params: {
   owner: Doc<"users"> | null | undefined;
-  version: Pick<Doc<"skillVersions">, "_id" | "staticScan" | "vtAnalysis" | "llmAnalysis">;
+  version: Pick<Doc<"skillVersions">, "_id" | "llmAnalysis">;
   now: number;
 }): SkillModerationPatch {
   const structuredPatch = buildStructuredModerationPatch({
-    staticScan: params.version.staticScan,
-    vtAnalysis: params.version.vtAnalysis,
     llmAnalysis: params.version.llmAnalysis,
-    vtStatus: params.version.vtAnalysis?.status,
     llmStatus: params.version.llmAnalysis?.status,
     sourceVersionId: params.version._id,
   });
 
   const sourceReasonCodes = structuredPatch.moderationReasonCodes ?? [];
-  const vtStatusForReason = scannerStatusFromReasonCodes({
-    scanner: "vt",
-    status: params.version.vtAnalysis?.status,
-    reasonCodes: sourceReasonCodes,
-  });
-  const rawVtStatus = normalizeAnalysisStatus(params.version.vtAnalysis?.status);
-  const llmStatusForReason =
-    !vtStatusForReason &&
-    (rawVtStatus === "malicious" || rawVtStatus === "suspicious") &&
-    normalizeAnalysisStatus(params.version.llmAnalysis?.status) === "clean"
-      ? undefined
-      : params.version.llmAnalysis?.status;
   const sourceReason = resolveScannerModerationReason({
-    vtStatus: vtStatusForReason,
-    llmStatus: llmStatusForReason,
+    llmStatus: params.version.llmAnalysis?.status,
     verdict: structuredPatch.moderationVerdict,
   });
   const bypassSuspicious =
@@ -456,67 +427,344 @@ function buildScannerModerationPatchFromVersion(params: {
   };
 }
 
-function buildPreservedSkillModerationPatch(skill: Doc<"skills">): SkillModerationPatch {
-  return {
-    moderationReasonCodes: skill.moderationReasonCodes,
-    moderationEvidence: skill.moderationEvidence,
-    moderationEngineVersion: skill.moderationEngineVersion,
-    moderationSourceVersionId: skill.moderationSourceVersionId,
-  };
-}
-
-function applySkillManualOverrideToSkillPatch(params: {
-  skill: Pick<Doc<"skills">, "manualOverride">;
-  basePatch: SkillModerationPatch;
-  now: number;
-  stripUpdatedAt?: boolean;
-}) {
-  if (!params.skill.manualOverride) return params.basePatch;
-  const patch = applyManualOverrideToSkillPatch({
-    basePatch: params.basePatch,
-    override: params.skill.manualOverride,
-    now: params.now,
-  });
-  if (!params.stripUpdatedAt) return patch;
-  const { updatedAt: _updatedAt, ...timestampFreePatch } = patch;
-  return timestampFreePatch;
-}
-
 async function patchStructuredModerationFromVersion(
   ctx: MutationCtx,
   skill: Doc<"skills">,
-  version: Pick<
-    Doc<"skillVersions">,
-    "_id" | "staticScan" | "vtAnalysis" | "llmAnalysis" | "sha256hash"
-  >,
+  version: Pick<Doc<"skillVersions">, "_id" | "version" | "llmAnalysis" | "sha256hash">,
 ) {
   const now = Date.now();
   const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
-  const basePatch = buildScannerModerationPatchFromVersion({
+  const patch = buildScannerModerationPatchFromVersion({
     owner,
     version,
     now,
-  });
-  const patch = applySkillManualOverrideToSkillPatch({
-    skill,
-    basePatch,
-    now,
-    stripUpdatedAt: true,
   });
 
   const shouldPersistClawScanMalwareBlock =
     patch.moderationVerdict === "malicious" && isClawScanMaliciousAnalysis(version.llmAnalysis);
 
+  if (shouldPersistClawScanMalwareBlock) {
+    await scheduleClawScanMaliciousArtifactFinding(ctx, skill, version, patch);
+    await quarantineMaliciousLatestSkillVersion(ctx, skill, version, owner, now, patch);
+    return;
+  }
+
   // A ClawScan-malicious result is itself a security lock. Persist it even
   // when the skill was already hidden by a user or quality hold so a later
   // hold lift cannot restore a latest-version malware verdict.
-  if (shouldPreserveExistingModerationLock(skill) && !shouldPersistClawScanMalwareBlock) {
+  if (shouldPreserveExistingModerationLock(skill)) {
+    await scheduleClawScanMaliciousArtifactFinding(ctx, skill, version, patch);
     return;
   }
 
   const nextSkill = { ...skill, ...patch };
   await ctx.db.patch(skill._id, patch);
   await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+
+  await scheduleClawScanMaliciousArtifactFinding(ctx, skill, version, patch);
+}
+
+function latestVersionSummaryFromSkillVersion(
+  version: Pick<
+    Doc<"skillVersions">,
+    "version" | "createdAt" | "changelog" | "changelogSource" | "parsed"
+  >,
+): NonNullable<Doc<"skills">["latestVersionSummary"]> {
+  return {
+    version: version.version,
+    createdAt: version.createdAt,
+    changelog: version.changelog,
+    changelogSource: version.changelogSource,
+    description: skillSummaryFromSkillVersion(version),
+    clawdis: version.parsed?.clawdis,
+  };
+}
+
+function skillDisplayNameFromSkillVersion(
+  version: Pick<Doc<"skillVersions">, "parsed"> | null | undefined,
+) {
+  const presentationDisplayName = version?.parsed?.presentation?.displayName?.trim();
+  if (presentationDisplayName) return presentationDisplayName;
+  return version?.parsed?.frontmatter
+    ? getFrontmatterValue(version.parsed.frontmatter, "name")?.trim() || undefined
+    : undefined;
+}
+
+function skillIconFromSkillVersion(version: Pick<Doc<"skillVersions">, "icon"> | null | undefined) {
+  return version && "icon" in version ? version.icon : undefined;
+}
+
+function isKnownMaliciousSkillVersion(version: Pick<Doc<"skillVersions">, "_id" | "llmAnalysis">) {
+  const patch = buildStructuredModerationPatch({
+    llmAnalysis: version.llmAnalysis,
+    llmStatus: version.llmAnalysis?.status,
+    sourceVersionId: version._id,
+  });
+  return patch.moderationVerdict === "malicious";
+}
+
+type SkillVersionOwnerDeleteAvailability = Pick<
+  Doc<"skillVersions">,
+  "_id" | "skillId" | "softDeletedAt" | "ownerDeletedAt" | "manualRevocation" | "llmAnalysis"
+>;
+
+function isSkillVersionAvailableForOwnerDeleteSafety(
+  version: SkillVersionOwnerDeleteAvailability | null | undefined,
+  skillId: Id<"skills">,
+) {
+  return Boolean(
+    version &&
+    isPublicSkillVersionAvailableForSkill(version, skillId) &&
+    version.ownerDeletedAt === undefined &&
+    !version.manualRevocation &&
+    !isKnownMaliciousSkillVersion(version),
+  );
+}
+
+function compareSkillVersionsForRestore(
+  left: Pick<Doc<"skillVersions">, "version" | "createdAt">,
+  right: Pick<Doc<"skillVersions">, "version" | "createdAt">,
+) {
+  const leftValid = semver.valid(left.version);
+  const rightValid = semver.valid(right.version);
+  if (leftValid && rightValid) return semver.rcompare(leftValid, rightValid);
+  if (leftValid) return -1;
+  if (rightValid) return 1;
+  return right.createdAt - left.createdAt;
+}
+
+export async function findReplacementLatestSkillVersion(
+  ctx: MutationCtx,
+  skillId: Id<"skills">,
+  quarantinedVersionId: Id<"skillVersions">,
+) {
+  const versions = await ctx.db
+    .query("skillVersions")
+    .withIndex("by_skill", (q) => q.eq("skillId", skillId))
+    .collect();
+  return (
+    versions
+      .filter(
+        (candidate) =>
+          candidate._id !== quarantinedVersionId &&
+          isSkillVersionAvailableForOwnerDeleteSafety(candidate, skillId),
+      )
+      .sort(compareSkillVersionsForRestore)[0] ?? null
+  );
+}
+
+type SkillVersionRevocationSkill = Pick<
+  Doc<"skills">,
+  | "_id"
+  | "slug"
+  | "displayName"
+  | "summary"
+  | "icon"
+  | "latestVersionId"
+  | "latestVersionSummary"
+  | "tags"
+>;
+
+type SkillVersionRevocationVersion = Pick<
+  Doc<"skillVersions">,
+  "_id" | "skillId" | "version" | "createdAt" | "changelog" | "changelogSource" | "parsed" | "icon"
+>;
+
+export function buildSkillVersionRevocationPlan(params: {
+  actorUserId: Id<"users">;
+  skill: SkillVersionRevocationSkill;
+  target: SkillVersionRevocationVersion;
+  replacement: SkillVersionRevocationVersion | null;
+  reason: string;
+  now: number;
+}) {
+  const versionPatch: Partial<Doc<"skillVersions">> = {
+    softDeletedAt: params.now,
+    manualRevocation: {
+      reason: params.reason,
+      reviewerUserId: params.actorUserId,
+      revokedAt: params.now,
+    },
+  };
+  const isLatest =
+    params.skill.latestVersionId === params.target._id ||
+    params.skill.tags.latest === params.target._id ||
+    params.skill.latestVersionSummary?.version === params.target.version;
+  const nextTags = Object.fromEntries(
+    Object.entries(params.skill.tags).filter(([, versionId]) => versionId !== params.target._id),
+  ) as Doc<"skills">["tags"];
+
+  if (!isLatest) {
+    return {
+      versionPatch,
+      skillPatch: {
+        tags: nextTags,
+        updatedAt: params.now,
+      } satisfies Partial<Doc<"skills">>,
+      isLatest,
+    };
+  }
+
+  if (params.replacement) {
+    nextTags.latest = params.replacement._id;
+    return {
+      versionPatch,
+      skillPatch: {
+        displayName: skillDisplayNameFromSkillVersion(params.replacement) ?? params.skill.slug,
+        summary: skillSummaryFromSkillVersion(params.replacement),
+        icon: skillIconFromSkillVersion(params.replacement) ?? params.skill.icon,
+        latestVersionId: params.replacement._id,
+        latestVersionSummary: latestVersionSummaryFromSkillVersion(params.replacement),
+        tags: nextTags,
+        updatedAt: params.now,
+      } satisfies Partial<Doc<"skills">>,
+      isLatest,
+    };
+  }
+
+  return {
+    versionPatch,
+    skillPatch: {
+      latestVersionId: undefined,
+      latestVersionSummary: undefined,
+      tags: nextTags,
+      softDeletedAt: params.now,
+      moderationStatus: "hidden",
+      moderationReason: "manual.version_revoked",
+      moderationNotes: params.reason,
+      hiddenAt: params.now,
+      hiddenBy: params.actorUserId,
+      lastReviewedAt: params.now,
+      updatedAt: params.now,
+    } satisfies Partial<Doc<"skills">>,
+    isLatest,
+  };
+}
+
+async function clearSkillEmbeddingsLatestVersion(
+  ctx: MutationCtx,
+  skillId: Id<"skills">,
+  now: number,
+) {
+  const embeddings = await listSkillEmbeddingsForSkill(ctx, skillId);
+  for (const embedding of embeddings) {
+    if (
+      !embedding.isLatest &&
+      embedding.visibility === embeddingVisibilityFor(false, embedding.isApproved)
+    ) {
+      continue;
+    }
+    await ctx.db.patch(embedding._id, {
+      isLatest: false,
+      visibility: embeddingVisibilityFor(false, embedding.isApproved),
+      updatedAt: now,
+    });
+  }
+}
+
+async function quarantineMaliciousLatestSkillVersion(
+  ctx: MutationCtx,
+  skill: Doc<"skills">,
+  version: Pick<Doc<"skillVersions">, "_id">,
+  owner: Doc<"users"> | null | undefined,
+  now: number,
+  maliciousPatch: SkillModerationPatch,
+) {
+  await ctx.db.patch(version._id, { softDeletedAt: now });
+
+  const replacement = await findReplacementLatestSkillVersion(ctx, skill._id, version._id);
+  const nextTags: Record<string, Id<"skillVersions">> = {};
+  for (const [tag, versionId] of Object.entries(skill.tags ?? {})) {
+    if (versionId === version._id || tag === "latest") continue;
+    nextTags[tag] = versionId;
+  }
+  if (replacement) {
+    nextTags.latest = replacement._id;
+  }
+
+  const patch: Partial<Doc<"skills">> = {
+    displayName: replacement
+      ? (skillDisplayNameFromSkillVersion(replacement) ?? skill.slug)
+      : skill.displayName,
+    summary: replacement ? skillSummaryFromSkillVersion(replacement) : skill.summary,
+    icon: replacement ? (skillIconFromSkillVersion(replacement) ?? skill.icon) : skill.icon,
+    latestVersionId: replacement?._id,
+    latestVersionSummary: replacement
+      ? latestVersionSummaryFromSkillVersion(replacement)
+      : undefined,
+    tags: nextTags,
+    updatedAt: now,
+  };
+
+  if (!shouldPreserveExistingModerationLock(skill)) {
+    const basePatch = replacement
+      ? buildScannerModerationPatchFromVersion({
+          owner,
+          version: replacement,
+          now,
+        })
+      : maliciousPatch;
+    Object.assign(patch, basePatch);
+  }
+
+  const nextSkill = { ...skill, ...patch } as Doc<"skills">;
+  await ctx.db.patch(skill._id, patch);
+  await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+  await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
+
+  if (replacement) {
+    await setSkillEmbeddingsLatestVersion(ctx, skill._id, replacement._id, now);
+  } else {
+    await clearSkillEmbeddingsLatestVersion(ctx, skill._id, now);
+  }
+  await syncSkillSearchDigestForSkillDoc(ctx, nextSkill);
+}
+
+async function quarantineMaliciousNonLatestSkillVersion(
+  ctx: MutationCtx,
+  skill: Doc<"skills">,
+  versionId: Id<"skillVersions">,
+  now: number,
+) {
+  await ctx.db.patch(versionId, { softDeletedAt: now });
+  const nextTags = Object.fromEntries(
+    Object.entries(skill.tags ?? {}).filter(([, taggedVersionId]) => taggedVersionId !== versionId),
+  ) as Record<string, Id<"skillVersions">>;
+  if (Object.keys(nextTags).length === Object.keys(skill.tags ?? {}).length) return;
+
+  const patch: Partial<Doc<"skills">> = {
+    tags: nextTags,
+    updatedAt: now,
+  };
+  const nextSkill = { ...skill, ...patch } as Doc<"skills">;
+  await ctx.db.patch(skill._id, patch);
+  await syncSkillSearchDigestForSkillDoc(ctx, nextSkill);
+}
+
+async function scheduleClawScanMaliciousArtifactFinding(
+  ctx: MutationCtx,
+  skill: Doc<"skills">,
+  version: Pick<Doc<"skillVersions">, "llmAnalysis" | "sha256hash" | "version"> &
+    Partial<Pick<Doc<"skillVersions">, "createdBy">>,
+  patch: SkillModerationPatch,
+) {
+  if (
+    patch.moderationVerdict === "malicious" &&
+    skill.ownerUserId &&
+    isClawScanMaliciousAnalysis(version.llmAnalysis)
+  ) {
+    await ctx.scheduler.runAfter(0, internal.users.recordMaliciousArtifactFindingInternal, {
+      ownerUserId: version.createdBy ?? skill.ownerUserId,
+      artifactKind: "skill",
+      artifactName: skill.slug,
+      version: version.version,
+      ...(version.sha256hash ? { sha256hash: version.sha256hash } : {}),
+      ...(version.llmAnalysis?.summary ? { findingSummary: version.llmAnalysis.summary } : {}),
+      trigger:
+        patch.moderationReasonCodes?.find((code) => code.startsWith("malicious.llm_")) ??
+        "malicious.llm_malicious",
+    });
+  }
 }
 
 export const recomputeLatestSkillModerationInternal = internalMutation({
@@ -524,7 +772,7 @@ export const recomputeLatestSkillModerationInternal = internalMutation({
   handler: async (ctx, args) => {
     const skill = await ctx.db.get(args.skillId);
     if (!skill) return { ok: true as const, skipped: "missing" as const };
-    if (shouldPreserveAutobanRemediationModerationLock(skill)) {
+    if (shouldPreserveExistingModerationLock(skill)) {
       return { ok: true as const, skipped: "existing_lock" as const };
     }
     if (!skill.latestVersionId) return { ok: true as const, skipped: "missing_latest" as const };
@@ -539,12 +787,7 @@ export const recomputeLatestSkillModerationInternal = internalMutation({
       version,
       now,
     });
-    const patch = applySkillManualOverrideToSkillPatch({
-      skill,
-      basePatch,
-      now,
-      stripUpdatedAt: true,
-    });
+    const patch = basePatch;
     const nextSkill = { ...skill, ...patch };
     await ctx.db.patch(skill._id, patch);
     await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
@@ -571,15 +814,10 @@ export const previewLatestSkillModerationInternal = internalQuery({
     if (!version) return { ok: true as const, skipped: "missing_latest" as const };
 
     const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
-    const patch = applySkillManualOverrideToSkillPatch({
-      skill,
-      basePatch: buildScannerModerationPatchFromVersion({
-        owner,
-        version,
-        now: Date.now(),
-      }),
+    const patch = buildScannerModerationPatchFromVersion({
+      owner,
+      version,
       now: Date.now(),
-      stripUpdatedAt: true,
     });
 
     return {
@@ -592,16 +830,11 @@ export const previewLatestSkillModerationInternal = internalQuery({
     };
   },
 });
-const TRUSTED_PUBLISHER_SKILL_THRESHOLD = 10;
-const LOW_TRUST_BURST_THRESHOLD_PER_HOUR = 8;
 const OWNER_ACTIVITY_SCAN_LIMIT = 500;
-const NEW_SKILL_RATE_LIMITS = {
-  lowTrust: { perHour: 5, perDay: 20 },
-  trusted: { perHour: 20, perDay: 80 },
-} as const;
+const NEW_SKILL_DAILY_LIMIT = 200;
 
 const SORT_INDEXES = {
-  recommended: "by_active_recommended_rank",
+  recommended: "by_active_recommended_score",
   newest: "by_active_created",
   updated: "by_active_updated",
   name: "by_active_name",
@@ -612,13 +845,23 @@ const SORT_INDEXES = {
 
 // Compound indexes on skillSearchDigest that filter isSuspicious at the index level.
 const NONSUSPICIOUS_SORT_INDEXES = {
-  recommended: "by_nonsuspicious_recommended_rank",
+  recommended: "by_nonsuspicious_recommended_score",
   newest: "by_nonsuspicious_created",
   updated: "by_nonsuspicious_updated",
   name: "by_nonsuspicious_name",
   downloads: "by_nonsuspicious_downloads",
   stars: "by_nonsuspicious_stars",
   installs: "by_nonsuspicious_installs",
+} as const;
+
+const RECOMMENDED_RANK_INDEXES = {
+  active: "by_active_recommended_rank",
+  nonSuspicious: "by_nonsuspicious_recommended_rank",
+} as const;
+
+const RECOMMENDED_RANK_INDEX_FIELD_COUNTS = {
+  active: 5,
+  nonSuspicious: 6,
 } as const;
 const MAX_FILTERED_PUBLIC_LIST_SCAN_PAGES = 12;
 const MAX_FILTERED_PUBLIC_LIST_SCAN_ROWS = 500;
@@ -635,9 +878,7 @@ function isUserId(value: Id<"users"> | null | undefined): value is Id<"users"> {
   return typeof value === "string" && value.length > 0;
 }
 
-type OwnerTrustSignals = {
-  isLowTrust: boolean;
-  skillsLastHour: number;
+type OwnerPublishActivity = {
   skillsLastDay: number;
 };
 
@@ -652,66 +893,29 @@ function stripSuspiciousFlag(flags: string[] | undefined) {
   return next.length ? next : undefined;
 }
 
-function hasMalwareBlock(flags: string[] | undefined) {
-  return flags?.includes("blocked.malware") ?? false;
-}
-
-function isScannerManagedReason(reason: string | undefined) {
-  if (!reason) return false;
+// Reasons stamped by scanners that no longer run (the static publish scan and
+// VirusTotal). The latest-version moderation backfill rebuilds these rows from
+// ClawScan so retired scanner reasons do not linger as pending or clean states.
+function isRetiredScannerReason(reason: string | undefined) {
   return (
-    reason === "pending.scan" || reason === "pending.scan.stale" || reason.startsWith("scanner.")
+    reason === "scanner.static.malicious" ||
+    reason === "scanner.static.suspicious" ||
+    (reason?.startsWith("scanner.vt.") ?? false) ||
+    (reason?.startsWith("scanner.vt-rescan.") ?? false)
   );
-}
-
-function isLegacyStaticScannerReason(reason: string | undefined) {
-  return reason === "scanner.static.malicious" || reason === "scanner.static.suspicious";
 }
 
 function shouldPreserveExistingModerationLock(
   skill: Pick<Doc<"skills">, "moderationStatus" | "moderationReason">,
 ) {
   if (skill.moderationStatus !== "hidden") return false;
-  if (isManualOverrideReason(skill.moderationReason)) return false;
   return !isScannerManagedReason(skill.moderationReason);
-}
-
-function shouldPreserveAutobanRemediationModerationLock(
-  skill: Pick<Doc<"skills">, "moderationStatus" | "moderationReason">,
-) {
-  if (skill.moderationStatus !== "hidden") return false;
-  if (skill.moderationReason === "user.banned") return false;
-  return !isScannerManagedReason(skill.moderationReason);
-}
-
-function buildManualOverrideRecord(params: {
-  note: string;
-  reviewerUserId: Id<"users">;
-  updatedAt: number;
-}): ManualModerationOverride {
-  return {
-    verdict: "clean",
-    note: trimManualOverrideNote(params.note),
-    reviewerUserId: params.reviewerUserId,
-    updatedAt: params.updatedAt,
-  };
-}
-
-function canApplySkillManualOverride(
-  skill: Pick<Doc<"skills">, "moderationStatus" | "moderationReason" | "moderationFlags">,
-) {
-  if (hasMalwareBlock(skill.moderationFlags)) return false;
-  if (shouldPreserveExistingModerationLock(skill)) return false;
-  return isSkillSuspicious(skill) || isManualOverrideReason(skill.moderationReason);
 }
 
 function shouldSyncModerationFromLatestVersion(
-  skill: Pick<
-    Doc<"skills">,
-    "manualOverride" | "moderationStatus" | "moderationReason" | "softDeletedAt"
-  >,
+  skill: Pick<Doc<"skills">, "moderationStatus" | "moderationReason" | "softDeletedAt">,
 ) {
   if (skill.softDeletedAt) return false;
-  if (skill.manualOverride) return true;
   if (skill.moderationStatus === "active") return true;
   if (skill.moderationStatus === "removed") return false;
   if (
@@ -729,17 +933,15 @@ function shouldBackfillLatestSkillModeration(
   skill: Pick<
     Doc<"skills">,
     | "latestVersionId"
-    | "manualOverride"
     | "moderationStatus"
     | "moderationReason"
     | "moderationSourceVersionId"
     | "softDeletedAt"
   >,
 ) {
-  if (skill.manualOverride) return false;
   if (!shouldSyncModerationFromLatestVersion(skill)) return false;
   if (!skill.latestVersionId) return false;
-  if (isLegacyStaticScannerReason(skill.moderationReason as string | undefined)) return true;
+  if (isRetiredScannerReason(skill.moderationReason as string | undefined)) return true;
   if (skill.moderationSourceVersionId === skill.latestVersionId) return false;
   return isScannerManagedReason(skill.moderationReason as string | undefined);
 }
@@ -747,10 +949,9 @@ function shouldBackfillLatestSkillModeration(
 function shouldForceBackfillLatestSkillModeration(
   skill: Pick<
     Doc<"skills">,
-    "latestVersionId" | "manualOverride" | "moderationStatus" | "moderationReason" | "softDeletedAt"
+    "latestVersionId" | "moderationStatus" | "moderationReason" | "softDeletedAt"
   >,
 ) {
-  if (skill.manualOverride) return false;
   if (!shouldSyncModerationFromLatestVersion(skill)) return false;
   if (!skill.latestVersionId) return false;
   return isScannerManagedReason(skill.moderationReason as string | undefined);
@@ -788,12 +989,7 @@ async function syncSkillModerationFromLatestVersion(
         updatedAt: now,
       };
 
-  const patch = applySkillManualOverrideToSkillPatch({
-    skill,
-    basePatch,
-    now,
-    stripUpdatedAt: true,
-  });
+  const patch = basePatch;
 
   const nextSkill = { ...skill, ...patch };
   await ctx.db.patch(skill._id, patch);
@@ -835,18 +1031,50 @@ function formatUnpublishedSlugReservationMessage(slug: string, expiresAt: number
   );
 }
 
-function getUnpublishedSlugReservationExpiresAt(
+async function getUnpublishedSlugReservationExpiresAt(
+  ctx: QueryCtx | MutationCtx,
   skill: Pick<
     Doc<"skills">,
-    "softDeletedAt" | "hiddenBy" | "ownerUserId" | "unpublishedSlugReservedUntil"
+    | "softDeletedAt"
+    | "hiddenBy"
+    | "ownerUserId"
+    | "ownerPublisherId"
+    | "moderationFlags"
+    | "moderationStatus"
+    | "moderationVerdict"
+    | "unpublishedSlugReservedUntil"
   >,
 ) {
   if (!skill.softDeletedAt) return null;
-  if (skill.hiddenBy !== skill.ownerUserId) return null;
+  if (!skill.hiddenBy) return null;
   if (typeof skill.unpublishedSlugReservedUntil === "number") {
+    if (skill.moderationStatus === "removed") return null;
+    if (skill.moderationVerdict === "malicious") return null;
+    if (skill.moderationFlags?.includes("blocked.malware")) return null;
+    if (await isKnownPlatformModeratorSkillHide(ctx, skill)) return null;
     return skill.unpublishedSlugReservedUntil;
   }
+  if (skill.hiddenBy !== skill.ownerUserId) return null;
   return skill.softDeletedAt + UNPUBLISHED_SLUG_RESERVATION_MS;
+}
+
+async function isKnownPlatformModeratorSkillHide(
+  ctx: QueryCtx | MutationCtx,
+  skill: Pick<Doc<"skills">, "hiddenBy">,
+) {
+  if (!skill.hiddenBy) return true;
+  const hiddenBy = await ctx.db.get(skill.hiddenBy);
+  return hiddenBy?.role === "admin" || hiddenBy?.role === "moderator";
+}
+
+async function canUserManageSkillOwner(
+  ctx: QueryCtx | MutationCtx,
+  skill: Pick<Doc<"skills">, "ownerUserId" | "ownerPublisherId">,
+  userId: Id<"users">,
+) {
+  const user = await ctx.db.get(userId);
+  if (!user || user.deletedAt || user.deactivatedAt) return false;
+  return canManageSkillOwnerForActor(ctx, user, skill);
 }
 
 function buildReleasedUnpublishedSkillSlug(skill: Pick<Doc<"skills">, "_id">, attempt = 0) {
@@ -861,11 +1089,13 @@ function buildReleasedUnpublishedSkillSlug(skill: Pick<Doc<"skills">, "_id">, at
   return `__unpublished_${idPart || "skill"}${suffix}`;
 }
 
-function normalizeSkillSlugKey(slug: string) {
-  // Read-path normalization: lowercase + trim only. Intentionally lenient so
-  // that legacy rows (pre-validator) remain lookup-able. Write paths must
-  // use `normalizeSkillSlugForWrite` / `assertValidSkillSlug` instead.
-  return normalizeSkillSlug(slug);
+function availableSlugResult() {
+  return {
+    available: true,
+    reason: "available" as const,
+    message: null,
+    url: null,
+  };
 }
 
 function slugValidationAvailabilityFailure(error: unknown) {
@@ -897,122 +1127,24 @@ function normalizeSkillSlugForWrite(slug: string) {
 
 async function getSkillSlugAliasBySlug(ctx: Pick<QueryCtx | MutationCtx, "db">, slug: string) {
   const normalizedSlug = normalizeSkillSlugKey(slug);
-  return ctx.db
-    .query("skillSlugAliases")
-    .withIndex("by_slug", (q) => q.eq("slug", normalizedSlug))
-    .unique();
+  const resolved = await resolveLegacySkillBySlugOrAlias(ctx, normalizedSlug);
+  return resolved.alias;
 }
 
-async function resolveRequestedAvailabilityPublisher(
-  ctx: Pick<QueryCtx, "db">,
-  ownerHandle: string | undefined,
-) {
-  const requestedHandle = normalizePublisherHandle(ownerHandle);
-  if (!requestedHandle) {
-    return { requestedHandle, requestedPublisher: null };
-  }
-
-  const materializedPublisher = await getPublisherByHandle(ctx, requestedHandle);
-  if (materializedPublisher) {
-    return { requestedHandle, requestedPublisher: materializedPublisher };
-  }
-
-  const user = await getActiveUserByHandleOrPersonalPublisher(ctx, requestedHandle);
-  const fallbackPublisher = user ? await getPersonalPublisherForUserOrFallback(ctx, user) : null;
-  return {
-    requestedHandle,
-    requestedPublisher:
-      fallbackPublisher?.handle === requestedHandle ? fallbackPublisher : materializedPublisher,
-  };
-}
-
-async function getSkillBySlugForAvailabilityPublisher(
-  ctx: Pick<QueryCtx, "db">,
-  slug: string,
-  publisher: Doc<"publishers">,
-) {
-  const scopedSkills = await ctx.db
-    .query("skills")
-    .withIndex("by_owner_publisher_slug", (q) =>
-      q.eq("ownerPublisherId", publisher._id).eq("slug", slug),
-    )
-    .take(2);
-  if (scopedSkills[0]) return scopedSkills[0];
-
-  const linkedUserId = publisher.linkedUserId;
-  if (publisher.kind !== "user" || !linkedUserId) return null;
-
-  const legacySkills = await ctx.db
-    .query("skills")
-    .withIndex("by_owner_slug", (q) => q.eq("ownerUserId", linkedUserId).eq("slug", slug))
-    .take(2);
-  return (
-    legacySkills.find(
-      (skill) => !skill.ownerPublisherId || skill.ownerPublisherId === publisher._id,
-    ) ?? null
-  );
-}
-
-async function getUnscopedSkillBySlugForAvailability(ctx: Pick<QueryCtx, "db">, slug: string) {
-  const skills = await ctx.db
-    .query("skills")
-    .withIndex("by_slug", (q) => q.eq("slug", slug))
-    .take(2);
-  return {
-    skill: skills.length === 1 ? skills[0] : null,
-    ambiguous: skills.length > 1,
-  };
-}
-
-async function getUnscopedSkillSlugAliasBySlugForAvailability(
-  ctx: Pick<QueryCtx, "db">,
-  slug: string,
-) {
-  const aliases = await ctx.db
-    .query("skillSlugAliases")
-    .withIndex("by_slug", (q) => q.eq("slug", slug))
-    .take(2);
-  return {
-    alias: aliases.length === 1 ? aliases[0] : null,
-    ambiguous: aliases.length > 1,
-  };
-}
-
-async function getSkillSlugAliasBySlugForAvailabilityPublisher(
-  ctx: Pick<QueryCtx, "db">,
-  slug: string,
-  publisher: Doc<"publishers">,
-) {
-  const scopedAliases = await ctx.db
-    .query("skillSlugAliases")
-    .withIndex("by_owner_publisher_slug", (q) =>
-      q.eq("ownerPublisherId", publisher._id).eq("slug", slug),
-    )
-    .take(2);
-  if (scopedAliases[0]) return scopedAliases[0];
-
-  if (publisher.kind !== "user" || !publisher.linkedUserId) return null;
-  const linkedUserId = publisher.linkedUserId;
-
-  const legacyAliases = await ctx.db
-    .query("skillSlugAliases")
-    .withIndex("by_owner_slug", (q) => q.eq("ownerUserId", linkedUserId).eq("slug", slug))
-    .take(2);
-  return (
-    legacyAliases.find(
-      (alias) => !alias.ownerPublisherId || alias.ownerPublisherId === publisher._id,
-    ) ?? null
-  );
-}
-
-async function listSkillSlugAliasesForSkill(
+async function listSkillSlugAliasesForMerge(
   ctx: Pick<QueryCtx | MutationCtx, "db">,
   skillId: Id<"skills">,
 ) {
-  return ctx.db
+  const aliases = await ctx.db
     .query("skillSlugAliases")
     .withIndex("by_skill", (q) => q.eq("skillId", skillId))
-    .collect();
+    .take(MAX_SKILL_SLUG_ALIASES_PER_MERGE + 1);
+  if (aliases.length > MAX_SKILL_SLUG_ALIASES_PER_MERGE) {
+    throw new ConvexError(
+      `A skill with more than ${MAX_SKILL_SLUG_ALIASES_PER_MERGE} historical slugs cannot be merged in one transaction. Contact a ClawHub maintainer for a batched migration.`,
+    );
+  }
+  return aliases;
 }
 
 function sameSkillSlugAliasOwner(
@@ -1026,82 +1158,13 @@ function sameSkillSlugAliasOwner(
   );
 }
 
-async function countSkillSlugAliasesForOwnerQuota(
-  ctx: Pick<QueryCtx | MutationCtx, "db">,
-  ownerUserId: Id<"users">,
-  ownerPublisherId: Id<"publishers"> | undefined,
-) {
-  if (ownerPublisherId) {
-    const aliases = await ctx.db
-      .query("skillSlugAliases")
-      .withIndex("by_owner_publisher", (q) => q.eq("ownerPublisherId", ownerPublisherId))
-      .take(MAX_SKILL_SLUG_ALIASES_PER_OWNER + 1);
-    return aliases.length;
-  }
-
-  const aliases = await ctx.db
-    .query("skillSlugAliases")
-    .withIndex("by_owner", (q) => q.eq("ownerUserId", ownerUserId))
-    .take(MAX_SKILL_SLUG_ALIASES_PER_OWNER + 1);
-  return aliases.length;
-}
-
-async function assertSkillSlugAliasQuota(
-  ctx: Pick<QueryCtx | MutationCtx, "db">,
-  params: {
-    targetSkillId: Id<"skills">;
-    ownerUserId: Id<"users">;
-    ownerPublisherId: Id<"publishers"> | undefined;
-    currentSkillAliasCount?: number;
-    addedSkillAliases: number;
-    removedSkillAliases?: number;
-    addedOwnerAliases: number;
-    removedOwnerAliases?: number;
-  },
-) {
-  const addedSkillAliases = Math.max(0, params.addedSkillAliases);
-  const removedSkillAliases = Math.max(0, params.removedSkillAliases ?? 0);
-  const addedOwnerAliases = Math.max(0, params.addedOwnerAliases);
-  const removedOwnerAliases = Math.max(0, params.removedOwnerAliases ?? 0);
-
-  const currentSkillAliasCount =
-    params.currentSkillAliasCount ??
-    (await listSkillSlugAliasesForSkill(ctx, params.targetSkillId)).length;
-  const nextSkillAliasCount =
-    Math.max(0, currentSkillAliasCount - removedSkillAliases) + addedSkillAliases;
-  if (nextSkillAliasCount > MAX_SKILL_SLUG_ALIASES_PER_SKILL) {
-    throw new ConvexError(
-      "Too many historical slugs are already reserved for this skill. " +
-        `A skill can keep at most ${MAX_SKILL_SLUG_ALIASES_PER_SKILL} old slug redirects. ` +
-        "Contact support@openclaw.ai if this is a legitimate migration.",
-    );
-  }
-
-  if (addedOwnerAliases === 0 && removedOwnerAliases === 0) return;
-
-  const currentOwnerAliasCount = await countSkillSlugAliasesForOwnerQuota(
-    ctx,
-    params.ownerUserId,
-    params.ownerPublisherId,
-  );
-  const nextOwnerAliasCount =
-    Math.max(0, currentOwnerAliasCount - removedOwnerAliases) + addedOwnerAliases;
-  if (nextOwnerAliasCount > MAX_SKILL_SLUG_ALIASES_PER_OWNER) {
-    throw new ConvexError(
-      "Too many historical slugs are already reserved by this owner. " +
-        `An owner can keep at most ${MAX_SKILL_SLUG_ALIASES_PER_OWNER} old slug redirects. ` +
-        "Contact support@openclaw.ai if this is a legitimate migration.",
-    );
-  }
-}
-
 async function releaseExpiredUnpublishedSkillSlug(
   ctx: MutationCtx,
   skill: Doc<"skills">,
   now: number,
   actorUserId: Id<"users">,
 ) {
-  const reservedUntil = getUnpublishedSlugReservationExpiresAt(skill);
+  const reservedUntil = await getUnpublishedSlugReservationExpiresAt(ctx, skill);
   if (reservedUntil === null || reservedUntil > now) return false;
 
   let releasedSlug: string | null = null;
@@ -1152,60 +1215,54 @@ async function releaseExpiredUnpublishedSkillSlug(
   return true;
 }
 
-async function resolveSkillBySlugOrAlias(
+async function resolveUnambiguousSkillForLegacySlug(
+  ctx: Pick<QueryCtx | MutationCtx, "db">,
+  slug: string,
+  options: { includeSoftDeleted?: boolean; notFoundMessage?: string } = {},
+) {
+  const resolved = await resolveSkillBySlugOrAlias(ctx, slug, options);
+  if (resolved.ambiguous) {
+    throw new ConvexError("Slug is used by multiple publishers. Use an owner-qualified skill URL.");
+  }
+  if (!resolved.skill) throw new ConvexError(options.notFoundMessage ?? "Skill not found");
+  return resolved.skill;
+}
+
+async function resolveOptionalUnambiguousSkillForLegacySlug(
   ctx: Pick<QueryCtx | MutationCtx, "db">,
   slug: string,
   options: { includeSoftDeleted?: boolean } = {},
 ) {
-  const normalizedSlug = normalizeSkillSlugKey(slug);
-  if (!normalizedSlug) {
-    return {
-      requestedSlug: normalizedSlug,
-      resolvedSlug: null,
-      skill: null,
-      alias: null,
-    };
+  const resolved = await resolveSkillBySlugOrAlias(ctx, slug, options);
+  if (resolved.ambiguous) {
+    throw new ConvexError("Slug is used by multiple publishers. Use an owner-qualified skill URL.");
   }
+  return resolved.skill;
+}
 
-  const directSkill = await ctx.db
-    .query("skills")
-    .withIndex("by_slug", (q) => q.eq("slug", normalizedSlug))
-    .unique();
-  if (directSkill && (options.includeSoftDeleted || !directSkill.softDeletedAt)) {
-    return {
-      requestedSlug: normalizedSlug,
-      resolvedSlug: directSkill.slug,
-      skill: directSkill,
-      alias: null,
-    };
+async function resolveLegacyPersonalSkillForSameGitHubOwner(
+  ctx: Pick<QueryCtx | MutationCtx, "db">,
+  slug: string,
+  userId: Id<"users">,
+) {
+  const resolved = await resolveLegacySkillBySlugOrAlias(ctx, slug, {
+    includeSoftDeleted: true,
+  });
+  if (resolved.ambiguous || !resolved.skill || resolved.skill.ownerPublisherId) {
+    return null;
   }
+  if (resolved.skill.ownerUserId === userId) return resolved.skill;
 
-  const alias = await getSkillSlugAliasBySlug(ctx, normalizedSlug);
-  if (!alias) {
-    return {
-      requestedSlug: normalizedSlug,
-      resolvedSlug: null,
-      skill: null,
-      alias: null,
-    };
-  }
-
-  const skill = await ctx.db.get(alias.skillId);
-  if (!skill || (!options.includeSoftDeleted && skill.softDeletedAt)) {
-    return {
-      requestedSlug: normalizedSlug,
-      resolvedSlug: null,
-      skill: null,
-      alias,
-    };
-  }
-
-  return {
-    requestedSlug: normalizedSlug,
-    resolvedSlug: skill.slug,
-    skill,
-    alias,
-  };
+  const [ownerProviderAccountId, callerProviderAccountId] = await Promise.all([
+    getGitHubProviderAccountId(ctx, resolved.skill.ownerUserId),
+    getGitHubProviderAccountId(ctx, userId),
+  ]);
+  return canHealSkillOwnershipByGitHubProviderAccountId(
+    ownerProviderAccountId,
+    callerProviderAccountId,
+  )
+    ? resolved.skill
+    : null;
 }
 
 async function repointSkillRelationships(
@@ -1214,6 +1271,7 @@ async function repointSkillRelationships(
     fromSkillId: Id<"skills">;
     toSkillId: Id<"skills">;
     toCanonicalSkillId: Id<"skills">;
+    skipSkillId?: Id<"skills">;
     targetVersion: Doc<"skillVersions"> | null;
     now: number;
   },
@@ -1223,6 +1281,7 @@ async function repointSkillRelationships(
     .withIndex("by_canonical", (q) => q.eq("canonicalSkillId", params.fromSkillId))
     .collect();
   for (const related of canonicalRefs) {
+    if (related._id === params.skipSkillId) continue;
     await ctx.db.patch(related._id, {
       canonicalSkillId: params.toCanonicalSkillId,
       updatedAt: params.now,
@@ -1234,6 +1293,7 @@ async function repointSkillRelationships(
     .withIndex("by_fork_of", (q) => q.eq("forkOf.skillId", params.fromSkillId))
     .collect();
   for (const related of forkRefs) {
+    if (related._id === params.skipSkillId) continue;
     await ctx.db.patch(related._id, {
       canonicalSkillId: params.toCanonicalSkillId,
       forkOf: related.forkOf
@@ -1276,53 +1336,33 @@ async function adjustGlobalPublicCountForSkillChange(
   await adjustGlobalPublicSkillsCount(ctx, delta);
 }
 
-async function getOwnerTrustSignals(
+async function getOwnerPublishActivity(
   ctx: QueryCtx | MutationCtx,
-  owner: Doc<"users">,
+  ownerUserId: Id<"users">,
   now: number,
-): Promise<OwnerTrustSignals> {
+): Promise<OwnerPublishActivity> {
   const ownerSkills = await ctx.db
     .query("skills")
-    .withIndex("by_owner", (q) => q.eq("ownerUserId", owner._id))
+    .withIndex("by_owner", (q) => q.eq("ownerUserId", ownerUserId))
     .order("desc")
     .take(OWNER_ACTIVITY_SCAN_LIMIT);
 
-  const hourThreshold = now - RATE_LIMIT_HOUR_MS;
   const dayThreshold = now - RATE_LIMIT_DAY_MS;
-  let skillsLastHour = 0;
   let skillsLastDay = 0;
 
   for (const skill of ownerSkills) {
     if (skill.createdAt >= dayThreshold) {
       skillsLastDay += 1;
-      if (skill.createdAt >= hourThreshold) {
-        skillsLastHour += 1;
-      }
     }
   }
 
-  const accountCreatedAt = owner.createdAt ?? owner._creationTime;
-  const accountAgeMs = Math.max(0, now - accountCreatedAt);
-  const isLowTrust =
-    accountAgeMs < LOW_TRUST_ACCOUNT_AGE_MS ||
-    ownerSkills.length < TRUSTED_PUBLISHER_SKILL_THRESHOLD ||
-    skillsLastHour >= LOW_TRUST_BURST_THRESHOLD_PER_HOUR;
-
-  return { isLowTrust, skillsLastHour, skillsLastDay };
+  return { skillsLastDay };
 }
 
-function enforceNewSkillRateLimit(signals: OwnerTrustSignals) {
-  const limits = signals.isLowTrust
-    ? NEW_SKILL_RATE_LIMITS.lowTrust
-    : NEW_SKILL_RATE_LIMITS.trusted;
-  if (signals.skillsLastHour >= limits.perHour) {
+function enforceNewSkillRateLimit(activity: OwnerPublishActivity) {
+  if (activity.skillsLastDay >= NEW_SKILL_DAILY_LIMIT) {
     throw new ConvexError(
-      `Rate limit: max ${limits.perHour} new skills per hour. Please wait before publishing more.`,
-    );
-  }
-  if (signals.skillsLastDay >= limits.perDay) {
-    throw new ConvexError(
-      `Rate limit: max ${limits.perDay} new skills per 24 hours. Please wait before publishing more.`,
+      `Rate limit: max ${NEW_SKILL_DAILY_LIMIT} new skills per 24 hours. Please wait before publishing more.`,
     );
   }
 }
@@ -1330,17 +1370,16 @@ function enforceNewSkillRateLimit(signals: OwnerTrustSignals) {
 const HARD_DELETE_PHASES = [
   "versions",
   "fingerprints",
+  "githubScans",
   "skillCardJobs",
   "embeddings",
-  "comments",
-  "commentReports",
   "reports",
   "stars",
   "badges",
   "dailyStats",
   "statEvents",
   "installs",
-  "rootInstalls",
+  "installTelemetryDedupes",
   "leaderboards",
   "canonical",
   "forks",
@@ -1348,6 +1387,16 @@ const HARD_DELETE_PHASES = [
 ] as const;
 
 type HardDeletePhase = (typeof HARD_DELETE_PHASES)[number];
+type HardDeleteSource = "admin" | "account.delete" | "publisher.delete";
+type HardDeleteScope = {
+  source?: HardDeleteSource;
+  ownerPublisherId?: Id<"publishers">;
+  reason?: string;
+};
+
+const hardDeleteSourceValidator = v.optional(
+  v.union(v.literal("admin"), v.literal("account.delete"), v.literal("publisher.delete")),
+);
 
 function isHardDeletePhase(value: string | undefined): value is HardDeletePhase {
   if (!value) return false;
@@ -1359,11 +1408,15 @@ async function scheduleHardDelete(
   skillId: Id<"skills">,
   actorUserId: Id<"users">,
   phase: HardDeletePhase,
+  scope: HardDeleteScope = {},
 ) {
   await ctx.scheduler.runAfter(0, internal.skills.hardDeleteInternal, {
     skillId,
     actorUserId,
     phase,
+    source: scope.source,
+    ownerPublisherId: scope.ownerPublisherId,
+    reason: scope.reason,
   });
 }
 
@@ -1372,6 +1425,7 @@ async function hardDeleteSkillStep(
   skill: Doc<"skills">,
   actorUserId: Id<"users">,
   phase: HardDeletePhase,
+  scope: HardDeleteScope = {},
 ) {
   const now = Date.now();
   const patch: Partial<Doc<"skills">> = {};
@@ -1388,6 +1442,21 @@ async function hardDeleteSkillStep(
     await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
   }
 
+  const deleteBatch = async (
+    batchQuery: { take: (limit: number) => Promise<Array<{ _id: Id<TableNames> }>> },
+    nextPhase: HardDeletePhase,
+  ) => {
+    const rows = await batchQuery.take(HARD_DELETE_BATCH_SIZE);
+    for (const row of rows) {
+      await ctx.db.delete(row._id);
+    }
+    if (rows.length === HARD_DELETE_BATCH_SIZE) {
+      await scheduleHardDelete(ctx, skill._id, actorUserId, phase, scope);
+      return;
+    }
+    await scheduleHardDelete(ctx, skill._id, actorUserId, nextPhase, scope);
+  };
+
   switch (phase) {
     case "versions": {
       const versions = await ctx.db
@@ -1395,195 +1464,104 @@ async function hardDeleteSkillStep(
         .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
         .take(HARD_DELETE_VERSION_BATCH_SIZE);
       for (const version of versions) {
+        if (version.scannerReportsStorageId) {
+          await ctx.storage.delete(version.scannerReportsStorageId);
+        }
         await ctx.db.delete(version._id);
       }
       if (versions.length === HARD_DELETE_VERSION_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "versions");
+        await scheduleHardDelete(ctx, skill._id, actorUserId, "versions", scope);
         return;
       }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "fingerprints");
+      await scheduleHardDelete(ctx, skill._id, actorUserId, "fingerprints", scope);
       return;
     }
-    case "fingerprints": {
-      const fingerprints = await ctx.db
-        .query("skillVersionFingerprints")
-        .withIndex("by_skill_fingerprint", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const fingerprint of fingerprints) {
-        await ctx.db.delete(fingerprint._id);
-      }
-      if (fingerprints.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "fingerprints");
+    case "fingerprints":
+      return deleteBatch(
+        ctx.db
+          .query("skillVersionFingerprints")
+          .withIndex("by_skill_fingerprint", (q) => q.eq("skillId", skill._id)),
+        "githubScans",
+      );
+    case "githubScans": {
+      const deletedScans = await deleteGitHubSkillScansForSkill(
+        ctx,
+        skill._id,
+        HARD_DELETE_BATCH_SIZE,
+      );
+      if (deletedScans === HARD_DELETE_BATCH_SIZE) {
+        await scheduleHardDelete(ctx, skill._id, actorUserId, "githubScans", scope);
         return;
       }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "skillCardJobs");
+      await scheduleHardDelete(ctx, skill._id, actorUserId, "skillCardJobs", scope);
       return;
     }
-    case "skillCardJobs": {
-      const jobs = await ctx.db
-        .query("skillCardGenerationJobs")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const job of jobs) {
-        await ctx.db.delete(job._id);
-      }
-      if (jobs.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "skillCardJobs");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "embeddings");
-      return;
-    }
+    case "skillCardJobs":
+      return deleteBatch(
+        ctx.db
+          .query("skillCardGenerationJobs")
+          .withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "embeddings",
+      );
     case "embeddings": {
       const embeddings = await ctx.db
         .query("skillEmbeddings")
         .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
         .take(HARD_DELETE_BATCH_SIZE);
       for (const embedding of embeddings) {
+        const maps = await ctx.db
+          .query("embeddingSkillMap")
+          .withIndex("by_embedding", (q) => q.eq("embeddingId", embedding._id))
+          .collect();
+        for (const map of maps) await ctx.db.delete(map._id);
         await ctx.db.delete(embedding._id);
       }
       if (embeddings.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "embeddings");
+        await scheduleHardDelete(ctx, skill._id, actorUserId, "embeddings", scope);
         return;
       }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "comments");
+      await scheduleHardDelete(ctx, skill._id, actorUserId, "reports", scope);
       return;
     }
-    case "comments": {
-      const comments = await ctx.db
-        .query("comments")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const comment of comments) {
-        await ctx.db.delete(comment._id);
-      }
-      if (comments.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "comments");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "commentReports");
-      return;
-    }
-    case "commentReports": {
-      const commentReports = await ctx.db
-        .query("commentReports")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const report of commentReports) {
-        await ctx.db.delete(report._id);
-      }
-      if (commentReports.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "commentReports");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "reports");
-      return;
-    }
-    case "reports": {
-      const reports = await ctx.db
-        .query("skillReports")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const report of reports) {
-        await ctx.db.delete(report._id);
-      }
-      if (reports.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "reports");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "stars");
-      return;
-    }
-    case "stars": {
-      const stars = await ctx.db
-        .query("stars")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const star of stars) {
-        await ctx.db.delete(star._id);
-      }
-      if (stars.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "stars");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "badges");
-      return;
-    }
-    case "badges": {
-      const badges = await ctx.db
-        .query("skillBadges")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const badge of badges) {
-        await ctx.db.delete(badge._id);
-      }
-      if (badges.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "badges");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "dailyStats");
-      return;
-    }
-    case "dailyStats": {
-      const dailyStats = await ctx.db
-        .query("skillDailyStats")
-        .withIndex("by_skill_day", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const stat of dailyStats) {
-        await ctx.db.delete(stat._id);
-      }
-      if (dailyStats.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "dailyStats");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "statEvents");
-      return;
-    }
-    case "statEvents": {
-      const statEvents = await ctx.db
-        .query("skillStatEvents")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const statEvent of statEvents) {
-        await ctx.db.delete(statEvent._id);
-      }
-      if (statEvents.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "statEvents");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "installs");
-      return;
-    }
-    case "installs": {
-      const installs = await ctx.db
-        .query("userSkillInstalls")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const install of installs) {
-        await ctx.db.delete(install._id);
-      }
-      if (installs.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "installs");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "rootInstalls");
-      return;
-    }
-    case "rootInstalls": {
-      const rootInstalls = await ctx.db
-        .query("userSkillRootInstalls")
-        .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
-        .take(HARD_DELETE_BATCH_SIZE);
-      for (const rootInstall of rootInstalls) {
-        await ctx.db.delete(rootInstall._id);
-      }
-      if (rootInstalls.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "rootInstalls");
-        return;
-      }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "leaderboards");
-      return;
-    }
+    case "reports":
+      return deleteBatch(
+        ctx.db.query("skillReports").withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "stars",
+      );
+    case "stars":
+      return deleteBatch(
+        ctx.db.query("stars").withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "badges",
+      );
+    case "badges":
+      return deleteBatch(
+        ctx.db.query("skillBadges").withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "dailyStats",
+      );
+    case "dailyStats":
+      return deleteBatch(
+        ctx.db
+          .query("skillDailyStats")
+          .withIndex("by_skill_day", (q) => q.eq("skillId", skill._id)),
+        "statEvents",
+      );
+    case "statEvents":
+      return deleteBatch(
+        ctx.db.query("skillStatEvents").withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "installs",
+      );
+    case "installs":
+      return deleteBatch(
+        ctx.db.query("userSkillInstalls").withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "installTelemetryDedupes",
+      );
+    case "installTelemetryDedupes":
+      return deleteBatch(
+        ctx.db
+          .query("installTelemetryDedupes")
+          .withIndex("by_skill", (q) => q.eq("skillId", skill._id)),
+        "leaderboards",
+      );
     case "leaderboards": {
       const leaderboards = await ctx.db
         .query("skillLeaderboards")
@@ -1595,10 +1573,10 @@ async function hardDeleteSkillStep(
         }
       }
       if (leaderboards.length === HARD_DELETE_LEADERBOARD_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "leaderboards");
+        await scheduleHardDelete(ctx, skill._id, actorUserId, "leaderboards", scope);
         return;
       }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "canonical");
+      await scheduleHardDelete(ctx, skill._id, actorUserId, "canonical", scope);
       return;
     }
     case "canonical": {
@@ -1613,10 +1591,10 @@ async function hardDeleteSkillStep(
         });
       }
       if (canonicalRefs.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "canonical");
+        await scheduleHardDelete(ctx, skill._id, actorUserId, "canonical", scope);
         return;
       }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "forks");
+      await scheduleHardDelete(ctx, skill._id, actorUserId, "forks", scope);
       return;
     }
     case "forks": {
@@ -1631,16 +1609,17 @@ async function hardDeleteSkillStep(
         });
       }
       if (forkRefs.length === HARD_DELETE_BATCH_SIZE) {
-        await scheduleHardDelete(ctx, skill._id, actorUserId, "forks");
+        await scheduleHardDelete(ctx, skill._id, actorUserId, "forks", scope);
         return;
       }
-      await scheduleHardDelete(ctx, skill._id, actorUserId, "finalize");
+      await scheduleHardDelete(ctx, skill._id, actorUserId, "finalize", scope);
       return;
     }
     case "finalize": {
       await reserveSlugForHardDeleteFinalize(ctx, {
         slug: skill.slug,
         originalOwnerUserId: skill.ownerUserId,
+        originalOwnerPublisherId: skill.ownerPublisherId,
         deletedAt: now,
         expiresAt: now + SLUG_RESERVATION_MS,
       });
@@ -1651,7 +1630,11 @@ async function hardDeleteSkillStep(
         action: "skill.hard_delete",
         targetType: "skill",
         targetId: skill._id,
-        metadata: { slug: skill.slug },
+        metadata: {
+          slug: skill.slug,
+          source: scope.source ?? "admin",
+          ...(scope.reason ? { reason: scope.reason } : {}),
+        },
         createdAt: now,
       });
       return;
@@ -1659,7 +1642,7 @@ async function hardDeleteSkillStep(
   }
 }
 
-type PublicSkillEntry = {
+export type PublicSkillEntry = {
   skill: NonNullable<ReturnType<typeof toPublicSkill>>;
   latestVersion: PublicSkillListVersion | null;
   ownerHandle: string | null;
@@ -1670,88 +1653,11 @@ type StaffSkillAuditLogEntry = Doc<"auditLogs"> & {
   actor: ReturnType<typeof toPublicUser> | null;
 };
 
-async function loadPublicSkillReference(ctx: QueryCtx, skillId: Id<"skills"> | null | undefined) {
-  if (!skillId) return null;
-  const skill = await ctx.db.get(skillId);
-  if (!isPublicSkillDoc(skill)) return null;
-
-  const owner = toPublicPublisher(
-    await getOwnerPublisher(ctx, {
-      ownerPublisherId: skill.ownerPublisherId,
-      ownerUserId: skill.ownerUserId,
-    }),
-  );
-  if (!owner) return null;
-
-  return { skill, owner };
-}
-
 type PublicSkillListVersion = Pick<
   Doc<"skillVersions">,
   "_id" | "_creationTime" | "skillId" | "version" | "createdAt" | "changelog" | "changelogSource"
 > & {
   parsed?: PublicSkillVersionParsed;
-  // Mirrors `skillVersions.apiKeyRequired` of the latest version.
-  apiKeyRequired?: boolean;
-};
-
-type PublicSkillVersionParsed = {
-  license?: typeof PLATFORM_SKILL_LICENSE;
-  description?: string;
-  clawdis?: {
-    os?: string[];
-    nix?: {
-      plugin?: boolean;
-      systems?: string[];
-    };
-  };
-};
-
-type PublicSkillVersion = {
-  _id: Id<"skillVersions">;
-  _creationTime?: number;
-  skillId?: Id<"skills">;
-  version: string;
-  fingerprint?: string;
-  changelog?: string;
-  changelogSource?: Doc<"skillVersions">["changelogSource"];
-  files: Array<{
-    path: string;
-    size: number;
-    sha256: string;
-    contentType?: string;
-  }>;
-  parsed?: PublicSkillVersionParsed;
-  createdBy?: Id<"users">;
-  createdAt?: number;
-  softDeletedAt?: number;
-  capabilityTags?: string[];
-  sha256hash?: string;
-  vtAnalysis?: Doc<"skillVersions">["vtAnalysis"];
-  skillSpectorAnalysis?: Doc<"skillVersions">["skillSpectorAnalysis"];
-  llmAnalysis?: Doc<"skillVersions">["llmAnalysis"];
-  apiKeyRequired?: boolean;
-  staticScan?: {
-    status: NonNullable<Doc<"skillVersions">["staticScan"]>["status"];
-    reasonCodes: NonNullable<Doc<"skillVersions">["staticScan"]>["reasonCodes"];
-    findings: Array<{
-      code: string;
-      severity: "info" | "warn" | "critical";
-      file: string;
-      line: number;
-      message: string;
-      evidence: string;
-    }>;
-    summary: NonNullable<Doc<"skillVersions">["staticScan"]>["summary"];
-    engineVersion: NonNullable<Doc<"skillVersions">["staticScan"]>["engineVersion"];
-    checkedAt: NonNullable<Doc<"skillVersions">["staticScan"]>["checkedAt"];
-  };
-  generatedSkillCard?: {
-    path: string;
-    size: number;
-    sha256: string;
-    contentType?: string;
-  } | null;
 };
 
 type ManagementSkillEntry = {
@@ -1759,15 +1665,6 @@ type ManagementSkillEntry = {
   latestVersion: Doc<"skillVersions"> | null;
   owner: Doc<"users"> | null;
 };
-
-function omitLegacyClawScanNoteFields(version: Doc<"skillVersions">) {
-  const {
-    clawScanNote: _legacyClawScanNote,
-    clawScanNoteUpdatedAt: _legacyClawScanNoteUpdatedAt,
-    ...publicVersion
-  } = version;
-  return publicVersion;
-}
 
 type DashboardSkillListItem = {
   _id: Id<"skills">;
@@ -1781,11 +1678,12 @@ type DashboardSkillListItem = {
   forkOf?: Doc<"skills">["forkOf"];
   latestVersionId?: Id<"skillVersions">;
   tags: Doc<"skills">["tags"];
-  capabilityTags?: string[];
   badges: Doc<"skills">["badges"];
   stats: Doc<"skills">["stats"];
+  metricSources: ReturnType<typeof readSkillMetricSources>;
   moderationStatus?: Doc<"skills">["moderationStatus"];
   moderationReason?: string;
+  moderationSummary?: string;
   moderationVerdict?: Doc<"skills">["moderationVerdict"];
   moderationFlags?: string[];
   isSuspicious?: boolean;
@@ -1794,15 +1692,11 @@ type DashboardSkillListItem = {
   latestVersion: {
     version: string;
     createdAt: number;
-    vtStatus: string | null;
     llmStatus: string | null;
-    staticScanStatus: "clean" | "suspicious" | "malicious" | null;
   } | null;
   createdAt: number;
   updatedAt: number;
 };
-
-type BadgeKind = Doc<"skillBadges">["kind"];
 
 async function buildPublicSkillEntries(
   ctx: QueryCtx,
@@ -1842,14 +1736,15 @@ async function buildPublicSkillEntries(
       ownerPublisherId,
       ownerUserId,
     }).then((ownerDoc) => {
-      const publicOwner = toPublicPublisher(ownerDoc);
-      if (!publicOwner) {
-        return { ownerHandle: null, owner: null };
-      }
-      return {
-        ownerHandle: publicOwner.handle ?? String(publicOwner._id),
-        owner: publicOwner,
-      };
+      return toPublicPublisherWithOfficial(ctx, ownerDoc).then((publicOwner) => {
+        if (!publicOwner) {
+          return { ownerHandle: null, owner: null };
+        }
+        return {
+          ownerHandle: publicOwner.handle ?? String(publicOwner._id),
+          owner: publicOwner,
+        };
+      });
     });
     ownerInfoCache.set(cacheKey, ownerPromise);
     return ownerPromise;
@@ -1961,94 +1856,38 @@ function toPublicSkillListVersion(
             ...(version.parsed?.clawdis ? { clawdis: version.parsed.clawdis } : {}),
           }
         : undefined,
-    apiKeyRequired: version.apiKeyRequired,
   };
 }
 
-function toPublicSkillVersion(
-  version: Doc<"skillVersions"> | null | undefined,
-): PublicSkillVersion | null {
-  if (!version) return null;
-  const description = version.parsed?.frontmatter
-    ? getFrontmatterValue(version.parsed.frontmatter, "description")?.trim()
-    : undefined;
+function toManagerSkillVersion(version: Doc<"skillVersions">) {
   return {
-    _id: version._id,
-    _creationTime: version._creationTime,
-    skillId: version.skillId,
-    version: version.version,
-    fingerprint: version.fingerprint,
-    changelog: version.changelog,
-    changelogSource: version.changelogSource,
-    files: (version.files ?? []).map((file) => ({
-      path: file.path,
-      size: file.size,
-      sha256: file.sha256,
-      contentType: normalizeTextContentType(file.path, file.contentType),
-    })),
-    parsed: version.parsed
-      ? {
-          license: version.parsed.license,
-          ...(description ? { description } : {}),
-          clawdis: version.parsed.clawdis,
-        }
-      : undefined,
-    createdBy: version.createdBy,
-    createdAt: version.createdAt,
-    softDeletedAt: version.softDeletedAt,
-    capabilityTags: version.capabilityTags,
-    sha256hash: version.sha256hash,
-    vtAnalysis: version.vtAnalysis,
-    skillSpectorAnalysis: version.skillSpectorAnalysis,
-    llmAnalysis: version.llmAnalysis,
-    apiKeyRequired: version.apiKeyRequired,
-    staticScan: version.staticScan
-      ? {
-          status: version.staticScan.status,
-          reasonCodes: version.staticScan.reasonCodes,
-          findings: (version.staticScan.findings ?? []).map((finding) => ({
-            code: finding.code,
-            severity: finding.severity,
-            file: finding.file,
-            line: finding.line,
-            message: finding.message,
-            evidence: "",
-          })),
-          summary: version.staticScan.summary,
-          engineVersion: version.staticScan.engineVersion,
-          checkedAt: version.staticScan.checkedAt,
-        }
-      : undefined,
+    ...toPublicSkillVersion(version)!,
+    ownerDeletedAt: version.ownerDeletedAt,
   };
 }
 
-function toPublicSkillCardFile(file: Doc<"skillVersions">["files"][number]) {
-  return {
-    path: file.path,
-    size: file.size,
-    sha256: file.sha256,
-    contentType: normalizeTextContentType(file.path, file.contentType),
-  };
-}
-
-async function getGeneratedSkillCardPublicFile(
-  ctx: Pick<QueryCtx, "db">,
-  version: Doc<"skillVersions"> | null,
+function toPublicGitHubSkillScan(
+  scan: Doc<"githubSkillScans"> | null | undefined,
+  version: string | undefined,
+  currentCommit: string | undefined,
+  currentPath: string | undefined,
 ) {
-  if (!version) return null;
-  const files = Array.isArray(version.files) ? version.files : [];
-  if (!selectSkillCardFile(files)) return null;
-  const entries = await ctx.db
-    .query("skillVersionFingerprints")
-    .withIndex("by_version_kind", (q) =>
-      q.eq("versionId", version._id).eq("kind", "generated-bundle"),
-    )
-    .collect();
-  const file = await selectGeneratedSkillCardFile(
-    files,
-    entries.map((entry) => entry.fingerprint),
-  );
-  return file ? toPublicSkillCardFile(file) : null;
+  if (!scan) return null;
+  const commit = currentCommit ?? scan.commit;
+  return {
+    _id: scan._id,
+    contentHash: scan.contentHash,
+    commit,
+    path: currentPath ?? scan.path,
+    status: scan.status,
+    version: version ?? commit.slice(0, 12),
+    aigAnalysis: scan.aigAnalysis,
+    skillSpectorAnalysis: scan.skillSpectorAnalysis,
+    llmAnalysis: scan.llmAnalysis,
+    completedAt: scan.completedAt,
+    createdAt: scan.createdAt,
+    updatedAt: scan.updatedAt,
+  };
 }
 
 function toPublicSkillListVersionFromSummary(
@@ -2066,9 +1905,31 @@ function toPublicSkillListVersionFromSummary(
     createdAt: summary.createdAt,
     changelog: summary.changelog,
     changelogSource: summary.changelogSource,
-    parsed: summary.clawdis ? { clawdis: summary.clawdis } : undefined,
-    apiKeyRequired: summary.apiKeyRequired,
+    parsed:
+      summary.description || summary.clawdis
+        ? {
+            ...(summary.description ? { description: summary.description } : {}),
+            ...(summary.clawdis ? { clawdis: summary.clawdis } : {}),
+          }
+        : undefined,
   };
+}
+
+async function buildSkillActivityTrend(
+  ctx: Pick<QueryCtx, "db">,
+  skill: Doc<"skills">,
+  endDay: number,
+) {
+  const safeEndDay = clampActivityTrendEndDay(endDay, Date.now());
+  const { startDay, endDay: normalizedEndDay } = getActivityTrendRangeForEndDay(safeEndDay);
+  const rows = await ctx.db
+    .query("skillDailyStats")
+    .withIndex("by_skill_day", (q) =>
+      q.eq("skillId", skill._id).gte("day", startDay).lte("day", normalizedEndDay),
+    )
+    .take(ACTIVITY_TREND_DAYS);
+
+  return buildDailyMetricTrends(rows, normalizedEndDay);
 }
 
 async function buildManagementSkillEntries(ctx: QueryCtx, skills: Doc<"skills">[]) {
@@ -2095,7 +1956,7 @@ async function buildManagementSkillEntries(ctx: QueryCtx, skills: Doc<"skills">[
       const badges = badgeMapBySkillId.get(skill._id) ?? {};
       return {
         skill: { ...skill, badges },
-        latestVersion: latestVersion ? omitLegacyClawScanNoteFields(latestVersion) : null,
+        latestVersion,
         owner,
       };
     }),
@@ -2120,7 +1981,7 @@ async function toDashboardSkillListItem(
   const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
   const stats = {
     ...skill.stats,
-    downloads: readCanonicalStat(skill, "downloads"),
+    downloads: readPublicDownloads(skill),
     stars: readCanonicalStat(skill, "stars"),
     installsCurrent: readCanonicalStat(skill, "installsCurrent"),
     installsAllTime: readCanonicalStat(skill, "installsAllTime"),
@@ -2138,11 +1999,12 @@ async function toDashboardSkillListItem(
     forkOf: skill.forkOf,
     latestVersionId: skill.latestVersionId,
     tags: skill.tags,
-    capabilityTags: skill.capabilityTags,
     badges: skill.badges,
     stats,
+    metricSources: readSkillMetricSources(skill),
     moderationStatus: skill.moderationStatus,
     moderationReason: skill.moderationReason,
+    moderationSummary: skill.moderationSummary,
     moderationVerdict: skill.moderationVerdict,
     moderationFlags: skill.moderationFlags,
     isSuspicious: skill.isSuspicious,
@@ -2157,9 +2019,7 @@ async function toDashboardSkillListItem(
         ? {
             version: latestVersion.version,
             createdAt: latestVersion.createdAt,
-            vtStatus: latestVersion.vtAnalysis?.status ?? null,
             llmStatus: latestVersion.llmAnalysis?.status ?? null,
-            staticScanStatus: latestVersion.staticScan?.status ?? null,
           }
         : null,
     createdAt: skill.createdAt,
@@ -2185,213 +2045,186 @@ async function loadHighlightedSkills(ctx: QueryCtx, limit: number) {
   return skills;
 }
 
-async function upsertSkillBadge(
-  ctx: MutationCtx,
-  skillId: Id<"skills">,
-  kind: BadgeKind,
-  userId: Id<"users">,
-  at: number,
-) {
-  const existing = await ctx.db
-    .query("skillBadges")
-    .withIndex("by_skill_kind", (q) => q.eq("skillId", skillId).eq("kind", kind))
-    .unique();
-  if (existing) {
-    await ctx.db.patch(existing._id, { byUserId: userId, at });
-  } else {
-    await ctx.db.insert("skillBadges", {
-      skillId,
-      kind,
-      byUserId: userId,
-      at,
-    });
-  }
-  // Keep denormalized badges field on skill doc in sync
-  const skill = await ctx.db.get(skillId);
-  if (skill) {
-    await ctx.db.patch(skillId, {
-      badges: {
-        ...(skill.badges as Record<string, unknown> | undefined),
-        [kind]: { byUserId: userId, at },
-      },
-    });
-  }
-}
-
-async function removeSkillBadge(ctx: MutationCtx, skillId: Id<"skills">, kind: BadgeKind) {
-  const existing = await ctx.db
-    .query("skillBadges")
-    .withIndex("by_skill_kind", (q) => q.eq("skillId", skillId).eq("kind", kind))
-    .unique();
-  if (existing) {
-    await ctx.db.delete(existing._id);
-  }
-  // Keep denormalized badges field on skill doc in sync
-  const skill = await ctx.db.get(skillId);
-  if (skill) {
-    const { [kind]: _, ...remainingBadges } = (skill.badges ?? {}) as Record<string, unknown>;
-    await ctx.db.patch(skillId, { badges: remainingBadges });
-  }
-}
-
-function isDirectSkillOwner(
-  skill: Pick<Doc<"skills">, "ownerUserId" | "ownerPublisherId">,
-  userId: Id<"users">,
-) {
-  return !skill.ownerPublisherId && skill.ownerUserId === userId;
-}
-
-export const getBySlug = query({
+export const getGitHubScanForAudit = query({
   args: { slug: v.string() },
   handler: async (ctx, args) => {
     const resolved = await resolveSkillBySlugOrAlias(ctx, args.slug);
     const skill = resolved.skill;
-    if (!skill) return null;
+    if (
+      !skill ||
+      skill.installKind !== "github" ||
+      !skill.githubCurrentContentHash ||
+      !skill.githubCurrentCommit ||
+      !skill.githubPath
+    ) {
+      return null;
+    }
 
-    const userId = await getOptionalActiveAuthUserId(ctx);
     const ownerPublisher = await getOwnerPublisher(ctx, {
       ownerPublisherId: skill.ownerPublisherId,
       ownerUserId: skill.ownerUserId,
     });
-    const skillOwnerPublisher = skill.ownerPublisherId
-      ? await ctx.db.get(skill.ownerPublisherId)
-      : null;
-    const publisherOwner =
-      userId && skillOwnerPublisher
-        ? await canAccessPublisherOwnerScope(ctx, {
-            publisher: skillOwnerPublisher,
-            userId,
-            legacyOwnerUserId: skill.ownerUserId,
-          })
-        : false;
-    const isOwner = Boolean(userId && (isDirectSkillOwner(skill, userId) || publisherOwner));
+    if (!toPublicPublisher(ownerPublisher)) return null;
+    const skillOwnerRef = {
+      ownerPublisherId: skill.ownerPublisherId,
+      ownerUserId: skill.ownerUserId,
+    };
 
-    const latestVersionDoc = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
-    const publicLatestVersionDoc = isPublicSkillVersionAvailableForSkill(
-      latestVersionDoc,
-      skill._id,
-    )
-      ? latestVersionDoc
-      : null;
-    const latestVersion = toPublicSkillVersion(publicLatestVersionDoc);
-    const generatedSkillCard = await getGeneratedSkillCardPublicFile(ctx, publicLatestVersionDoc);
-    if (latestVersion) latestVersion.generatedSkillCard = generatedSkillCard;
-    const owner = toPublicPublisher(ownerPublisher);
+    const isMalwareBlocked =
+      skill.moderationVerdict === "malicious" ||
+      (skill.moderationFlags?.includes("blocked.malware") ?? false);
+    if (isMalwareBlocked) return null;
+
+    if (!isPublicSkillDoc(skill)) {
+      const userId = await getOptionalActiveAuthUserId(ctx);
+      const skillOwnerPublisher = skillOwnerRef.ownerPublisherId
+        ? await ctx.db.get(skillOwnerRef.ownerPublisherId)
+        : null;
+      const publisherOwner =
+        userId && skillOwnerPublisher
+          ? await canAccessPublisherOwnerScope(ctx, {
+              publisher: skillOwnerPublisher,
+              userId,
+              legacyOwnerUserId: skillOwnerRef.ownerUserId,
+            })
+          : false;
+      if (!userId || (!isDirectSkillOwner(skillOwnerRef, userId) && !publisherOwner)) return null;
+    }
+
+    const scan = await ctx.db
+      .query("githubSkillScans")
+      .withIndex("by_skill_and_content_hash", (q) =>
+        q.eq("skillId", skill._id).eq("contentHash", skill.githubCurrentContentHash as string),
+      )
+      .unique();
+    return toPublicGitHubSkillScan(
+      scan,
+      skill.latestVersionSummary?.version,
+      skill.githubCurrentCommit,
+      skill.githubPath,
+    );
+  },
+});
+
+export const getBySlug = query({
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()) },
+  handler: readSkillPageBySlug,
+});
+
+export const getSecurityReviewForManager = query({
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const { skill } = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+    if (!skill) return null;
+
+    const userId = await getOptionalActiveAuthUserId(ctx);
+    if (!userId) return null;
+
+    const ownerPublisher = skill.ownerPublisherId ? await ctx.db.get(skill.ownerPublisherId) : null;
+    const canManagePublisher = ownerPublisher
+      ? await canAccessPublisherOwnerScope(ctx, {
+          publisher: ownerPublisher,
+          userId,
+          legacyOwnerUserId: skill.ownerUserId,
+        })
+      : false;
+    if (!isDirectSkillOwner(skill, userId) && !canManagePublisher) return null;
+
+    const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
+    if (!latestVersion || latestVersion.skillId !== skill._id || latestVersion.softDeletedAt) {
+      return null;
+    }
+
+    const publicOwner = toPublicPublisher(
+      await getOwnerPublisher(ctx, {
+        ownerPublisherId: skill.ownerPublisherId,
+        ownerUserId: skill.ownerUserId,
+      }),
+    );
+
+    return {
+      skill: { displayName: skill.displayName },
+      owner: publicOwner,
+      latestVersion: {
+        version: latestVersion.version,
+        skillSpectorAnalysis: latestVersion.skillSpectorAnalysis ?? null,
+      },
+    };
+  },
+});
+
+export const getGitHubDownloadTargetInternal = internalQuery({
+  args: { skillId: v.id("skills") },
+  handler: async (ctx, args) => {
+    const skill = await ctx.db.get(args.skillId);
+    if (!skill || skill.installKind !== "github") return null;
+    const source = skill.githubSourceId ? await ctx.db.get(skill.githubSourceId) : null;
+
+    return {
+      installKind: "github" as const,
+      repo: skill.githubCurrentRepo ?? source?.repo ?? null,
+      path: skill.githubPath ?? null,
+      commit: skill.githubCurrentCommit ?? null,
+      contentHash: skill.githubCurrentContentHash ?? null,
+      currentStatus: skill.githubCurrentStatus ?? null,
+      scanStatus: skill.githubScanStatus ?? null,
+      removedAt: skill.githubRemovedAt ?? null,
+    };
+  },
+});
+
+export const getVerifyTargetBySlugInternal = internalQuery({
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+    const skill = resolved.skill;
+    if (!skill) return null;
+
+    const isMalwareBlocked =
+      skill.moderationVerdict === "malicious" ||
+      (skill.moderationFlags?.includes("blocked.malware") ?? false);
+
+    const owner = await getPublicSkillMetadataOwner(ctx, skill);
     if (!owner) return null;
-    const badges = await getSkillBadgeMap(ctx, skill._id);
 
-    const forkOf = await loadPublicSkillReference(ctx, skill.forkOf?.skillId);
-    const canonical = await loadPublicSkillReference(ctx, skill.canonicalSkillId);
-    const githubSource = skill.githubSourceId ? await ctx.db.get(skill.githubSourceId) : null;
-    const githubSourceRepo = githubSource?.repo;
-
-    const publicSkill = toPublicSkill({ ...skill, badges });
-
-    // Determine moderation state
-    const overrideActive = Boolean(skill.manualOverride);
     const isPendingScan =
       skill.moderationStatus === "hidden" && skill.moderationReason === "pending.scan";
-    const isMalwareBlocked = skill.moderationFlags?.includes("blocked.malware") ?? false;
     const isSuspicious = skill.moderationFlags?.includes("flagged.suspicious") ?? false;
     const isReviewFlagged = isSkillReviewFlagged(skill);
     const isHiddenByMod =
       skill.moderationStatus === "hidden" && !isPendingScan && !isMalwareBlocked;
     const isRemoved = skill.moderationStatus === "removed";
 
-    // Non-owners can see malware-blocked skills (transparency), but not other hidden states
-    // Owners can see all their moderated skills
-    if (!publicSkill && !isOwner && !isMalwareBlocked) return null;
-
-    // For owners viewing their moderated skill, construct the response manually
-    const skillData = publicSkill ?? {
-      _id: skill._id,
-      _creationTime: skill._creationTime,
-      slug: skill.slug,
-      displayName: skill.displayName,
-      summary: skill.summary,
-      ownerUserId: skill.ownerUserId,
-      ownerPublisherId: skill.ownerPublisherId,
-      canonicalSkillId: skill.canonicalSkillId,
-      forkOf: skill.forkOf,
-      latestVersionId: skill.latestVersionId,
-      installKind: skill.installKind,
-      githubPath: skill.githubPath,
-      githubCurrentCommit: skill.githubCurrentCommit,
-      githubCurrentStatus: skill.githubCurrentStatus,
-      githubScanStatus: skill.githubScanStatus,
-      githubHasSkillCard: skill.githubHasSkillCard,
-      tags: skill.tags,
-      badges,
-      stats: skill.stats,
-      createdAt: skill.createdAt,
-      updatedAt: skill.updatedAt,
-    };
-    const responseSkillData = {
-      ...skillData,
-      canonicalSkillId: canonical ? skillData.canonicalSkillId : undefined,
-      forkOf: forkOf ? skillData.forkOf : undefined,
-      ...(githubSourceRepo ? { githubSourceRepo } : {}),
-    };
-
-    // Moderation info - visible to owners for all states, or anyone for flagged skills (transparency)
-    const showModerationInfo =
-      isOwner || isMalwareBlocked || isSuspicious || isReviewFlagged || overrideActive;
-    const publicModerationSummary =
-      !isOwner && overrideActive && !isMalwareBlocked && !isSuspicious
-        ? "Security findings were reviewed by moderators and cleared for public use."
-        : skill.moderationSummary;
-    const moderationInfo = showModerationInfo
-      ? {
-          isPendingScan,
-          isMalwareBlocked,
-          isSuspicious,
-          isReviewFlagged,
-          isHiddenByMod,
-          isRemoved,
-          overrideActive,
-          verdict: skill.moderationVerdict,
-          reasonCodes: skill.moderationReasonCodes,
-          summary: publicModerationSummary,
-          engineVersion: skill.moderationEngineVersion,
-          updatedAt: skill.moderationEvaluatedAt,
-          reason: isOwner ? skill.moderationReason : undefined,
-        }
-      : null;
-
     return {
       requestedSlug: resolved.requestedSlug,
       resolvedSlug: resolved.resolvedSlug,
-      skill: responseSkillData,
-      latestVersion,
+      skill: {
+        _id: skill._id,
+        slug: skill.slug,
+        displayName: skill.displayName,
+        summary: skill.summary,
+        tags: skill.tags,
+        stats: skill.stats,
+        createdAt: skill.createdAt,
+        updatedAt: skill.updatedAt,
+        latestVersionId: skill.latestVersionId,
+      },
+      latestVersion: null,
       owner,
-      pendingReview: isOwner && isPendingScan,
-      moderationInfo,
-      forkOf: forkOf
-        ? {
-            kind: skill.forkOf?.kind ?? "fork",
-            version: skill.forkOf?.version ?? null,
-            skill: {
-              slug: forkOf.skill.slug,
-              displayName: forkOf.skill.displayName,
-            },
-            owner: {
-              handle: forkOf.owner.handle ?? null,
-              userId: forkOf.owner.linkedUserId ?? null,
-            },
-          }
-        : null,
-      canonical: canonical
-        ? {
-            skill: {
-              slug: canonical.skill.slug,
-              displayName: canonical.skill.displayName,
-            },
-            owner: {
-              handle: canonical.owner.handle ?? null,
-              userId: canonical.owner.linkedUserId ?? null,
-            },
-          }
-        : null,
+      moderationInfo: {
+        isPendingScan,
+        isMalwareBlocked,
+        isSuspicious,
+        isReviewFlagged,
+        isHiddenByMod,
+        isRemoved,
+        verdict: skill.moderationVerdict,
+        reasonCodes: skill.moderationReasonCodes,
+        summary: skill.moderationSummary,
+        engineVersion: skill.moderationEngineVersion,
+        updatedAt: skill.moderationEvaluatedAt,
+        sourceVersionId: skill.moderationSourceVersionId ?? null,
+      },
     };
   },
 });
@@ -2410,41 +2243,31 @@ export const checkSlugAvailability = query({
       };
     }
 
-    const { requestedHandle, requestedPublisher } = await resolveRequestedAvailabilityPublisher(
+    const { requestedHandle, publisher: requestedPublisher } = await resolvePublisherByOwnerHandle(
       ctx,
       args.ownerHandle,
     );
-    const unscopedSkillResult = await getUnscopedSkillBySlugForAvailability(ctx, slug);
-    const scopedSkill = requestedPublisher
-      ? await getSkillBySlugForAvailabilityPublisher(ctx, slug, requestedPublisher)
-      : null;
-    const skill = scopedSkill ?? unscopedSkillResult.skill;
-
-    if (!scopedSkill && unscopedSkillResult.ambiguous) {
+    if (!requestedHandle) {
       return {
         available: false,
         reason: "taken" as const,
-        message: "Slug is already used by multiple publishers. Choose a specific owner.",
+        message: "Owner is required to check skill slug availability.",
+        url: null,
+      };
+    }
+    if (!requestedPublisher) {
+      return {
+        available: false,
+        reason: "taken" as const,
+        message: `Owner @${requestedHandle} was not found.`,
         url: null,
       };
     }
 
+    const skill = await getSkillBySlugForPublisher(ctx, slug, requestedPublisher);
+
     if (!skill) {
-      const scopedAlias = requestedPublisher
-        ? await getSkillSlugAliasBySlugForAvailabilityPublisher(ctx, slug, requestedPublisher)
-        : null;
-      const unscopedAliasResult = scopedAlias
-        ? null
-        : await getUnscopedSkillSlugAliasBySlugForAvailability(ctx, slug);
-      if (!scopedAlias && unscopedAliasResult?.ambiguous) {
-        return {
-          available: false,
-          reason: "taken" as const,
-          message: "Slug redirects to skills under multiple publishers. Choose a specific owner.",
-          url: null,
-        };
-      }
-      const alias = scopedAlias ?? unscopedAliasResult?.alias;
+      const alias = await getSkillSlugAliasBySlugForPublisher(ctx, slug, requestedPublisher);
       if (alias) {
         const aliasedSkill = await ctx.db.get(alias.skillId);
         const owner = aliasedSkill
@@ -2463,11 +2286,15 @@ export const checkSlugAvailability = query({
         };
       }
 
-      const reservation = await getLatestActiveReservedSlug(ctx, slug);
+      const reservation = await getLatestActiveReservedSlugForPublisher(
+        ctx,
+        slug,
+        requestedPublisher,
+      );
       if (
         reservation &&
         reservation.expiresAt > Date.now() &&
-        reservation.originalOwnerUserId !== userId
+        !canReleaseReservedSlugForPublisher(reservation, requestedPublisher, userId)
       ) {
         return {
           available: false,
@@ -2481,19 +2308,20 @@ export const checkSlugAvailability = query({
       } catch (error) {
         return slugValidationAvailabilityFailure(error);
       }
-      return {
-        available: true,
-        reason: "available" as const,
-        message: null,
-        url: null,
-      };
+      return availableSlugResult();
     }
 
-    const unpublishedReservationExpiresAt = getUnpublishedSlugReservationExpiresAt(skill);
+    const unpublishedReservationExpiresAt = await getUnpublishedSlugReservationExpiresAt(
+      ctx,
+      skill,
+    );
+    const viewerCanManageReservation = userId
+      ? await canUserManageSkillOwner(ctx, skill, userId)
+      : false;
     if (
       skill.softDeletedAt &&
       unpublishedReservationExpiresAt !== null &&
-      (!userId || skill.ownerUserId !== userId)
+      !viewerCanManageReservation
     ) {
       if (unpublishedReservationExpiresAt <= Date.now()) {
         try {
@@ -2501,12 +2329,7 @@ export const checkSlugAvailability = query({
         } catch (error) {
           return slugValidationAvailabilityFailure(error);
         }
-        return {
-          available: true,
-          reason: "available" as const,
-          message: null,
-          url: null,
-        };
+        return availableSlugResult();
       }
       return {
         available: false,
@@ -2516,30 +2339,17 @@ export const checkSlugAvailability = query({
       };
     }
 
-    const requestedPublisherMatchesSkill = requestedPublisher
-      ? skill.ownerPublisherId
-        ? requestedPublisher._id === skill.ownerPublisherId
-        : requestedPublisher.kind === "user" &&
-          requestedPublisher.linkedUserId === skill.ownerUserId
-      : !requestedHandle;
+    const requestedPublisherMatchesSkill = skill.ownerPublisherId
+      ? requestedPublisher._id === skill.ownerPublisherId
+      : requestedPublisher.kind === "user" && requestedPublisher.linkedUserId === skill.ownerUserId;
 
     if (userId && skill.ownerUserId === userId && requestedPublisherMatchesSkill) {
-      return {
-        available: true,
-        reason: "available" as const,
-        message: null,
-        url: null,
-      };
+      return availableSlugResult();
     }
     if (userId && skill.ownerPublisherId && requestedPublisherMatchesSkill) {
       const membership = await getPublisherMembership(ctx, skill.ownerPublisherId, userId);
       if (membership && isPublisherRoleAllowed(membership.role, ["publisher"])) {
-        return {
-          available: true,
-          reason: "available" as const,
-          message: null,
-          url: null,
-        };
+        return availableSlugResult();
       }
     }
 
@@ -2565,12 +2375,7 @@ export const checkSlugAvailability = query({
           callerProviderAccountId,
         )
       ) {
-        return {
-          available: true,
-          reason: "available" as const,
-          message: null,
-          url: null,
-        };
+        return availableSlugResult();
       }
     }
 
@@ -2597,105 +2402,121 @@ export const checkSlugAvailability = query({
 export const getBySlugForStaff = query({
   args: {
     slug: v.string(),
+    ownerHandle: v.optional(v.string()),
     auditLogLimit: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
-    const { user } = await requireUser(ctx);
-    assertModerator(user);
-
-    const auditLogLimit = clampStaffAuditLogLimit(args.auditLogLimit);
-
-    const resolved = await resolveSkillBySlugOrAlias(ctx, args.slug);
-    const skill = resolved.skill;
-    if (!skill) return null;
-
-    const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
-    const generatedSkillCard = await getGeneratedSkillCardPublicFile(ctx, latestVersion);
-    const ownerPublisher = await getOwnerPublisher(ctx, {
-      ownerPublisherId: skill.ownerPublisherId,
-      ownerUserId: skill.ownerUserId,
-    });
-    const owner = toPublicPublisher(ownerPublisher);
-    const badges = await getSkillBadgeMap(ctx, skill._id);
-    const rawAuditLogs = await ctx.db
-      .query("auditLogs")
-      .withIndex("by_target_createdAt", (q) =>
-        q.eq("targetType", "skill").eq("targetId", skill._id),
-      )
-      .order("desc")
-      .take(auditLogLimit);
-
-    const staffUserIds = new Set<Id<"users">>();
-    if (skill.manualOverride?.reviewerUserId) {
-      staffUserIds.add(skill.manualOverride.reviewerUserId);
-    }
-    for (const log of rawAuditLogs) {
-      if (log.actorUserId) staffUserIds.add(log.actorUserId);
-    }
-    const publicUsers = await loadPublicUsersById(ctx, [...staffUserIds]);
-    const overrideReviewer = skill.manualOverride?.reviewerUserId
-      ? (publicUsers.get(skill.manualOverride.reviewerUserId) ?? null)
-      : null;
-    const auditLogs: StaffSkillAuditLogEntry[] = rawAuditLogs.map((log) => ({
-      ...log,
-      actor: log.actorUserId ? (publicUsers.get(log.actorUserId) ?? null) : null,
-    }));
-
-    const forkOfSkill = skill.forkOf?.skillId ? await ctx.db.get(skill.forkOf.skillId) : null;
-    const forkOfOwner = forkOfSkill
-      ? await getOwnerPublisher(ctx, {
-          ownerPublisherId: forkOfSkill.ownerPublisherId,
-          ownerUserId: forkOfSkill.ownerUserId,
-        })
-      : null;
-
-    const canonicalSkill = skill.canonicalSkillId ? await ctx.db.get(skill.canonicalSkillId) : null;
-    const canonicalOwner = canonicalSkill
-      ? await getOwnerPublisher(ctx, {
-          ownerPublisherId: canonicalSkill.ownerPublisherId,
-          ownerUserId: canonicalSkill.ownerUserId,
-        })
-      : null;
-
-    return {
-      requestedSlug: resolved.requestedSlug,
-      resolvedSlug: resolved.resolvedSlug,
-      skill: { ...skill, badges },
-      latestVersion: latestVersion
-        ? { ...omitLegacyClawScanNoteFields(latestVersion), generatedSkillCard }
-        : null,
-      owner,
-      overrideReviewer,
-      auditLogs,
-      forkOf: forkOfSkill
-        ? {
-            kind: skill.forkOf?.kind ?? "fork",
-            version: skill.forkOf?.version ?? null,
-            skill: {
-              slug: forkOfSkill.slug,
-              displayName: forkOfSkill.displayName,
-            },
-            owner: {
-              handle: forkOfOwner?.handle ?? null,
-              userId: forkOfOwner?.linkedUserId ?? null,
-            },
-          }
-        : null,
-      canonical: canonicalSkill
-        ? {
-            skill: {
-              slug: canonicalSkill.slug,
-              displayName: canonicalSkill.displayName,
-            },
-            owner: {
-              handle: canonicalOwner?.handle ?? null,
-              userId: canonicalOwner?.linkedUserId ?? null,
-            },
-          }
-        : null,
-    };
-  },
+  handler: (ctx, args) => readSkillForStaff(ctx, args),
 });
+
+export const getByIdForStaff = query({
+  args: { skillId: v.string(), auditLogLimit: v.optional(v.number()) },
+  handler: (ctx, args) => readSkillForStaff(ctx, args),
+});
+
+async function resolveStaffSkillById(ctx: QueryCtx, rawId: string) {
+  // Browser history is untrusted. Invalid or expired selectors produce an empty detail.
+  const id = ctx.db.normalizeId("skills", rawId);
+  const skill = id ? await ctx.db.get(id) : null;
+  return {
+    skill: skill?.softDeletedAt ? null : skill,
+    // An ID lookup makes no claim that a manual slug lookup resolves to this skill.
+    requestedSlug: "",
+    resolvedSlug: skill?.slug ?? null,
+  };
+}
+
+async function readSkillForStaff(
+  ctx: QueryCtx,
+  args: ({ skillId: string } | { slug: string; ownerHandle?: string }) & { auditLogLimit?: number },
+) {
+  const { user } = await requireUser(ctx);
+  assertModerator(user);
+
+  const auditLogLimit = clampStaffAuditLogLimit(args.auditLogLimit);
+
+  const resolved =
+    "skillId" in args
+      ? await resolveStaffSkillById(ctx, args.skillId)
+      : await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+  const skill = resolved.skill;
+  if (!skill) return null;
+
+  const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
+  const generatedSkillCard = await getGeneratedSkillCardPublicFile(ctx, latestVersion);
+  const ownerPublisher = await getOwnerPublisher(ctx, {
+    ownerPublisherId: skill.ownerPublisherId,
+    ownerUserId: skill.ownerUserId,
+  });
+  const owner = await toPublicSkillDetailOwner(ctx, ownerPublisher, skill.ownerPublisherId);
+  const badges = await getSkillBadgeMap(ctx, skill._id);
+  const rawAuditLogs = await ctx.db
+    .query("auditLogs")
+    .withIndex("by_target_createdAt", (q) => q.eq("targetType", "skill").eq("targetId", skill._id))
+    .order("desc")
+    .take(auditLogLimit);
+
+  const staffUserIds = new Set<Id<"users">>();
+  for (const log of rawAuditLogs) {
+    if (log.actorUserId) staffUserIds.add(log.actorUserId);
+  }
+  const publicUsers = await loadPublicUsersById(ctx, [...staffUserIds]);
+  const auditLogs: StaffSkillAuditLogEntry[] = rawAuditLogs.map((log) => ({
+    ...log,
+    actor: log.actorUserId ? (publicUsers.get(log.actorUserId) ?? null) : null,
+  }));
+
+  const forkOfSkill = skill.forkOf?.skillId ? await ctx.db.get(skill.forkOf.skillId) : null;
+  const forkOfOwner = forkOfSkill
+    ? await getOwnerPublisher(ctx, {
+        ownerPublisherId: forkOfSkill.ownerPublisherId,
+        ownerUserId: forkOfSkill.ownerUserId,
+      })
+    : null;
+
+  const canonicalSkill = skill.canonicalSkillId ? await ctx.db.get(skill.canonicalSkillId) : null;
+  const canonicalOwner = canonicalSkill
+    ? await getOwnerPublisher(ctx, {
+        ownerPublisherId: canonicalSkill.ownerPublisherId,
+        ownerUserId: canonicalSkill.ownerUserId,
+      })
+    : null;
+
+  return {
+    requestedSlug: resolved.requestedSlug,
+    resolvedSlug: resolved.resolvedSlug,
+    skill: { ...skill, badges },
+    latestVersion: latestVersion ? { ...latestVersion, generatedSkillCard } : null,
+    owner,
+    publicationProgress: await readSkillPublicationProgress(ctx, skill),
+    auditLogs,
+    forkOf: forkOfSkill
+      ? {
+          kind: skill.forkOf?.kind ?? "fork",
+          version: skill.forkOf?.version ?? null,
+          skill: {
+            slug: forkOfSkill.slug,
+            displayName: forkOfSkill.displayName,
+          },
+          owner: {
+            handle: forkOfOwner?.handle ?? null,
+            userId: forkOfOwner?.linkedUserId ?? null,
+          },
+        }
+      : null,
+    canonical: canonicalSkill
+      ? {
+          skill: {
+            slug: canonicalSkill.slug,
+            displayName: canonicalSkill.displayName,
+          },
+          owner: {
+            handle: canonicalOwner?.handle ?? null,
+            userId: canonicalOwner?.linkedUserId ?? null,
+          },
+        }
+      : null,
+  };
+}
 
 function clampStaffAuditLogLimit(limit?: number) {
   if (!Number.isFinite(limit)) return DEFAULT_STAFF_AUDIT_LOG_LIMIT;
@@ -2721,9 +2542,145 @@ export const getReservedSlugInternal = internalQuery({
 });
 
 export const getSkillBySlugInternal = internalQuery({
-  args: { slug: v.string() },
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    const resolved = await resolveSkillBySlugOrAlias(ctx, args.slug);
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+    return resolved.skill;
+  },
+});
+
+// HTTP callers supply only the identity resolved from a validated API token.
+export const getPublicationStatusForUserInternal = internalQuery({
+  args: {
+    userId: v.id("users"),
+    slug: v.string(),
+    version: v.string(),
+    ownerHandle: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<ApiV1SkillPublicationResponse | null> => {
+    const user = await ctx.db.get(args.userId);
+    if (!user || user.deletedAt || user.deactivatedAt) return null;
+    const { skill } = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+    if (!skill || skill.softDeletedAt) return null;
+
+    const publisher = skill.ownerPublisherId ? await ctx.db.get(skill.ownerPublisherId) : null;
+    const isOwner =
+      isDirectSkillOwner(skill, user._id) ||
+      (publisher &&
+        (await canAccessPublisherOwnerScope(ctx, {
+          publisher,
+          userId: user._id,
+          legacyOwnerUserId: skill.ownerUserId,
+        })));
+    if (!isOwner && user.role !== "admin" && user.role !== "moderator") return null;
+
+    const version = await ctx.db
+      .query("skillVersions")
+      .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", args.version))
+      .unique();
+    if (!version || version.softDeletedAt !== undefined || version.ownerDeletedAt !== undefined)
+      return null;
+    const publication = isPublishedSkillVersion(version)
+      ? {
+          version: version.version,
+          stage: "published" as const,
+          retrying: false,
+          updatedAt: version.createdAt,
+        }
+      : await readSkillVersionPublicationProgress(ctx, skill, version);
+    if (!publication) return null;
+    return {
+      skill: { slug: skill.slug, displayName: skill.displayName },
+      publication,
+    };
+  },
+});
+
+export const getActivityTrendForSlug = query({
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()), endDay: v.number() },
+  handler: async (ctx, args) => {
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+    const skill = resolved.skill;
+    if (!skill || !isPublicSkillDoc(skill)) return null;
+    const ownerPublisher = await getOwnerPublisher(ctx, {
+      ownerPublisherId: skill.ownerPublisherId,
+      ownerUserId: skill.ownerUserId,
+    });
+    if (!toPublicPublisher(ownerPublisher)) return null;
+
+    return await buildSkillActivityTrend(ctx, skill, args.endDay);
+  },
+});
+
+export const getSkillForPublishPreflightInternal = internalQuery({
+  args: {
+    userId: v.id("users"),
+    slug: v.string(),
+    ownerPublisherId: v.optional(v.id("publishers")),
+    sourceOwnerPublisherId: v.optional(v.id("publishers")),
+    migrateOwner: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args) => {
+    const normalizedSlug = normalizeSkillSlug(args.slug);
+    if (!normalizedSlug) return null;
+
+    const user = await ctx.db.get(args.userId);
+    if (!user || user.deletedAt || user.deactivatedAt) return null;
+    const personalPublisher = await getPersonalPublisherForUserOrFallback(ctx, user);
+    const ownerPublisher = args.ownerPublisherId
+      ? await ctx.db.get(args.ownerPublisherId)
+      : personalPublisher;
+    if (!ownerPublisher) return null;
+
+    const destinationSkill = await getSkillBySlugForPublisher(ctx, normalizedSlug, ownerPublisher);
+    let skill = destinationSkill;
+    if (!skill && ownerPublisher._id === personalPublisher?._id && args.migrateOwner !== true) {
+      skill = await resolveLegacyPersonalSkillForSameGitHubOwner(ctx, normalizedSlug, args.userId);
+    }
+    if (args.ownerPublisherId !== undefined && args.migrateOwner === true) {
+      if (args.sourceOwnerPublisherId) {
+        const sourcePublisher = await ctx.db.get(args.sourceOwnerPublisherId);
+        if (!sourcePublisher) throw new ConvexError("Source publisher not found");
+        skill = await getSkillBySlugForPublisher(ctx, normalizedSlug, sourcePublisher);
+        if (!skill) {
+          throw new ConvexError(
+            `Source owner @${sourcePublisher.handle} does not have skill "${normalizedSlug}".`,
+          );
+        }
+        if (destinationSkill && destinationSkill._id !== skill._id) {
+          throw new ConvexError(buildDestinationSkillExistsMessage(ownerPublisher, normalizedSlug));
+        }
+      } else if (destinationSkill) {
+        throw new ConvexError(buildDestinationSkillExistsMessage(ownerPublisher, normalizedSlug));
+      } else {
+        const resolved = await resolveLegacySkillBySlugOrAlias(ctx, normalizedSlug, {
+          includeSoftDeleted: true,
+        });
+        if (resolved.ambiguous) {
+          throw new ConvexError(
+            "Slug is used by multiple publishers. Publish with the source owner namespace instead.",
+          );
+        }
+        skill = resolved.skill;
+      }
+    }
+
+    return skill;
+  },
+});
+
+function buildDestinationSkillExistsMessage(publisher: Doc<"publishers">, slug: string) {
+  return `Destination owner @${publisher.handle} already has skill "${slug}". Choose a different slug or publish without migrating ownership.`;
+}
+
+export const getSkillBySlugIncludingSoftDeletedInternal = internalQuery({
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const resolved = args.ownerHandle
+      ? await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle, {
+          includeSoftDeleted: true,
+        })
+      : await resolveLegacySkillBySlugOrAlias(ctx, args.slug, { includeSoftDeleted: true });
     return resolved.skill;
   },
 });
@@ -2734,17 +2691,7 @@ function compactSecurityVerdictVersion(version: Doc<"skillVersions">) {
     version: version.version,
     createdAt: version.createdAt,
     softDeletedAt: version.softDeletedAt,
-    ...(version.staticScan
-      ? {
-          staticScan: {
-            status: version.staticScan.status,
-            reasonCodes: version.staticScan.reasonCodes,
-            summary: version.staticScan.summary,
-            engineVersion: version.staticScan.engineVersion,
-            checkedAt: version.staticScan.checkedAt,
-          },
-        }
-      : {}),
+    publicationStatus: version.publicationStatus,
     ...(version.llmAnalysis
       ? {
           llmAnalysis: {
@@ -2762,20 +2709,6 @@ function compactSecurityVerdictVersion(version: Doc<"skillVersions">) {
               ? { model: version.llmAnalysis.model }
               : {}),
             checkedAt: version.llmAnalysis.checkedAt,
-          },
-        }
-      : {}),
-    ...(version.vtAnalysis
-      ? {
-          vtAnalysis: {
-            status: version.vtAnalysis.status,
-            ...(version.vtAnalysis.verdict !== undefined
-              ? { verdict: version.vtAnalysis.verdict }
-              : {}),
-            ...(version.vtAnalysis.source !== undefined
-              ? { source: version.vtAnalysis.source }
-              : {}),
-            checkedAt: version.vtAnalysis.checkedAt,
           },
         }
       : {}),
@@ -2800,54 +2733,41 @@ function compactSecurityVerdictVersion(version: Doc<"skillVersions">) {
           },
         }
       : {}),
-    ...(version.depRegistryAnalysis
-      ? {
-          depRegistryAnalysis: {
-            status: version.depRegistryAnalysis.status,
-            summary: version.depRegistryAnalysis.summary,
-            checkedAt: version.depRegistryAnalysis.checkedAt,
-          },
-        }
-      : {}),
   };
 }
 
 export const getSecurityVerdictTargetInternal = internalQuery({
-  args: { slug: v.string(), version: v.string() },
+  args: { slug: v.string(), ownerHandle: v.optional(v.string()), version: v.string() },
   handler: async (ctx, args) => {
-    const resolved = await resolveSkillBySlugOrAlias(ctx, args.slug);
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
     const skill = resolved.skill;
     if (!skill) return null;
 
-    const isMalwareBlocked = skill.moderationFlags?.includes("blocked.malware") ?? false;
+    const isMalwareBlocked =
+      skill.moderationVerdict === "malicious" ||
+      (skill.moderationFlags?.includes("blocked.malware") ?? false);
     const isSuspicious = skill.moderationFlags?.includes("flagged.suspicious") ?? false;
     const isReviewFlagged = isSkillReviewFlagged(skill);
-    const overrideActive = Boolean(skill.manualOverride);
-    if (!isPublicSkillDoc(skill) && !isMalwareBlocked) return null;
 
-    const owner = toPublicPublisher(
-      await getOwnerPublisher(ctx, {
-        ownerPublisherId: skill.ownerPublisherId,
-        ownerUserId: skill.ownerUserId,
-      }),
-    );
+    const owner = await getPublicSkillMetadataOwner(ctx, skill);
     if (!owner) return null;
 
-    const version = await ctx.db
+    const versionDoc = await ctx.db
       .query("skillVersions")
       .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", args.version))
       .unique();
+    const version =
+      versionDoc &&
+      isPublishedSkillVersion(versionDoc) &&
+      (versionDoc.softDeletedAt || isPublicSkillVersionAvailableForSkill(versionDoc, skill._id))
+        ? versionDoc
+        : null;
     const isPendingScan =
       skill.moderationStatus === "hidden" && skill.moderationReason === "pending.scan";
     const isHiddenByMod =
       skill.moderationStatus === "hidden" && !isPendingScan && !isMalwareBlocked;
     const isRemoved = skill.moderationStatus === "removed";
-    const showModerationInfo =
-      isMalwareBlocked || isSuspicious || isReviewFlagged || overrideActive;
-    const publicModerationSummary =
-      overrideActive && !isMalwareBlocked && !isSuspicious
-        ? "Security findings were reviewed by moderators and cleared for public use."
-        : skill.moderationSummary;
+    const showModerationInfo = isMalwareBlocked || isSuspicious || isReviewFlagged;
 
     return {
       skill: {
@@ -2868,12 +2788,12 @@ export const getSecurityVerdictTargetInternal = internalQuery({
             isReviewFlagged,
             isHiddenByMod,
             isRemoved,
-            overrideActive,
             verdict: skill.moderationVerdict,
             reasonCodes: skill.moderationReasonCodes,
-            summary: publicModerationSummary,
+            summary: skill.moderationSummary,
             engineVersion: skill.moderationEngineVersion,
             updatedAt: skill.moderationEvaluatedAt,
+            sourceVersionId: skill.moderationSourceVersionId ?? null,
           }
         : null,
       version: version ? compactSecurityVerdictVersion(version) : null,
@@ -3012,13 +2932,6 @@ export const getStatsPageInternal = internalQuery({
     const byStatus: Record<string, number> = {};
     const byReason: Record<string, number> = {};
     const byFlags: Record<string, number> = {};
-    const vtStats = {
-      clean: 0,
-      suspicious: 0,
-      malicious: 0,
-      pending: 0,
-      noAnalysis: 0,
-    };
 
     for (const skill of page) {
       if (skill.softDeletedAt) continue;
@@ -3034,35 +2947,12 @@ export const getStatsPageInternal = internalQuery({
       for (const flag of skill.moderationFlags ?? []) {
         byFlags[flag] = (byFlags[flag] ?? 0) + 1;
       }
-
-      if (status === "active") {
-        const reason = skill.moderationReason;
-        if (!reason) {
-          vtStats.noAnalysis++;
-        } else if (reason === "scanner.vt.clean") {
-          vtStats.clean++;
-        } else if (reason === "scanner.vt.malicious") {
-          vtStats.malicious++;
-        } else if (reason === "scanner.vt.suspicious") {
-          vtStats.suspicious++;
-        } else if (reason === "scanner.vt.pending" || reason === "pending.scan") {
-          vtStats.pending++;
-        } else if (reason.startsWith("scanner.vt-rescan.")) {
-          const suffix = reason.slice("scanner.vt-rescan.".length);
-          if (suffix === "clean") vtStats.clean++;
-          else if (suffix === "malicious") vtStats.malicious++;
-          else if (suffix === "suspicious") vtStats.suspicious++;
-          else vtStats.pending++;
-        } else {
-          vtStats.noAnalysis++;
-        }
-      }
     }
 
     const nextCursor = page.length > 0 ? page[page.length - 1]._creationTime : null;
     const done = page.length < PAGE_SIZE;
 
-    return { total, byStatus, byReason, byFlags, vtStats, nextCursor, done };
+    return { total, byStatus, byReason, byFlags, nextCursor, done };
   },
 });
 
@@ -3087,13 +2977,6 @@ type StatsResult = {
   byStatus: Record<string, number>;
   byReason: Record<string, number>;
   byFlags: Record<string, number>;
-  vtStats: {
-    clean: number;
-    suspicious: number;
-    malicious: number;
-    pending: number;
-    noAnalysis: number;
-  };
 };
 
 export const getStatsInternal = internalAction({
@@ -3103,13 +2986,6 @@ export const getStatsInternal = internalAction({
     const byStatus: Record<string, number> = {};
     const byReason: Record<string, number> = {};
     const byFlags: Record<string, number> = {};
-    const vtStats = {
-      clean: 0,
-      suspicious: 0,
-      malicious: 0,
-      pending: 0,
-      noAnalysis: 0,
-    };
 
     let cursor: number | undefined;
     let done = false;
@@ -3120,13 +2996,6 @@ export const getStatsInternal = internalAction({
         byStatus: Record<string, number>;
         byReason: Record<string, number>;
         byFlags: Record<string, number>;
-        vtStats: {
-          clean: number;
-          suspicious: number;
-          malicious: number;
-          pending: number;
-          noAnalysis: number;
-        };
         nextCursor: number | null;
         done: boolean;
       } = await ctx.runQuery(internal.skills.getStatsPageInternal, { cursor });
@@ -3141,11 +3010,6 @@ export const getStatsInternal = internalAction({
       for (const [k, cnt] of Object.entries(page.byFlags)) {
         byFlags[k] = (byFlags[k] ?? 0) + cnt;
       }
-      vtStats.clean += page.vtStats.clean;
-      vtStats.suspicious += page.vtStats.suspicious;
-      vtStats.malicious += page.vtStats.malicious;
-      vtStats.pending += page.vtStats.pending;
-      vtStats.noAnalysis += page.vtStats.noAnalysis;
 
       done = page.done;
       if (page.nextCursor !== null) {
@@ -3155,7 +3019,7 @@ export const getStatsInternal = internalAction({
 
     const highlighted: number = await ctx.runQuery(internal.skills.getHighlightedCountInternal, {});
 
-    return { total, highlighted, byStatus, byReason, byFlags, vtStats };
+    return { total, highlighted, byStatus, byReason, byFlags };
   },
 });
 
@@ -3172,11 +3036,7 @@ export const list = query({
     if (args.batch) {
       if (args.batch === "highlighted") {
         const skills = await loadHighlightedSkills(ctx, limit);
-        const withBadges = await attachBadgesToSkills(ctx, skills);
-        const visibleSkills = await filterSkillsByActiveOwner(ctx, withBadges);
-        return visibleSkills
-          .map((skill) => toPublicSkill(skill))
-          .filter((skill): skill is NonNullable<typeof skill> => Boolean(skill));
+        return await mapDashboardSkillPage(ctx, skills, false);
       }
       const entries = await ctx.db
         .query("skills")
@@ -3184,11 +3044,7 @@ export const list = query({
         .order("desc")
         .take(takeLimit);
       const filtered = entries.filter((skill) => !skill.softDeletedAt).slice(0, limit);
-      const withBadges = await attachBadgesToSkills(ctx, filtered);
-      const visibleSkills = await filterSkillsByActiveOwner(ctx, withBadges);
-      return visibleSkills
-        .map((skill) => toPublicSkill(skill))
-        .filter((skill): skill is NonNullable<typeof skill> => Boolean(skill));
+      return await mapDashboardSkillPage(ctx, filtered, false);
     }
     const ownerPublisherId = args.ownerPublisherId;
     if (ownerPublisherId) {
@@ -3232,18 +3088,7 @@ export const list = query({
           all.findIndex((candidate) => candidate._id === skill._id) === index,
       );
       const filtered = combined.slice(0, limit);
-      const withBadges = await attachBadgesToSkills(ctx, filtered);
-
-      if (isOwnDashboard) {
-        return await Promise.all(
-          withBadges.map(async (skill) => await toDashboardSkillListItem(ctx, skill)),
-        );
-      }
-
-      const visibleSkills = await filterSkillsByActiveOwner(ctx, withBadges);
-      return visibleSkills
-        .map((skill) => toPublicSkill(skill))
-        .filter((skill): skill is NonNullable<typeof skill> => Boolean(skill));
+      return await mapDashboardSkillPage(ctx, filtered, isOwnDashboard);
     }
     const ownerUserId = args.ownerUserId;
     if (ownerUserId) {
@@ -3256,26 +3101,11 @@ export const list = query({
         .take(takeLimit);
       const scoped = await filterSkillsForOwnerUserDashboard(ctx, entries, ownerUserId);
       const filtered = scoped.filter((skill) => !skill.softDeletedAt).slice(0, limit);
-      const withBadges = await attachBadgesToSkills(ctx, filtered);
-
-      if (isOwnDashboard) {
-        return await Promise.all(
-          withBadges.map(async (skill) => await toDashboardSkillListItem(ctx, skill)),
-        );
-      }
-
-      const visibleSkills = await filterSkillsByActiveOwner(ctx, withBadges);
-      return visibleSkills
-        .map((skill) => toPublicSkill(skill))
-        .filter((skill): skill is NonNullable<typeof skill> => Boolean(skill));
+      return await mapDashboardSkillPage(ctx, filtered, isOwnDashboard);
     }
     const entries = await ctx.db.query("skills").order("desc").take(takeLimit);
     const filtered = entries.filter((skill) => !skill.softDeletedAt).slice(0, limit);
-    const withBadges = await attachBadgesToSkills(ctx, filtered);
-    const visibleSkills = await filterSkillsByActiveOwner(ctx, withBadges);
-    return visibleSkills
-      .map((skill) => toPublicSkill(skill))
-      .filter((skill): skill is NonNullable<typeof skill> => Boolean(skill));
+    return await mapDashboardSkillPage(ctx, filtered, false);
   },
 });
 
@@ -3330,40 +3160,26 @@ export const listDashboardPaginated = query({
           ? (ownerPublisher.linkedUserId ?? (isOwnDashboard ? userId : undefined))
           : undefined;
       const shouldIncludeLegacyPersonalSkills = Boolean(legacyPersonalOwnerUserId);
-      const paginateOwnerSkills = async (paginationOpts: typeof args.paginationOpts) =>
-        shouldIncludeLegacyPersonalSkills
-          ? await ctx.db
-              .query("skills")
-              .withIndex("by_owner_active_updated", (q) =>
-                q.eq("ownerUserId", legacyPersonalOwnerUserId!).eq("softDeletedAt", undefined),
-              )
-              .order("desc")
-              .paginate(paginationOpts)
-          : await ctx.db
-              .query("skills")
-              .withIndex("by_owner_publisher_active_updated", (q) =>
-                q.eq("ownerPublisherId", ownerPublisherId).eq("softDeletedAt", undefined),
-              )
-              .order("desc")
-              .paginate(paginationOpts);
-      let result = await paginateOwnerSkills(args.paginationOpts);
-      const scopePersonalDashboardPage = (page: Doc<"skills">[]) =>
-        shouldIncludeLegacyPersonalSkills
-          ? page.filter(
-              (skill) => !skill.ownerPublisherId || skill.ownerPublisherId === ownerPublisherId,
+      const result = shouldIncludeLegacyPersonalSkills
+        ? await ctx.db
+            .query("skills")
+            .withIndex("by_owner_active_updated", (q) =>
+              q.eq("ownerUserId", legacyPersonalOwnerUserId!).eq("softDeletedAt", undefined),
             )
-          : page;
-      const scopedPage = scopePersonalDashboardPage(result.page);
-      if (shouldIncludeLegacyPersonalSkills) {
-        while (!result.isDone && scopedPage.length < args.paginationOpts.numItems) {
-          result = await paginateOwnerSkills({
-            ...args.paginationOpts,
-            cursor: result.continueCursor,
-            numItems: args.paginationOpts.numItems - scopedPage.length,
-          });
-          scopedPage.push(...scopePersonalDashboardPage(result.page));
-        }
-      }
+            .order("desc")
+            .paginate(args.paginationOpts)
+        : await ctx.db
+            .query("skills")
+            .withIndex("by_owner_publisher_active_updated", (q) =>
+              q.eq("ownerPublisherId", ownerPublisherId).eq("softDeletedAt", undefined),
+            )
+            .order("desc")
+            .paginate(args.paginationOpts);
+      const scopedPage = shouldIncludeLegacyPersonalSkills
+        ? result.page.filter(
+            (skill) => !skill.ownerPublisherId || skill.ownerPublisherId === ownerPublisherId,
+          )
+        : result.page;
       const page = await mapDashboardSkillPage(ctx, scopedPage, isOwnDashboard);
       return { ...result, page };
     }
@@ -3372,26 +3188,14 @@ export const listDashboardPaginated = query({
     if (ownerUserId) {
       const userId = await getOptionalActiveAuthUserId(ctx);
       const isOwnDashboard = Boolean(userId && userId === ownerUserId);
-      const paginateOwnerSkills = async (paginationOpts: typeof args.paginationOpts) =>
-        await ctx.db
-          .query("skills")
-          .withIndex("by_owner_active_updated", (q) =>
-            q.eq("ownerUserId", ownerUserId).eq("softDeletedAt", undefined),
-          )
-          .order("desc")
-          .paginate(paginationOpts);
-      let result = await paginateOwnerSkills(args.paginationOpts);
+      const result = await ctx.db
+        .query("skills")
+        .withIndex("by_owner_active_updated", (q) =>
+          q.eq("ownerUserId", ownerUserId).eq("softDeletedAt", undefined),
+        )
+        .order("desc")
+        .paginate(args.paginationOpts);
       const scopedPage = await filterSkillsForOwnerUserDashboard(ctx, result.page, ownerUserId);
-      while (!result.isDone && scopedPage.length < args.paginationOpts.numItems) {
-        result = await paginateOwnerSkills({
-          ...args.paginationOpts,
-          cursor: result.continueCursor,
-          numItems: args.paginationOpts.numItems - scopedPage.length,
-        });
-        scopedPage.push(
-          ...(await filterSkillsForOwnerUserDashboard(ctx, result.page, ownerUserId)),
-        );
-      }
       const page = await mapDashboardSkillPage(ctx, scopedPage, isOwnDashboard);
       return { ...result, page };
     }
@@ -3436,13 +3240,7 @@ export const listWithLatest = query({
       entries.filter((skill) => !skill.softDeletedAt),
     );
     const withBadges = await attachBadgesToSkills(ctx, filtered);
-    const ordered =
-      args.batch === "highlighted"
-        ? [...withBadges].sort(
-            (a, b) => (b.badges?.highlighted?.at ?? 0) - (a.badges?.highlighted?.at ?? 0),
-          )
-        : withBadges;
-    const limited = ordered.slice(0, limit);
+    const limited = withBadges.slice(0, limit);
     const items = await Promise.all(
       limited.map(async (skill) => {
         const latestVersion = await loadPublicLatestVersionForSkill(ctx, skill);
@@ -3490,6 +3288,60 @@ export const listForManagement = query({
   },
 });
 
+async function recentVersionPublicHandle(
+  ctx: QueryCtx,
+  skill: Doc<"skills">,
+  owner: Doc<"users"> | null,
+  publisherHandles: Map<Id<"publishers">, string | null>,
+) {
+  if (!isPublicSkillDoc(skill)) return null;
+  let expectedPublisherId = skill.ownerPublisherId;
+  let handle: string | undefined;
+  if (!expectedPublisherId) {
+    if (!owner || owner.deletedAt || owner.deactivatedAt) return null;
+    const linked = await getPersonalPublisherForUser(ctx, owner._id);
+    if (linked && owner.personalPublisherId && linked._id !== owner.personalPublisherId)
+      return null;
+    expectedPublisherId = owner.personalPublisherId ?? linked?._id;
+    if (linked) publisherHandles.set(linked._id, isPublisherActive(linked) ? linked.handle : null);
+    if (!expectedPublisherId && owner.handle?.trim()) {
+      // With no materialized personal link, getOwnerPublisher synthesizes the detail page's
+      // canonical handle. Verify that destination, not an old handle that redirects to it.
+      handle = derivePersonalPublisherHandle(owner);
+    }
+  }
+
+  if (expectedPublisherId) {
+    if (!publisherHandles.has(expectedPublisherId)) {
+      const stored = await ctx.db.get(expectedPublisherId);
+      publisherHandles.set(
+        expectedPublisherId,
+        stored && isPublisherActive(stored) ? stored.handle : null,
+      );
+    }
+    handle = publisherHandles.get(expectedPublisherId) ?? undefined;
+  }
+  if (!handle) return null;
+
+  const { publisher } = await resolvePublisherByOwnerHandle(ctx, handle);
+  if (!publisher || (expectedPublisherId && publisher._id !== expectedPublisherId)) return null;
+  if (
+    !skill.ownerPublisherId &&
+    (publisher.kind !== "user" ||
+      (publisher.linkedUserId && publisher.linkedUserId !== skill.ownerUserId))
+  )
+    return null;
+
+  // The public lookup also resolves early personal publishers via their handle user. A namespace
+  // alone is never enough: the current slug might select another skill (including a successor).
+  const slug = normalizeSkillSlugKey(skill.slug);
+  if (!slug) return null;
+  const target = await getSkillBySlugForPublisher(ctx, slug, publisher, {
+    onHistoryConflict: "omit",
+  });
+  return target?._id === skill._id ? handle : null;
+}
+
 export const listRecentVersions = query({
   args: { limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
@@ -3506,16 +3358,24 @@ export const listRecentVersions = query({
       version: Doc<"skillVersions">;
       skill: Doc<"skills"> | null;
       owner: Doc<"users"> | null;
+      publicOwnerHandle: string | null;
     }> = [];
+    const publisherHandles = new Map<Id<"publishers">, string | null>();
 
     for (const version of entries) {
       const skill = await ctx.db.get(version.skillId);
       if (!skill) {
-        results.push({ version, skill: null, owner: null });
+        results.push({ version, skill: null, owner: null, publicOwnerHandle: null });
         continue;
       }
       const owner = await ctx.db.get(skill.ownerUserId);
-      results.push({ version, skill, owner });
+      const publicOwnerHandle = await recentVersionPublicHandle(
+        ctx,
+        skill,
+        owner,
+        publisherHandles,
+      );
+      results.push({ version, skill, owner, publicOwnerHandle });
     }
 
     return results;
@@ -3662,11 +3522,11 @@ export const report = mutation({
     const { userId } = await requireUser(ctx);
     const skill = await ctx.db.get(args.skillId);
     if (!skill || skill.softDeletedAt || skill.moderationStatus === "removed") {
-      throw new Error("Skill not found");
+      throw new ConvexError("Skill not found");
     }
     const reason = args.reason.trim();
     if (!reason) {
-      throw new Error("Report reason required.");
+      throw new ConvexError("Report reason required.");
     }
 
     const existing = await ctx.db
@@ -3677,7 +3537,9 @@ export const report = mutation({
 
     const activeReports = await countActiveReportsForUser(ctx, userId);
     if (activeReports >= MAX_ACTIVE_REPORTS_PER_USER) {
-      throw new Error("Report limit reached. Please wait for moderation before reporting more.");
+      throw new ConvexError(
+        "Report limit reached. Please wait for moderation before reporting more.",
+      );
     }
 
     const now = Date.now();
@@ -3691,47 +3553,12 @@ export const report = mutation({
     });
 
     const nextReportCount = (skill.reportCount ?? 0) + 1;
-    const shouldAutoHide = nextReportCount > AUTO_HIDE_REPORT_THRESHOLD && !skill.softDeletedAt;
-    const updates: Partial<Doc<"skills">> = {
+    // Reports are moderator intake, not authority to hide another publisher's skill.
+    await ctx.db.patch(skill._id, {
       reportCount: nextReportCount,
       lastReportedAt: now,
       updatedAt: now,
-    };
-    if (shouldAutoHide) {
-      Object.assign(updates, {
-        softDeletedAt: now,
-        moderationStatus: "hidden",
-        moderationReason: "auto.reports",
-        moderationNotes: "Auto-hidden after 4 unique reports.",
-        isSuspicious: computeIsSuspicious({
-          moderationFlags: skill.moderationFlags,
-          moderationReason: "auto.reports",
-        }),
-        hiddenAt: now,
-        lastReviewedAt: now,
-        unpublishedSlugReservedUntil: undefined,
-        unpublishedSlugReleasedAt: undefined,
-        unpublishedOriginalSlug: undefined,
-      });
-    }
-
-    const nextSkill = { ...skill, ...updates };
-    await ctx.db.patch(skill._id, updates);
-    await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-    await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
-
-    if (shouldAutoHide) {
-      await setSkillEmbeddingsSoftDeleted(ctx, skill._id, true, now);
-
-      await ctx.db.insert("auditLogs", {
-        actorUserId: userId,
-        action: "skill.auto_hide",
-        targetType: "skill",
-        targetId: skill._id,
-        metadata: { reportCount: nextReportCount },
-        createdAt: now,
-      });
-    }
+    });
 
     await appendSkillModerationEventLog(ctx, {
       kind: "report",
@@ -3756,12 +3583,21 @@ export const reportSkillForUserInternal = internalMutation({
     slug: v.string(),
     reason: v.string(),
     version: v.optional(v.string()),
+    // Owner qualifier for ambiguous slugs (mirrors GET /skills/{slug}?owner=).
+    ownerHandle: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
 
-    const resolved = await resolveSkillBySlugOrAlias(ctx, args.slug);
+    const ownerHandle = args.ownerHandle?.trim().replace(/^@+/, "") || undefined;
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, ownerHandle);
+    if (resolved.ambiguous) {
+      // Prefer the same guidance used by other slug-only endpoints instead of
+      // collapsing collisions into a misleading "Skill not found".
+      throw new ConvexError(
+        "Slug is used by multiple publishers. Use an owner-qualified skill URL.",
+      );
+    }
     const skill = resolved.skill;
     if (!skill || skill.softDeletedAt || skill.moderationStatus === "removed") {
       throw new ConvexError("Skill not found");
@@ -4017,7 +3853,7 @@ async function applySkillReportFinalAction(
     softDeletedAt: params.now,
     moderationStatus: "hidden",
     moderationReason: "manual.report",
-    moderationNotes: trimManualOverrideNote(params.note),
+    moderationNotes: trimModerationNote(params.note),
     hiddenAt: params.now,
     hiddenBy: params.actorUserId,
     unpublishedSlugReservedUntil: undefined,
@@ -4059,30 +3895,32 @@ async function applySkillAppealFinalAction(
 ) {
   if (params.action === "none") return;
 
-  const manualOverride = buildManualOverrideRecord({
-    note: params.note,
-    reviewerUserId: params.actorUserId,
-    updatedAt: params.now,
-  });
-  const moderationPatch = applyManualOverrideToSkillPatch({
-    basePatch: buildPreservedSkillModerationPatch(params.skill),
-    override: manualOverride,
+  const owner = params.skill.ownerUserId ? await ctx.db.get(params.skill.ownerUserId) : null;
+  const latestVersion = params.skill.latestVersionId
+    ? await ctx.db.get(params.skill.latestVersionId)
+    : null;
+  if (!latestVersion) {
+    throw new ConvexError("Cannot restore appeal: latest scanner version is unavailable.");
+  }
+  const moderationPatch = buildScannerModerationPatchFromVersion({
+    owner,
+    version: latestVersion,
     now: params.now,
   });
   const patch: Partial<Doc<"skills">> = {
-    ...moderationPatch,
-    manualOverride,
     softDeletedAt: undefined,
-    moderationStatus: "active",
-    hiddenAt: undefined,
-    hiddenBy: undefined,
-    lastReviewedAt: params.now,
+    ...moderationPatch,
     updatedAt: params.now,
   };
   const nextSkill = { ...params.skill, ...patch };
   await ctx.db.patch(params.skill._id, patch);
   await adjustGlobalPublicCountForSkillChange(ctx, params.skill, nextSkill);
-  await setSkillEmbeddingsSoftDeleted(ctx, params.skill._id, false, params.now);
+  await setSkillEmbeddingsSoftDeleted(
+    ctx,
+    params.skill._id,
+    nextSkill.moderationStatus === "hidden",
+    params.now,
+  );
 
   await ctx.db.insert("auditLogs", {
     actorUserId: params.actorUserId,
@@ -4093,7 +3931,7 @@ async function applySkillAppealFinalAction(
       slug: params.skill.slug,
       appealId: params.appealId,
       finalAction: params.action,
-      reason: manualOverride.note,
+      reason: trimModerationNote(params.note),
     },
     createdAt: params.now,
   });
@@ -4137,8 +3975,7 @@ export const submitSkillAppealForUserInternal = internalMutation({
     message: v.string(),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
 
     const resolved = await resolveSkillBySlugOrAlias(ctx, args.slug, {
       includeSoftDeleted: true,
@@ -4233,8 +4070,7 @@ export const listSkillReportsInternal = internalQuery({
     ),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertModerator(actor);
 
     const limit = Math.max(1, Math.min(Math.round(args.limit ?? 25), 100));
@@ -4272,8 +4108,7 @@ export const triageSkillReportForUserInternal = internalMutation({
     finalAction: v.optional(v.union(v.literal("none"), v.literal("hide"))),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertModerator(actor);
 
     const skillReport = await ctx.db.get(args.reportId);
@@ -4360,8 +4195,7 @@ export const listSkillAppealsInternal = internalQuery({
     ),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertModerator(actor);
 
     const limit = Math.max(1, Math.min(Math.round(args.limit ?? 25), 100));
@@ -4398,8 +4232,7 @@ export const resolveSkillAppealForUserInternal = internalMutation({
     finalAction: v.optional(v.union(v.literal("none"), v.literal("restore"))),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertModerator(actor);
 
     const appeal = await ctx.db.get(args.appealId);
@@ -4464,8 +4297,7 @@ export const listSkillModerationEventLogsInternal = internalQuery({
     limit: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
     assertModerator(actor);
 
     const limit = Math.max(1, Math.min(Math.round(args.limit ?? 50), 100));
@@ -4508,22 +4340,24 @@ export const listPublicPage = query({
   },
 });
 
+const publicListSortValidator = v.optional(
+  v.union(
+    v.literal("default"),
+    v.literal("recommended"),
+    v.literal("newest"),
+    v.literal("updated"),
+    v.literal("downloads"),
+    v.literal("installs"),
+    v.literal("stars"),
+    v.literal("name"),
+  ),
+);
+
 /** @deprecated V2 is gutted — returns empty results with no DB reads. */
 export const listPublicPageV2 = query({
   args: {
     paginationOpts: paginationOptsValidator,
-    sort: v.optional(
-      v.union(
-        v.literal("default"),
-        v.literal("recommended"),
-        v.literal("newest"),
-        v.literal("updated"),
-        v.literal("downloads"),
-        v.literal("installs"),
-        v.literal("stars"),
-        v.literal("name"),
-      ),
-    ),
+    sort: publicListSortValidator,
     dir: v.optional(v.union(v.literal("asc"), v.literal("desc"))),
     highlightedOnly: v.optional(v.boolean()),
     nonSuspiciousOnly: v.optional(v.boolean()),
@@ -4595,9 +4429,14 @@ export const listPublicPageV3 = query({
       if (!hydratable) continue;
       const publicSkill = toPublicSkill(hydratable);
       if (!publicSkill) continue;
-      const ownerInfo = digestToOwnerInfo(digest);
+      const ownerInfo = await addOfficialStatusToOwnerInfo(
+        ctx,
+        digestToOwnerInfo(digest),
+        digest.ownerPublisherId,
+      );
       if (!ownerInfo?.owner) continue;
       const latestVersion = await resolveDigestLatestVersionForSkill(ctx, digest);
+      if (isHostedSkillPendingPublicReview(hydratable) && !latestVersion) continue;
       items.push({
         skill: publicSkill,
         latestVersion,
@@ -4610,9 +4449,62 @@ export const listPublicPageV3 = query({
 });
 
 type PublicListSort = keyof typeof SORT_INDEXES;
+const TOPIC_SORT_INDEXES = {
+  recommended: "by_active_topic_recommended_score",
+  newest: "by_active_topic_created",
+  updated: "by_active_topic_updated",
+  name: "by_active_topic_name",
+  downloads: "by_active_topic_downloads",
+  stars: "by_active_topic_stars",
+  installs: "by_active_topic_installs",
+} as const satisfies Record<PublicListSort, string>;
+const NONSUSPICIOUS_TOPIC_SORT_INDEXES = {
+  recommended: "by_nonsuspicious_topic_recommended_score",
+  newest: "by_nonsuspicious_topic_created",
+  updated: "by_nonsuspicious_topic_updated",
+  name: "by_nonsuspicious_topic_name",
+  downloads: "by_nonsuspicious_topic_downloads",
+  stars: "by_nonsuspicious_topic_stars",
+  installs: "by_nonsuspicious_topic_installs",
+} as const satisfies Record<PublicListSort, string>;
+const CURATED_SORT_INDEXES = {
+  recommended: "by_active_recommended_score",
+  newest: "by_active_created",
+  updated: "by_active_updated",
+  name: "by_active_name",
+  downloads: "by_active_downloads",
+  stars: "by_active_stars",
+  installs: "by_active_installs",
+} as const satisfies Record<PublicListSort, string>;
+const NONSUSPICIOUS_CURATED_SORT_INDEXES = {
+  recommended: "by_nonsuspicious_recommended_score",
+  newest: "by_nonsuspicious_created",
+  updated: "by_nonsuspicious_updated",
+  name: "by_nonsuspicious_name",
+  downloads: "by_nonsuspicious_downloads",
+  stars: "by_nonsuspicious_stars",
+  installs: "by_nonsuspicious_installs",
+} as const satisfies Record<PublicListSort, string>;
+type SkillSearchDigestSortIndexName =
+  | (typeof SORT_INDEXES)[keyof typeof SORT_INDEXES]
+  | (typeof NONSUSPICIOUS_SORT_INDEXES)[keyof typeof NONSUSPICIOUS_SORT_INDEXES]
+  | (typeof RECOMMENDED_RANK_INDEXES)[keyof typeof RECOMMENDED_RANK_INDEXES];
+type OfficialFirstSkillCategoryCursorState = {
+  phase: "curated" | "community";
+  cursor: string | null;
+  sort?: PublicListSort;
+};
+type PublicSkillListPage = {
+  page: PublicSkillEntry[];
+  hasMore: boolean;
+  nextCursor: string | null;
+};
+const OFFICIAL_FIRST_SKILL_CATEGORY_CURSOR_PREFIX = "skillofficialfirst:";
+const OFFICIAL_SKILL_CURSOR_PREFIX = "skillofficial:";
+const OFFICIAL_POOL_CURSOR_PREFIX = "skillofficialpool:";
 
 const SORT_INDEX_FIELD_COUNTS: Record<PublicListSort, number> = {
-  recommended: 5,
+  recommended: 3,
   newest: 2,
   updated: 2,
   name: 2,
@@ -4622,7 +4514,7 @@ const SORT_INDEX_FIELD_COUNTS: Record<PublicListSort, number> = {
 };
 
 const NONSUSPICIOUS_SORT_INDEX_FIELD_COUNTS: Record<PublicListSort, number> = {
-  recommended: 6,
+  recommended: 4,
   newest: 3,
   updated: 3,
   name: 3,
@@ -4630,71 +4522,105 @@ const NONSUSPICIOUS_SORT_INDEX_FIELD_COUNTS: Record<PublicListSort, number> = {
   stars: 4,
   installs: 4,
 };
-const GET_PAGE_TIEBREAKER_FIELD_COUNT = 2;
+const PUBLIC_API_PREFIX_CURSOR_PREFIX = "skillprefix:";
 
-function encodeIndexKeyValue(val: Value | undefined): Value {
-  return val === undefined ? { __undef: 1 } : val;
+function encodePublicApiPrefixCursor(prefix: string, indexName: string, key: IndexKey) {
+  return `${PUBLIC_API_PREFIX_CURSOR_PREFIX}${JSON.stringify({
+    prefix,
+    cursor: encodeIndexKey(indexName, key),
+  })}`;
 }
 
-function decodeIndexKeyValue(val: unknown): Value | undefined {
-  if (val !== null && typeof val === "object" && "__undef" in (val as Record<string, unknown>)) {
+function decodePublicApiPrefixCursor(cursor: string | undefined, prefix: string) {
+  if (!cursor?.startsWith(PUBLIC_API_PREFIX_CURSOR_PREFIX)) return undefined;
+  try {
+    const parsed = JSON.parse(cursor.slice(PUBLIC_API_PREFIX_CURSOR_PREFIX.length)) as unknown;
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      (parsed as { prefix?: unknown }).prefix !== prefix ||
+      typeof (parsed as { cursor?: unknown }).cursor !== "string"
+    ) {
+      return undefined;
+    }
+    return (parsed as { cursor: string }).cursor;
+  } catch {
     return undefined;
   }
-  return val as Value;
 }
 
-function encodeIndexKey(indexName: string, key: IndexKey): string {
-  return JSON.stringify({
-    v: 1,
-    index: indexName,
-    key: key.map(encodeIndexKeyValue),
+async function resolvePublicSkillListQuery(
+  ctx: Pick<QueryCtx, "db">,
+  {
+    cursor,
+    requestedSort,
+    nonSuspiciousOnly,
+    eqPrefix,
+  }: {
+    cursor?: string;
+    requestedSort: PublicListSort;
+    nonSuspiciousOnly: boolean;
+    eqPrefix: IndexKey;
+  },
+) {
+  const recommendedIndexName = nonSuspiciousOnly
+    ? NONSUSPICIOUS_SORT_INDEXES.recommended
+    : SORT_INDEXES.recommended;
+  const recommendedRankIndexName = getRecommendedRankIndexName(nonSuspiciousOnly);
+  const updatedIndexName = nonSuspiciousOnly
+    ? NONSUSPICIOUS_SORT_INDEXES.updated
+    : SORT_INDEXES.updated;
+  const recommendedCursor = getPublicListCursorKey({
+    cursor,
+    sort: "recommended",
+    nonSuspiciousOnly,
+    indexName: recommendedIndexName,
+    eqPrefix,
+    allowLegacyArray: false,
   });
-}
-
-function indexKeyStartsWithPrefix(key: IndexKey, prefix: IndexKey): boolean {
-  if (key.length < prefix.length) return false;
-  return prefix.every((value, index) => key[index] === value);
-}
-
-function decodePublicListCursor({
-  cursor,
-  indexName,
-  maxIndexKeyLength,
-  eqPrefix,
-}: {
-  cursor?: string;
-  indexName: string;
-  maxIndexKeyLength: number;
-  eqPrefix: IndexKey;
-}): IndexKey | null {
-  if (!cursor) return null;
-  try {
-    const parsed = JSON.parse(cursor) as unknown;
-    const isSelfDescribingCursor =
-      parsed !== null &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      (parsed as { v?: unknown }).v === 1 &&
-      (parsed as { index?: unknown }).index === indexName &&
-      Array.isArray((parsed as { key?: unknown }).key);
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : isSelfDescribingCursor
-        ? (parsed as { key: unknown[] }).key
-        : null;
-    if (!Array.isArray(arr)) return null;
-    const key = arr.map(decodeIndexKeyValue);
-    // Self-describing cursors include the index name, so they can safely carry
-    // getPage's full key with Convex's implicit _creationTime/_id tie-breakers.
-    const maxLength = isSelfDescribingCursor
-      ? maxIndexKeyLength + GET_PAGE_TIEBREAKER_FIELD_COUNT
-      : maxIndexKeyLength;
-    if (key.length > maxLength) return null;
-    if (!indexKeyStartsWithPrefix(key, eqPrefix)) return null;
-    return key;
-  } catch {
-    return null;
-  }
+  const recommendedRankCursor = getRecommendedRankCursorKey({
+    cursor,
+    nonSuspiciousOnly,
+    eqPrefix,
+  });
+  const updatedCursor = getPublicListCursorKey({
+    cursor,
+    sort: "updated",
+    nonSuspiciousOnly,
+    indexName: updatedIndexName,
+    eqPrefix,
+  });
+  const recommendedAnyCursor = recommendedCursor ?? recommendedRankCursor ?? updatedCursor;
+  const hasMissingRecommendedScore =
+    requestedSort === "recommended"
+      ? await hasMissingRecommendedScores(ctx, nonSuspiciousOnly, recommendedAnyCursor)
+      : false;
+  const recommendedResolution =
+    requestedSort === "recommended"
+      ? resolveRecommendedPublicListQuery({
+          scoreIndexName: recommendedIndexName,
+          rankIndexName: recommendedRankIndexName,
+          updatedIndexName,
+          scoreCursor: recommendedCursor,
+          rankCursor: recommendedRankCursor,
+          updatedCursor,
+          hasMissingScores: hasMissingRecommendedScore,
+        })
+      : null;
+  const sort = recommendedResolution?.sort ?? requestedSort;
+  const indexName =
+    recommendedResolution?.indexName ??
+    (nonSuspiciousOnly ? NONSUSPICIOUS_SORT_INDEXES[sort] : SORT_INDEXES[sort]);
+  const decodedCursor =
+    recommendedResolution?.decodedCursor ??
+    getPublicListCursorKey({
+      cursor,
+      sort,
+      nonSuspiciousOnly,
+      indexName,
+      eqPrefix,
+    });
+  return { sort, indexName, decodedCursor };
 }
 
 function getPublicListCursorKey({
@@ -4703,12 +4629,14 @@ function getPublicListCursorKey({
   nonSuspiciousOnly,
   indexName,
   eqPrefix,
+  allowLegacyArray,
 }: {
   cursor?: string;
   sort: PublicListSort;
   nonSuspiciousOnly: boolean;
   indexName: string;
   eqPrefix: IndexKey;
+  allowLegacyArray?: boolean;
 }): IndexKey | null {
   const fieldCounts = nonSuspiciousOnly
     ? NONSUSPICIOUS_SORT_INDEX_FIELD_COUNTS
@@ -4718,7 +4646,59 @@ function getPublicListCursorKey({
     indexName,
     maxIndexKeyLength: fieldCounts[sort],
     eqPrefix,
+    allowLegacyArray,
   });
+}
+
+function encodeOfficialFirstSkillCategoryCursor(state: OfficialFirstSkillCategoryCursorState) {
+  return `${OFFICIAL_FIRST_SKILL_CATEGORY_CURSOR_PREFIX}${JSON.stringify(state)}`;
+}
+
+function decodeOfficialFirstSkillCategoryCursor(
+  raw: string | null | undefined,
+): OfficialFirstSkillCategoryCursorState {
+  if (!raw) return { phase: "curated", cursor: null };
+  if (!raw.startsWith(OFFICIAL_FIRST_SKILL_CATEGORY_CURSOR_PREFIX)) {
+    return { phase: "community", cursor: raw };
+  }
+  try {
+    const parsed = JSON.parse(
+      raw.slice(OFFICIAL_FIRST_SKILL_CATEGORY_CURSOR_PREFIX.length),
+    ) as Partial<OfficialFirstSkillCategoryCursorState>;
+    return {
+      phase: parsed.phase === "community" ? "community" : "curated",
+      cursor: typeof parsed.cursor === "string" ? parsed.cursor : null,
+      sort:
+        parsed.sort === "recommended" ||
+        parsed.sort === "newest" ||
+        parsed.sort === "updated" ||
+        parsed.sort === "name" ||
+        parsed.sort === "downloads" ||
+        parsed.sort === "stars" ||
+        parsed.sort === "installs"
+          ? parsed.sort
+          : undefined,
+    };
+  } catch {
+    return { phase: "curated", cursor: null };
+  }
+}
+
+function encodeOfficialSkillCursor(cursor: string) {
+  return `${OFFICIAL_SKILL_CURSOR_PREFIX}${cursor}`;
+}
+
+function decodeOfficialSkillCursor(raw: string | undefined) {
+  if (!raw) return { projection: "auto" as const, cursor: null };
+  if (raw.startsWith(OFFICIAL_POOL_CURSOR_PREFIX))
+    return { projection: "pool" as const, cursor: raw.slice(OFFICIAL_POOL_CURSOR_PREFIX.length) };
+  if (!raw.startsWith(OFFICIAL_SKILL_CURSOR_PREFIX)) {
+    // Untagged cursors were emitted by the legacy projection. Keep that session on
+    // the same table; fresh curated sessions tag every continuation cursor.
+    return { projection: "legacy" as const, cursor: raw };
+  }
+  const cursor = raw.slice(OFFICIAL_SKILL_CURSOR_PREFIX.length);
+  return { projection: "curated" as const, cursor: cursor || null };
 }
 
 /**
@@ -4730,69 +4710,62 @@ export const listPublicPageV4 = query({
   args: {
     cursor: v.optional(v.string()),
     numItems: v.optional(v.number()),
-    sort: v.optional(
-      v.union(
-        v.literal("default"),
-        v.literal("recommended"),
-        v.literal("newest"),
-        v.literal("updated"),
-        v.literal("downloads"),
-        v.literal("installs"),
-        v.literal("stars"),
-        v.literal("name"),
-      ),
-    ),
+    sort: publicListSortValidator,
     dir: v.optional(v.union(v.literal("asc"), v.literal("desc"))),
     highlightedOnly: v.optional(v.boolean()),
+    officialOnly: v.optional(v.boolean()),
+    createdAfter: v.optional(v.number()),
     nonSuspiciousOnly: v.optional(v.boolean()),
-    capabilityTag: v.optional(v.string()),
     categorySlug: v.optional(v.string()),
+    topic: v.optional(v.string()),
+    officialFirst: v.optional(v.boolean()),
     categoryKeywords: v.optional(v.array(v.string())),
     excludeCategoryKeywords: v.optional(v.array(v.string())),
   },
   handler: async (ctx, args) => {
-    if (args.capabilityTag && !isKnownSkillCapabilityTag(args.capabilityTag)) {
-      return { page: [], hasMore: false, nextCursor: null };
-    }
     const categoryKeywords = normalizeRelatedCategoryKeywords(args.categoryKeywords ?? []);
     const excludeCategoryKeywords = normalizeRelatedCategoryKeywords(
       args.excludeCategoryKeywords ?? [],
     );
     const categorySlug = normalizeRelatedCategorySlug(args.categorySlug);
+    const topic = args.topic ? normalizeCatalogTopic(args.topic) : undefined;
+    if (args.topic !== undefined && !topic) {
+      return { page: [], hasMore: false, nextCursor: null };
+    }
+    const officialFirstCursor =
+      args.officialFirst && !args.officialOnly && categorySlug
+        ? decodeOfficialFirstSkillCategoryCursor(args.cursor)
+        : null;
+    const officialCursor = args.officialOnly ? decodeOfficialSkillCursor(args.cursor) : null;
+    const publicListCursor = officialCursor?.cursor ?? args.cursor;
     const requestedSort = normalizePublicListSort(args.sort);
     const dir = resolvePublicListDir(requestedSort, args.dir);
     const numItems = clampInt(args.numItems ?? 25, 1, MAX_PUBLIC_LIST_LIMIT);
     const eqPrefix: IndexKey = args.nonSuspiciousOnly ? [undefined, false] : [undefined];
-    const recommendedIndexName = args.nonSuspiciousOnly
-      ? NONSUSPICIOUS_SORT_INDEXES.recommended
-      : SORT_INDEXES.recommended;
-    const updatedIndexName = args.nonSuspiciousOnly
-      ? NONSUSPICIOUS_SORT_INDEXES.updated
-      : SORT_INDEXES.updated;
-    const recommendedCursor = getPublicListCursorKey({
-      cursor: args.cursor,
-      sort: "recommended",
-      nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
-      indexName: recommendedIndexName,
-      eqPrefix,
-    });
-    const updatedCursor = getPublicListCursorKey({
-      cursor: args.cursor,
-      sort: "updated",
-      nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
-      indexName: updatedIndexName,
-      eqPrefix,
-    });
 
     // Highlighted skills use a completely different path: query skillBadges
     // by kind to find highlighted skill IDs, then look up their digests.
     // This avoids scanning thousands of rows in the sort index.
-    if (args.highlightedOnly) {
+    if (args.highlightedOnly && !args.officialOnly) {
       return fetchHighlightedPage(ctx, {
         sort: requestedSort,
         dir,
         numItems,
-        capabilityTag: args.capabilityTag,
+        categorySlug,
+        topic,
+        categoryKeywords,
+        excludeCategoryKeywords,
+        nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
+      });
+    }
+
+    if (officialFirstCursor && categorySlug) {
+      return await listOfficialFirstSkillCategoryPage(ctx, {
+        state: { ...officialFirstCursor, sort: officialFirstCursor.sort ?? requestedSort },
+        sort: officialFirstCursor.sort ?? requestedSort,
+        dir: resolvePublicListDir(officialFirstCursor.sort ?? requestedSort, args.dir),
+        numItems,
+        topic,
         categorySlug,
         categoryKeywords,
         excludeCategoryKeywords,
@@ -4800,35 +4773,101 @@ export const listPublicPageV4 = query({
       });
     }
 
-    const sort =
-      requestedSort === "recommended"
-        ? resolveRecommendedPublicListSort({
-            decodedCursor: recommendedCursor ?? updatedCursor,
-            hasMissingRankStats: await hasMissingRecommendedRankStats(
-              ctx,
-              args.nonSuspiciousOnly ?? false,
-              recommendedCursor ?? updatedCursor,
-            ),
-          })
-        : requestedSort;
+    const officialPool =
+      officialCursor &&
+      (officialCursor.projection === "auto" || officialCursor.projection === "pool")
+        ? await readSmallOfficialSkillPool(ctx)
+        : null;
+    if (
+      officialCursor &&
+      (officialCursor.projection === "curated" ||
+        (officialCursor.projection === "auto" && officialPool === "curated"))
+    ) {
+      const result = await listCuratedSkillPage(ctx, {
+        cursor: officialCursor.cursor,
+        sort: requestedSort,
+        dir,
+        numItems,
+        topic,
+        categorySlug,
+        categoryKeywords,
+        excludeCategoryKeywords,
+        nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
+        officialOnly: true,
+        highlightedOnly: args.highlightedOnly,
+        createdAfter: args.createdAfter,
+      });
+      return {
+        ...result,
+        nextCursor: result.nextCursor ? encodeOfficialSkillCursor(result.nextCursor) : null,
+      };
+    }
 
-    const indexName = args.nonSuspiciousOnly
-      ? NONSUSPICIOUS_SORT_INDEXES[sort]
-      : SORT_INDEXES[sort];
+    if (topic && !officialFirstCursor && !args.officialOnly) {
+      return await listSkillTopicFilteredPage(ctx, {
+        cursor: publicListCursor,
+        dir,
+        numItems,
+        sort: requestedSort,
+        topic,
+        categorySlug,
+        categoryKeywords,
+        excludeCategoryKeywords,
+        nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
+      });
+    }
 
-    const decodedCursor = getPublicListCursorKey({
-      cursor: args.cursor,
-      sort,
+    const { sort, indexName, decodedCursor } = await resolvePublicSkillListQuery(ctx, {
+      cursor: publicListCursor,
+      requestedSort,
       nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
-      indexName,
       eqPrefix,
     });
+    if (Array.isArray(officialPool)) {
+      const candidates = sortOfficialSkillPool(
+        officialPool,
+        indexName,
+        dir,
+        decodedCursor ?? undefined,
+      );
+      const items: PublicSkillEntry[] = [];
+      for (const [i, { digest, key }] of candidates.entries()) {
+        if (
+          (args.nonSuspiciousOnly && digest.isSuspicious !== false) ||
+          (args.highlightedOnly && !isSkillHighlighted(digest)) ||
+          (args.createdAfter !== undefined && digest.createdAt < args.createdAfter) ||
+          !digestPassesPublicListFilters(digest, {
+            categorySlug,
+            topic,
+            categoryKeywords,
+            excludeCategoryKeywords,
+          })
+        )
+          continue;
+        const item = await buildPublicSkillEntryFromDigest(ctx, digest);
+        if (!item) continue;
+        items.push(item);
+        if (items.length === numItems && i < candidates.length - 1)
+          return {
+            page: items,
+            hasMore: true,
+            nextCursor: `${OFFICIAL_POOL_CURSOR_PREFIX}${encodeIndexKey(indexName, key)}`,
+          };
+      }
+      return { page: items, hasMore: false, nextCursor: null };
+    }
     const isFirstPage = !decodedCursor;
-    const startIndexKey: IndexKey = decodedCursor ?? eqPrefix;
+    const startIndexKey: IndexKey =
+      decodedCursor ??
+      (sort === "newest" && dir === "asc" && args.createdAfter !== undefined
+        ? [...eqPrefix, args.createdAfter]
+        : eqPrefix);
 
     const hasDigestFilters =
-      Boolean(args.capabilityTag) ||
       Boolean(categorySlug) ||
+      Boolean(topic) ||
+      Boolean(args.officialOnly) ||
+      typeof args.createdAfter === "number" ||
       categoryKeywords.length > 0 ||
       excludeCategoryKeywords.length > 0;
 
@@ -4893,17 +4932,38 @@ export const listPublicPageV4 = query({
         const digest = result.page[index];
         const cursor = result.indexKeys[index];
         if (
+          sort === "newest" &&
+          dir === "desc" &&
+          typeof args.createdAfter === "number" &&
+          digest.createdAt < args.createdAfter
+        ) {
+          return { page: items, hasMore: false, nextCursor: null };
+        }
+        if (
+          (!args.highlightedOnly || isSkillHighlighted(digest)) &&
+          (typeof args.createdAfter !== "number" || digest.createdAt >= args.createdAfter) &&
           digestPassesPublicListFilters(digest, {
-            capabilityTag: args.capabilityTag,
             categorySlug,
+            topic,
             categoryKeywords,
             excludeCategoryKeywords,
-          })
+          }) &&
+          (!args.officialOnly || (await isSkillCatalogOfficial(ctx, digest)))
         ) {
           const item = await buildPublicSkillEntryFromDigest(ctx, digest);
           if (item) items.push(item);
         }
         if (items.length >= numItems) {
+          const nextDigest = result.page[index + 1];
+          if (
+            sort === "newest" &&
+            dir === "desc" &&
+            typeof args.createdAfter === "number" &&
+            nextDigest &&
+            nextDigest.createdAt < args.createdAfter
+          ) {
+            return { page: items, hasMore: false, nextCursor: null };
+          }
           hasMore = result.hasMore || index < result.page.length - 1;
           nextCursor = hasMore ? encodeIndexKey(indexName, cursor) : null;
           return { page: items, hasMore, nextCursor };
@@ -4926,28 +4986,11 @@ export const listPublicPageV4 = query({
   },
 });
 
-const SERVER_SKILL_CATEGORIES = [
-  { slug: "mcp-tools", keywords: ["mcp", "tool", "server"] },
-  { slug: "prompts", keywords: ["prompt", "template", "system"] },
-  { slug: "workflows", keywords: ["workflow", "pipeline", "chain"] },
-  { slug: "dev-tools", keywords: ["dev", "debug", "lint", "test", "build"] },
-  { slug: "data", keywords: ["api", "data", "fetch", "http", "rest", "graphql"] },
-  { slug: "security", keywords: ["security", "scan", "auth", "encrypt"] },
-  { slug: "automation", keywords: ["auto", "cron", "schedule", "bot"] },
-] as const;
-
-const SERVER_SKILL_CATEGORY_SLUGS = new Set<string>([
-  ...SERVER_SKILL_CATEGORIES.map((category) => category.slug),
-  "other",
-]);
-
-type ServerSkillCategorySlug = (typeof SERVER_SKILL_CATEGORIES)[number]["slug"] | "other";
+type ServerSkillCategorySlug = SkillCategorySlug;
 
 function normalizeRelatedCategorySlug(categorySlug: string | undefined) {
   const value = categorySlug?.trim().toLowerCase();
-  return value && SERVER_SKILL_CATEGORY_SLUGS.has(value)
-    ? (value as ServerSkillCategorySlug)
-    : null;
+  return isSkillCategorySlug(value) ? value : null;
 }
 
 function normalizeRelatedCategoryKeywords(keywords: string[]) {
@@ -4986,12 +5029,10 @@ function relatedTokenMatchesKeyword(token: string, keyword: string) {
 }
 
 function digestMatchesRelatedCategory(
-  digest: Pick<Doc<"skillSearchDigest">, "slug" | "displayName" | "summary" | "capabilityTags">,
+  digest: Pick<Doc<"skillSearchDigest">, "slug" | "displayName" | "summary">,
   keywords: string[],
 ) {
-  const primaryTokens = tokenize(
-    [digest.displayName, digest.summary ?? "", ...(digest.capabilityTags ?? [])].join(" "),
-  );
+  const primaryTokens = tokenize([digest.displayName, digest.summary ?? ""].join(" "));
   const slugTokens = stripGeneratedRelatedSlugPrefixTokens(tokenize(digest.slug));
 
   return keywords.some(
@@ -5001,71 +5042,138 @@ function digestMatchesRelatedCategory(
   );
 }
 
-function scoreDigestSkillCategory(
-  primaryTokens: string[],
-  slugTokens: string[],
-  category: (typeof SERVER_SKILL_CATEGORIES)[number],
-) {
-  return category.keywords.reduce((score, keyword) => {
-    const primaryScore = primaryTokens.some((token) => relatedTokenMatchesKeyword(token, keyword))
-      ? 2
-      : 0;
-    const slugScore = slugTokens.some((token) => relatedTokenMatchesKeyword(token, keyword))
-      ? 1
-      : 0;
-    return score + primaryScore + slugScore;
-  }, 0);
-}
-
-function inferDigestSkillCategorySlug(
-  digest: Pick<Doc<"skillSearchDigest">, "slug" | "displayName" | "summary" | "capabilityTags">,
-): ServerSkillCategorySlug {
-  const primaryTokens = tokenize(
-    [digest.displayName, digest.summary ?? "", ...(digest.capabilityTags ?? [])].join(" "),
-  );
-  const slugTokens = stripGeneratedRelatedSlugPrefixTokens(tokenize(digest.slug));
-  let bestSlug: ServerSkillCategorySlug = "other";
-  let bestScore = 0;
-
-  for (const category of SERVER_SKILL_CATEGORIES) {
-    const score = scoreDigestSkillCategory(primaryTokens, slugTokens, category);
-    if (score > bestScore) {
-      bestSlug = category.slug;
-      bestScore = score;
-    }
-  }
-
-  return bestSlug;
-}
-
 function digestPassesPublicListFilters(
-  digest: Doc<"skillSearchDigest">,
+  digest: Pick<
+    Doc<"skillSearchDigest">,
+    "slug" | "displayName" | "summary" | "categories" | "topics"
+  >,
   opts: {
-    capabilityTag?: string;
     categorySlug: ServerSkillCategorySlug | null;
+    topic?: string;
     categoryKeywords: string[];
     excludeCategoryKeywords: string[];
   },
 ) {
-  if (opts.capabilityTag && !(digest.capabilityTags ?? []).includes(opts.capabilityTag)) {
+  if (opts.categorySlug && !resolveStoredSkillCategories(digest).includes(opts.categorySlug)) {
     return false;
   }
-  if (opts.categorySlug && inferDigestSkillCategorySlug(digest) !== opts.categorySlug) {
+  if (opts.topic && !getCatalogTopicSlugs(digest.topics).includes(opts.topic)) {
     return false;
   }
   if (
+    !opts.categorySlug &&
     opts.categoryKeywords.length > 0 &&
     !digestMatchesRelatedCategory(digest, opts.categoryKeywords)
   ) {
     return false;
   }
   if (
+    !opts.categorySlug &&
     opts.excludeCategoryKeywords.length > 0 &&
     digestMatchesRelatedCategory(digest, opts.excludeCategoryKeywords)
   ) {
     return false;
   }
   return true;
+}
+
+async function listSkillTopicFilteredPage(
+  ctx: QueryCtx,
+  opts: {
+    cursor?: string;
+    dir: "asc" | "desc";
+    numItems: number;
+    sort: PublicListSort;
+    topic: string;
+    categorySlug: ServerSkillCategorySlug | null;
+    categoryKeywords: string[];
+    excludeCategoryKeywords: string[];
+    nonSuspiciousOnly: boolean;
+    excludeCurated?: boolean;
+  },
+): Promise<PublicSkillListPage> {
+  const eqPrefix: IndexKey = opts.nonSuspiciousOnly
+    ? [undefined, false, opts.topic]
+    : [undefined, opts.topic];
+  const getTopicIndexName = (sort: PublicListSort) =>
+    opts.nonSuspiciousOnly ? NONSUSPICIOUS_TOPIC_SORT_INDEXES[sort] : TOPIC_SORT_INDEXES[sort];
+  const decodeTopicCursor = (sort: PublicListSort) =>
+    decodePublicListCursor({
+      cursor: opts.cursor,
+      indexName: getTopicIndexName(sort),
+      maxIndexKeyLength: eqPrefix.length + (sort === "updated" ? 1 : 2),
+      eqPrefix,
+      allowLegacyArray: false,
+    });
+  const recommendedCursor = opts.sort === "recommended" ? decodeTopicCursor("recommended") : null;
+  const sort = opts.sort;
+  const indexName = getTopicIndexName(sort);
+  const decodedCursor = opts.sort === "recommended" ? recommendedCursor : decodeTopicCursor(sort);
+  const items: PublicSkillEntry[] = [];
+  let scanCursor = decodedCursor ?? eqPrefix;
+  let scanInclusive = !decodedCursor;
+  let hasMore = false;
+  let nextCursor: string | null = null;
+  let remainingRows = Math.max(
+    opts.numItems,
+    Math.min(MAX_FILTERED_PUBLIC_LIST_SCAN_ROWS, opts.numItems * 12),
+  );
+
+  for (let pageCount = 0; pageCount < MAX_FILTERED_PUBLIC_LIST_SCAN_PAGES; pageCount += 1) {
+    if (remainingRows <= 0) break;
+    const batchSize = Math.min(remainingRows, Math.max(opts.numItems * 3, opts.numItems));
+    const result = await getPage(ctx, {
+      table: "skillTopicSearchDigest",
+      startIndexKey: scanCursor,
+      startInclusive: scanInclusive,
+      endIndexKey: eqPrefix,
+      endInclusive: true,
+      absoluteMaxRows: batchSize,
+      order: opts.dir,
+      index: indexName,
+      schema,
+    });
+    remainingRows -= batchSize;
+    if (result.indexKeys.length === 0) {
+      hasMore = false;
+      nextCursor = null;
+      break;
+    }
+
+    for (let index = 0; index < result.page.length; index += 1) {
+      const topicDigest = result.page[index];
+      const cursor = result.indexKeys[index];
+      const digest = await ctx.db
+        .query("skillSearchDigest")
+        .withIndex("by_skill", (q) => q.eq("skillId", topicDigest.skillId))
+        .unique();
+      if (
+        digest &&
+        (!opts.excludeCurated || !isCuratedSkillDigest(digest)) &&
+        digestPassesPublicListFilters(digest, opts)
+      ) {
+        const item = await buildPublicSkillEntryFromDigest(ctx, digest);
+        if (item) items.push(item);
+      }
+      if (items.length >= opts.numItems) {
+        hasMore = result.hasMore || index < result.page.length - 1;
+        nextCursor = hasMore ? encodeIndexKey(indexName, cursor) : null;
+        return { page: items, hasMore, nextCursor };
+      }
+    }
+
+    if (!result.hasMore) {
+      hasMore = false;
+      nextCursor = null;
+      break;
+    }
+    scanCursor = result.indexKeys[result.indexKeys.length - 1];
+    scanInclusive = false;
+    hasMore = true;
+    nextCursor = encodeIndexKey(indexName, scanCursor);
+  }
+
+  return { page: items, hasMore, nextCursor };
 }
 
 export const listRelatedByCategory = query({
@@ -5098,8 +5206,11 @@ export const listRelatedByCategory = query({
       if (digest.skillId === args.skillId) continue;
       const hydratable = digestToHydratableSkill(digest);
       if (isSkillSuspicious(hydratable)) continue;
-      if (categorySlug && inferDigestSkillCategorySlug(digest) !== categorySlug) continue;
-      if (!digestMatchesRelatedCategory(digest, keywords)) continue;
+      const hasExplicitCategoryMatch = Boolean(
+        categorySlug && digest.categories?.includes(categorySlug),
+      );
+      if (categorySlug && !resolveStoredSkillCategories(digest).includes(categorySlug)) continue;
+      if (!hasExplicitCategoryMatch && !digestMatchesRelatedCategory(digest, keywords)) continue;
       const item = await buildPublicSkillEntryFromDigest(ctx, digest);
       if (!item) continue;
       items.push(item);
@@ -5114,19 +5225,62 @@ export const listPublicTrendingPage = query({
   args: {
     limit: v.optional(v.number()),
     nonSuspiciousOnly: v.optional(v.boolean()),
+    categorySlug: v.optional(v.string()),
+    topic: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const limit = clampInt(args.limit ?? 25, 1, MAX_PUBLIC_LIST_LIMIT);
+    const normalizedCategorySlug = args.categorySlug?.trim().toLowerCase();
+    const categorySlug =
+      args.categorySlug === undefined
+        ? undefined
+        : normalizedCategorySlug && isSkillCategorySlug(normalizedCategorySlug)
+          ? normalizedCategorySlug
+          : null;
+    if (args.categorySlug !== undefined && categorySlug === null) {
+      return { items: [], nextCursor: null };
+    }
+    const topic = args.topic === undefined ? undefined : normalizeCatalogTopic(args.topic);
+    if (args.topic !== undefined && !topic) return { items: [], nextCursor: null };
     const kind = args.nonSuspiciousOnly
       ? TRENDING_NON_SUSPICIOUS_LEADERBOARD_KIND
       : TRENDING_LEADERBOARD_KIND;
-    const leaderboard = await ctx.db
+    let leaderboard = await ctx.db
       .query("skillLeaderboards")
       .withIndex("by_kind", (q) => q.eq("kind", kind))
       .order("desc")
       .first();
 
-    if (!leaderboard) return { items: [], nextCursor: null };
+    // Older deployments may have the general snapshot but not the
+    // non-suspicious snapshot yet. Keep trending populated during rollout.
+    if (!leaderboard && args.nonSuspiciousOnly) {
+      leaderboard = await ctx.db
+        .query("skillLeaderboards")
+        .withIndex("by_kind", (q) => q.eq("kind", TRENDING_LEADERBOARD_KIND))
+        .order("desc")
+        .first();
+    }
+
+    if (!leaderboard) {
+      // The first leaderboard snapshot may not exist yet after deployment.
+      // Use a bounded recent catalog warm-up instead of rendering an empty page.
+      const fallbackDigests = await ctx.db
+        .query("skillSearchDigest")
+        .withIndex("by_active_updated", (q) => q.eq("softDeletedAt", undefined))
+        .order("desc")
+        .take(Math.min(Math.max(limit * 8, limit), 200));
+      const fallbackItems: PublicSkillEntry[] = [];
+      for (const digest of fallbackDigests) {
+        if (args.nonSuspiciousOnly && digest.isSuspicious) continue;
+        if (categorySlug && !resolveStoredSkillCategories(digest).includes(categorySlug)) continue;
+        if (topic && !getCatalogTopicSlugs(digest.topics).includes(topic)) continue;
+        const item = await buildPublicSkillEntryFromDigest(ctx, digest);
+        if (!item) continue;
+        fallbackItems.push(item);
+        if (fallbackItems.length >= limit) break;
+      }
+      return { items: fallbackItems, nextCursor: null };
+    }
 
     const items: PublicSkillEntry[] = [];
     for (const entry of leaderboard.items) {
@@ -5136,6 +5290,8 @@ export const listPublicTrendingPage = query({
         .unique();
       if (!digest) continue;
       if (args.nonSuspiciousOnly && digest.isSuspicious) continue;
+      if (categorySlug && !resolveStoredSkillCategories(digest).includes(categorySlug)) continue;
+      if (topic && !getCatalogTopicSlugs(digest.topics).includes(topic)) continue;
       const item = await buildPublicSkillEntryFromDigest(ctx, digest);
       if (!item) continue;
       items.push(item);
@@ -5172,25 +5328,7 @@ export const listAuditPage = query({
           ? {
               version: latestVersion.version,
               createdAt: latestVersion.createdAt,
-              vtAnalysis: latestVersion.vtAnalysis,
               llmAnalysis: latestVersion.llmAnalysis,
-              staticScan: latestVersion.staticScan
-                ? {
-                    status: latestVersion.staticScan.status,
-                    reasonCodes: latestVersion.staticScan.reasonCodes,
-                    findings: (latestVersion.staticScan.findings ?? []).map((finding) => ({
-                      code: finding.code,
-                      severity: finding.severity,
-                      file: finding.file,
-                      line: finding.line,
-                      message: finding.message,
-                      evidence: "",
-                    })),
-                    summary: latestVersion.staticScan.summary,
-                    engineVersion: latestVersion.staticScan.engineVersion,
-                    checkedAt: latestVersion.staticScan.checkedAt,
-                  }
-                : null,
             }
           : null,
       });
@@ -5207,11 +5345,17 @@ async function buildPublicSkillEntryFromDigest(
   digest: Doc<"skillSearchDigest">,
 ): Promise<PublicSkillEntry | null> {
   const hydratable = digestToHydratableSkill(digest);
+  if (shouldExcludeSkillFromPublicBrowse(hydratable)) return null;
   const publicSkill = toPublicSkill(hydratable);
   if (!publicSkill) return null;
-  const ownerInfo = digestToOwnerInfo(digest);
+  const ownerInfo = await addOfficialStatusToOwnerInfo(
+    ctx,
+    digestToOwnerInfo(digest),
+    digest.ownerPublisherId,
+  );
   if (!ownerInfo?.owner) return null;
   const latestVersion = await resolveDigestLatestVersionForSkill(ctx, digest);
+  if (isHostedSkillPendingPublicReview(hydratable) && !latestVersion) return null;
   return {
     skill: publicSkill,
     latestVersion,
@@ -5220,61 +5364,118 @@ async function buildPublicSkillEntryFromDigest(
   };
 }
 
+async function addOfficialStatusToOwnerInfo(
+  ctx: Pick<QueryCtx, "db">,
+  ownerInfo: { ownerHandle: string | null; owner: PublicPublisher | null } | null,
+  publisherId?: Id<"publishers">,
+) {
+  if (!ctx?.db || !ownerInfo?.owner || !publisherId) return ownerInfo;
+  const publisher = await getOfficialSkillOwner(ctx, publisherId);
+  return publisher
+    ? {
+        ...ownerInfo,
+        owner: {
+          ...ownerInfo.owner,
+          kind: publisher.kind,
+          linkedUserId: publisher.linkedUserId,
+          official: true,
+        },
+      }
+    : ownerInfo;
+}
+
 async function loadPublicLatestVersionForDigest(
   ctx: Pick<QueryCtx, "db">,
-  digest: Pick<Doc<"skillSearchDigest">, "skillId" | "latestVersionId" | "latestVersionSkillId">,
+  digest: Pick<
+    Doc<"skillSearchDigest">,
+    | "skillId"
+    | "latestVersionId"
+    | "latestVersionSkillId"
+    | "publicVersion"
+    | "moderationReason"
+    | "moderationFlags"
+    | "stats"
+    | "installKind"
+  >,
 ) {
+  if (digest.publicVersion?.status === "unavailable") return null;
+  if (digest.publicVersion?.status === "available") {
+    const version = await ctx.db.get(digest.publicVersion.versionId);
+    return isPublicSkillVersionAvailableForSkill(version, digest.skillId) ? version : null;
+  }
   if (!digest.latestVersionId) return null;
   if (digest.latestVersionSkillId !== undefined && digest.latestVersionSkillId !== digest.skillId) {
     return null;
   }
-  const version = await ctx.db.get(digest.latestVersionId);
-  return isPublicSkillVersionAvailableForSkill(version, digest.skillId) ? version : null;
-}
 
-function toDigestLatestVersionForSkill(digest: Doc<"skillSearchDigest">) {
-  if (!digest.latestVersionSummary || !digest.latestVersionId) {
-    return null;
+  const needsApprovedSnapshot =
+    isHostedSkillPendingPublicReview(digest) && hostedSkillMayHavePriorApprovedVersion(digest);
+
+  if (!needsApprovedSnapshot) {
+    const version = await ctx.db.get(digest.latestVersionId);
+    return isPublicSkillVersionAvailableForSkill(version, digest.skillId) ? version : null;
   }
-  if (digest.latestVersionSkillId !== digest.skillId) {
-    return null;
-  }
-  return toPublicSkillListVersionFromSummary(
-    digest.latestVersionSummary,
-    digest.latestVersionId,
-    digest.skillId,
-  );
+
+  const skill = await ctx.db.get(digest.skillId);
+  if (!skill) return null;
+  const version = await resolvePublicBrowseVersionForSkill(ctx, skill);
+  return version && isPublicSkillVersionAvailableForSkill(version, digest.skillId) ? version : null;
 }
 
 async function resolveDigestLatestVersionForSkill(
   ctx: Pick<QueryCtx, "db">,
   digest: Doc<"skillSearchDigest">,
 ) {
-  if (!digest.latestVersionSummary || !digest.latestVersionId) {
-    return null;
+  if (digest.publicVersion?.status === "unavailable") return null;
+  const publicVersionId =
+    digest.publicVersion?.status === "available" ? digest.publicVersion.versionId : undefined;
+  const needsApprovedSnapshot =
+    isHostedSkillPendingPublicReview(digest) && hostedSkillMayHavePriorApprovedVersion(digest);
+
+  if (
+    (!needsApprovedSnapshot || publicVersionId === digest.latestVersionId) &&
+    digest.latestVersionSummary &&
+    digest.latestVersionId &&
+    (!publicVersionId || publicVersionId === digest.latestVersionId) &&
+    (digest.latestVersionSkillId === undefined || digest.latestVersionSkillId === digest.skillId)
+  ) {
+    return toPublicSkillListVersionFromSummary(
+      digest.latestVersionSummary,
+      digest.latestVersionId,
+      digest.skillId,
+    );
   }
-  if (digest.latestVersionSkillId === undefined) {
-    const latestVersion = await loadPublicLatestVersionForDigest(ctx, digest);
-    return latestVersion
-      ? toPublicSkillListVersionFromSummary(
-          digest.latestVersionSummary,
-          digest.latestVersionId,
-          digest.skillId,
-        )
-      : null;
+
+  const version = await loadPublicLatestVersionForDigest(ctx, digest);
+  if (!version) return null;
+
+  if (
+    digest.latestVersionSummary &&
+    digest.latestVersionId === version._id &&
+    (digest.latestVersionSkillId === undefined || digest.latestVersionSkillId === digest.skillId)
+  ) {
+    return toPublicSkillListVersionFromSummary(
+      digest.latestVersionSummary,
+      version._id,
+      digest.skillId,
+    );
   }
-  return toDigestLatestVersionForSkill(digest);
+
+  return toPublicSkillListVersion(version);
 }
 
 async function buildPublicSkillApiListEntryFromDigest(
   ctx: Pick<QueryCtx, "db">,
   digest: Doc<"skillSearchDigest">,
 ) {
-  const publicSkill = toPublicSkill(digestToHydratableSkill(digest));
+  const hydratable = digestToHydratableSkill(digest);
+  if (shouldExcludeSkillFromPublicBrowse(hydratable)) return null;
+  const publicSkill = toPublicSkill(hydratable);
   if (!publicSkill) return null;
   const ownerInfo = digestToOwnerInfo(digest);
-  if (!ownerInfo?.owner) return null;
+  if (!ownerInfo?.owner || !ownerInfo.ownerHandle) return null;
   const latestVersion = await resolveDigestLatestVersionForSkill(ctx, digest);
+  if (isHostedSkillPendingPublicReview(hydratable) && !latestVersion) return null;
 
   return {
     skill: {
@@ -5282,12 +5483,15 @@ async function buildPublicSkillApiListEntryFromDigest(
       slug: publicSkill.slug,
       displayName: publicSkill.displayName,
       summary: publicSkill.summary,
+      categories: resolveStoredSkillCategories(digest),
+      topics: publicSkill.topics,
       tags: publicSkill.tags,
       stats: publicSkill.stats,
       createdAt: publicSkill.createdAt,
       updatedAt: publicSkill.updatedAt,
       latestVersionId: publicSkill.latestVersionId,
     },
+    ownerHandle: ownerInfo.ownerHandle,
     latestVersion,
   };
 }
@@ -5296,65 +5500,65 @@ export const listPublicApiPageV1 = query({
   args: {
     cursor: v.optional(v.string()),
     numItems: v.optional(v.number()),
-    sort: v.optional(
-      v.union(
-        v.literal("default"),
-        v.literal("recommended"),
-        v.literal("newest"),
-        v.literal("updated"),
-        v.literal("downloads"),
-        v.literal("installs"),
-        v.literal("stars"),
-        v.literal("name"),
-      ),
-    ),
+    prefix: v.optional(v.string()),
+    sort: publicListSortValidator,
     dir: v.optional(v.union(v.literal("asc"), v.literal("desc"))),
     nonSuspiciousOnly: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
+    const normalizedPrefix = normalizeSkillSlug(args.prefix);
     const requestedSort = normalizePublicListSort(args.sort);
     const dir = resolvePublicListDir(requestedSort, args.dir);
     const numItems = clampInt(args.numItems ?? 25, 1, MAX_PUBLIC_LIST_LIMIT);
     const eqPrefix: IndexKey = args.nonSuspiciousOnly ? [undefined, false] : [undefined];
-    const recommendedIndexName = args.nonSuspiciousOnly
-      ? NONSUSPICIOUS_SORT_INDEXES.recommended
-      : SORT_INDEXES.recommended;
-    const updatedIndexName = args.nonSuspiciousOnly
-      ? NONSUSPICIOUS_SORT_INDEXES.updated
-      : SORT_INDEXES.updated;
-    const recommendedCursor = getPublicListCursorKey({
+    if (normalizedPrefix) {
+      const indexName = args.nonSuspiciousOnly
+        ? "by_nonsuspicious_normalized_slug"
+        : "by_active_normalized_slug";
+      const decodedCursor = decodePublicListCursor({
+        cursor: decodePublicApiPrefixCursor(args.cursor, normalizedPrefix),
+        indexName,
+        // Count declared index fields only; the decoder adds getPage's two tie-breakers.
+        maxIndexKeyLength: args.nonSuspiciousOnly ? 3 : 2,
+        eqPrefix,
+        allowLegacyArray: false,
+      });
+      const normalizedSlugIndex = eqPrefix.length;
+      const cursorSlug = decodedCursor?.[normalizedSlugIndex];
+      const prefixCursor =
+        typeof cursorSlug === "string" && cursorSlug.startsWith(normalizedPrefix)
+          ? decodedCursor
+          : null;
+      const result = await getPage(ctx, {
+        table: "skillSearchDigest",
+        startIndexKey: prefixCursor ?? [...eqPrefix, normalizedPrefix],
+        startInclusive: !prefixCursor,
+        endIndexKey: [...eqPrefix, `${normalizedPrefix}\uffff`],
+        endInclusive: false,
+        absoluteMaxRows: numItems,
+        order: "asc",
+        index: indexName,
+        schema,
+      });
+      const items = [];
+      for (const digest of result.page) {
+        const item = await buildPublicSkillApiListEntryFromDigest(ctx, digest);
+        if (item) items.push(item);
+      }
+      const nextCursor =
+        result.hasMore && result.indexKeys.length > 0
+          ? encodePublicApiPrefixCursor(
+              normalizedPrefix,
+              indexName,
+              result.indexKeys[result.indexKeys.length - 1],
+            )
+          : null;
+      return { items, nextCursor };
+    }
+    const { indexName, decodedCursor } = await resolvePublicSkillListQuery(ctx, {
       cursor: args.cursor,
-      sort: "recommended",
+      requestedSort,
       nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
-      indexName: recommendedIndexName,
-      eqPrefix,
-    });
-    const updatedCursor = getPublicListCursorKey({
-      cursor: args.cursor,
-      sort: "updated",
-      nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
-      indexName: updatedIndexName,
-      eqPrefix,
-    });
-    const sort =
-      requestedSort === "recommended"
-        ? resolveRecommendedPublicListSort({
-            decodedCursor: recommendedCursor ?? updatedCursor,
-            hasMissingRankStats: await hasMissingRecommendedRankStats(
-              ctx,
-              args.nonSuspiciousOnly ?? false,
-              recommendedCursor ?? updatedCursor,
-            ),
-          })
-        : requestedSort;
-    const indexName = args.nonSuspiciousOnly
-      ? NONSUSPICIOUS_SORT_INDEXES[sort]
-      : SORT_INDEXES[sort];
-    const decodedCursor = getPublicListCursorKey({
-      cursor: args.cursor,
-      sort,
-      nonSuspiciousOnly: args.nonSuspiciousOnly ?? false,
-      indexName,
       eqPrefix,
     });
     const isFirstPage = !decodedCursor;
@@ -5390,12 +5594,13 @@ type PublicSkillCatalogItem = {
   channel: "official" | "community";
   isOfficial: boolean;
   summary: string | null;
+  categories?: string[];
+  topics?: string[];
   ownerHandle: string | null;
   createdAt: number;
   updatedAt: number;
   latestVersion: string | null;
-  capabilityTags: string[];
-  executesCode: false;
+  featuredAt?: number;
   verificationTier: null;
   stats: { downloads: number; installs: number; stars: number; versions: number };
 };
@@ -5405,7 +5610,26 @@ type SkillCatalogCursorState = {
   offset: number;
   pageSize: number | null;
   done: boolean;
+  recommendedFallback?: SkillCatalogRecommendedFallbackSort;
 };
+
+type SkillCatalogRecommendedFallbackSort = "updated" | "downloads";
+
+const SKILL_CATALOG_RECOMMENDED_FALLBACK_SORT = "downloads" as const;
+
+function normalizeSkillCatalogRecommendedFallbackSort(
+  value: unknown,
+): SkillCatalogRecommendedFallbackSort | undefined {
+  if (value === "installs") return "downloads";
+  return value === "updated" || value === SKILL_CATALOG_RECOMMENDED_FALLBACK_SORT
+    ? value
+    : undefined;
+}
+
+function readSkillCatalogCursorField(input: unknown, field: string): unknown {
+  if (input === null || typeof input !== "object") return undefined;
+  return Object.getOwnPropertyDescriptor(input, field)?.value;
+}
 
 function encodeSkillCatalogCursor(state: SkillCatalogCursorState) {
   if (state.done && state.offset === 0) return "";
@@ -5418,26 +5642,45 @@ function decodeSkillCatalogCursor(raw: string | null | undefined): SkillCatalogC
     return { cursor: raw, offset: 0, pageSize: null, done: false };
   }
   try {
-    const parsed = JSON.parse(
-      raw.slice(SKILL_CATALOG_CURSOR_PREFIX.length),
-    ) as Partial<SkillCatalogCursorState>;
+    const parsed: unknown = JSON.parse(raw.slice(SKILL_CATALOG_CURSOR_PREFIX.length));
+    const recommendedFallbackValue = readSkillCatalogCursorField(parsed, "recommendedFallback");
+    const resetLegacyInstallCursorState = recommendedFallbackValue === "installs";
+    const cursorValue = readSkillCatalogCursorField(parsed, "cursor");
+    const offsetValue = readSkillCatalogCursorField(parsed, "offset");
+    const pageSizeValue = readSkillCatalogCursorField(parsed, "pageSize");
+    const doneValue = readSkillCatalogCursorField(parsed, "done");
     return {
-      cursor: typeof parsed.cursor === "string" ? parsed.cursor : null,
-      offset: typeof parsed.offset === "number" && parsed.offset > 0 ? parsed.offset : 0,
-      pageSize: typeof parsed.pageSize === "number" && parsed.pageSize > 0 ? parsed.pageSize : null,
-      done: parsed.done === true,
+      cursor:
+        !resetLegacyInstallCursorState && typeof cursorValue === "string" ? cursorValue : null,
+      offset:
+        !resetLegacyInstallCursorState && typeof offsetValue === "number" && offsetValue > 0
+          ? offsetValue
+          : 0,
+      pageSize:
+        !resetLegacyInstallCursorState && typeof pageSizeValue === "number" && pageSizeValue > 0
+          ? pageSizeValue
+          : null,
+      done: !resetLegacyInstallCursorState && doneValue === true,
+      recommendedFallback: normalizeSkillCatalogRecommendedFallbackSort(recommendedFallbackValue),
     };
   } catch {
     return { cursor: null, offset: 0, pageSize: null, done: false };
   }
 }
 
-function isSkillCatalogOfficial(digest: Doc<"skillSearchDigest">) {
-  return Boolean(digest.badges?.official);
+async function isSkillCatalogOfficial(ctx: Pick<QueryCtx, "db">, digest: Doc<"skillSearchDigest">) {
+  return (
+    isSkillOfficial(digest) ||
+    (await getOfficialSkillOwner(ctx, digest.ownerPublisherId))?.kind === "org"
+  );
+}
+
+function isCuratedSkillDigest(digest: Pick<Doc<"skillSearchDigest">, "badges">) {
+  return Boolean(digest.badges?.official || digest.badges?.highlighted);
 }
 
 function getSkillCatalogChannel(digest: Doc<"skillSearchDigest">): "official" | "community" {
-  return isSkillCatalogOfficial(digest) ? "official" : "community";
+  return isSkillOfficial(digest) ? "official" : "community";
 }
 
 function isVisibleSkillCatalogDigest(digest: Doc<"skillSearchDigest">) {
@@ -5447,52 +5690,61 @@ function isVisibleSkillCatalogDigest(digest: Doc<"skillSearchDigest">) {
   return Boolean(ownerInfo?.owner);
 }
 
-function skillCatalogMatchesFilters(
+async function skillCatalogMatchesFilters(
+  ctx: Pick<QueryCtx, "db">,
   digest: Doc<"skillSearchDigest">,
   args: {
     channel?: "official" | "community" | "private";
     isOfficial?: boolean;
     highlightedOnly?: boolean;
-    executesCode?: boolean;
-    capabilityTag?: string;
+    topic?: string;
   },
 ) {
   if (!isVisibleSkillCatalogDigest(digest)) return false;
+  if (shouldExcludeSkillFromPublicBrowse(digestToHydratableSkill(digest))) return false;
   if (args.channel === "private") return false;
-  if (args.executesCode === true) return false;
-  const isOfficial = isSkillCatalogOfficial(digest);
   const channel = getSkillCatalogChannel(digest);
-  if (typeof args.isOfficial === "boolean" && isOfficial !== args.isOfficial) return false;
+  if (
+    typeof args.isOfficial === "boolean" &&
+    (await isSkillCatalogOfficial(ctx, digest)) !== args.isOfficial
+  )
+    return false;
   if (args.highlightedOnly && !isSkillHighlighted(digest)) return false;
   if (args.channel && channel !== args.channel) return false;
-  if (args.capabilityTag && !(digest.capabilityTags ?? []).includes(args.capabilityTag))
-    return false;
+  if (args.topic && !getCatalogTopicSlugs(digest.topics).includes(args.topic)) return false;
   return true;
 }
 
 async function toPublicSkillCatalogItem(
   ctx: Pick<QueryCtx, "db">,
   digest: Doc<"skillSearchDigest">,
-): Promise<PublicSkillCatalogItem> {
+): Promise<PublicSkillCatalogItem | null> {
+  const hydratable = digestToHydratableSkill(digest);
   const ownerInfo = digestToOwnerInfo(digest);
   const latestVersion = await resolveDigestLatestVersionForSkill(ctx, digest);
+  if (isHostedSkillPendingPublicReview(hydratable) && !latestVersion) return null;
   return {
     name: digest.slug,
     displayName: digest.displayName,
     family: "skill",
     runtimeId: null,
     channel: getSkillCatalogChannel(digest),
-    isOfficial: isSkillCatalogOfficial(digest),
+    isOfficial: await isSkillCatalogOfficial(ctx, digest),
     summary: digest.summary ?? null,
+    categories: digest.categories,
+    topics: digest.topics,
     ownerHandle: ownerInfo?.ownerHandle ?? null,
     createdAt: digest.createdAt,
     updatedAt: digest.updatedAt,
     latestVersion: latestVersion?.version ?? null,
-    capabilityTags: digest.capabilityTags ?? [],
-    executesCode: false,
+    ...(digest.badges?.highlighted?.at === undefined
+      ? {}
+      : { featuredAt: digest.badges.highlighted.at }),
     verificationTier: null,
     stats: {
-      downloads: readDigestRankStat(digest, "downloads"),
+      // CLAW-561 changes presentation only. Download indexes and ranking remain
+      // native-only until a separately accepted indexed combined metric exists.
+      downloads: readPublicDownloads(digest),
       installs: readDigestRankStat(digest, "installsAllTime"),
       stars: readDigestRankStat(digest, "stars"),
       versions: digest.stats.versions,
@@ -5500,85 +5752,155 @@ async function toPublicSkillCatalogItem(
   };
 }
 
-const EXPLORATORY_SKILL_CATALOG_SEARCH_MIN_TOKEN_LENGTH = 3;
+async function collectSkillPackageCatalogPage<TRow>(
+  ctx: QueryCtx,
+  args: {
+    channel?: "official" | "community" | "private";
+    isOfficial?: boolean;
+    highlightedOnly?: boolean;
+    topic?: string;
+    sort?: "updated" | "downloads" | "recommended" | "installs";
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  source: {
+    loadPage: (
+      paginationOpts: { cursor: string | null; numItems: number },
+      sort: typeof args.sort,
+    ) => Promise<PaginationResult<TRow>>;
+    loadDigest: (
+      row: TRow,
+    ) => Doc<"skillSearchDigest"> | null | Promise<Doc<"skillSearchDigest"> | null>;
+  },
+) {
+  const targetCount = args.paginationOpts.numItems;
+  const collected: PublicSkillCatalogItem[] = [];
+  const decodedCursor = decodeSkillCatalogCursor(args.paginationOpts.cursor);
+  let cursor = decodedCursor.cursor;
+  let offset = decodedCursor.offset;
+  let pageSize = decodedCursor.pageSize;
+  let done = decodedCursor.done;
+  let loops = 0;
+  let remainingScanBudget = MAX_SKILL_CATALOG_SCAN_DOCUMENTS;
+  const recommendedFallback = decodedCursor.recommendedFallback;
+  const catalogSort = recommendedFallback ?? args.sort;
 
-type SkillCatalogSearchMatch = {
-  rankTier: number;
-  score: number;
-};
+  while (
+    (offset > 0 || !done) &&
+    collected.length < targetCount &&
+    loops < MAX_SKILL_CATALOG_SCAN_PAGES &&
+    remainingScanBudget > 0
+  ) {
+    loops += 1;
+    const effectivePageSize = Math.min(
+      remainingScanBudget,
+      250,
+      offset > 0 && pageSize
+        ? Math.max(pageSize, offset + 1)
+        : Math.max(targetCount * 3, targetCount),
+    );
+    if (effectivePageSize <= 0) break;
+    remainingScanBudget -= effectivePageSize;
+    const pageCursor = cursor;
+    const page = await source.loadPage(
+      { cursor: pageCursor, numItems: effectivePageSize },
+      catalogSort,
+    );
+
+    for (let index = offset; index < page.page.length; index += 1) {
+      // Resolve lazily so filling a result page does not read the remaining topic rows.
+      const digest = await source.loadDigest(page.page[index]);
+      if (!digest || !(await skillCatalogMatchesFilters(ctx, digest, args))) continue;
+      const item = await toPublicSkillCatalogItem(ctx, digest);
+      if (!item) continue;
+      collected.push(item);
+      if (collected.length >= targetCount) {
+        const nextOffset = index + 1;
+        if (nextOffset < page.page.length) {
+          cursor = pageCursor;
+          offset = nextOffset;
+          pageSize = effectivePageSize;
+          done = page.isDone;
+        } else {
+          cursor = page.continueCursor;
+          offset = 0;
+          pageSize = effectivePageSize;
+          done = page.isDone;
+        }
+        return {
+          page: collected,
+          isDone: done && offset === 0,
+          continueCursor: encodeSkillCatalogCursor({
+            cursor,
+            offset,
+            pageSize,
+            done,
+            recommendedFallback,
+          }),
+        };
+      }
+    }
+
+    done = page.isDone;
+    cursor = page.continueCursor;
+    offset = 0;
+    pageSize = effectivePageSize;
+  }
+
+  return {
+    page: collected,
+    isDone: done,
+    continueCursor: encodeSkillCatalogCursor({
+      cursor,
+      offset,
+      pageSize,
+      done,
+      recommendedFallback,
+    }),
+  };
+}
 
 function skillCatalogSearchMatch(
   digest: Doc<"skillSearchDigest">,
   queryText: string,
 ): SkillCatalogSearchMatch | null {
-  const needle = queryText.toLowerCase();
-  const queryTokens = tokenize(queryText);
-  if (queryTokens.length === 0) return null;
-  const slug = digest.slug.toLowerCase();
-  const display = digest.displayName.toLowerCase();
-  const slugTokens = tokenize(slug);
-  const displayTokens = tokenize(display);
-  let score = 0;
-  let rankTier = Number.POSITIVE_INFINITY;
+  return matchCatalogText(
+    {
+      name: digest.slug,
+      displayName: digest.displayName,
+      categories: digest.categories,
+      topics: digest.topics,
+      summary: digest.summary,
+    },
+    queryText,
+  );
+}
 
-  const setMatch = (tier: number, boost: number) => {
-    score += boost;
-    rankTier = Math.min(rankTier, tier);
+// Skills have no verification tiers, so curated status + adoption are the
+// only trust signals feeding the shared squat gate.
+function skillTrustSignals(
+  pkg: Pick<PublicSkillCatalogItem, "channel" | "featuredAt" | "stats">,
+): SearchTrustSignals {
+  return {
+    isOfficial: pkg.channel === "official",
+    featured: typeof pkg.featuredAt === "number",
+    downloads: pkg.stats.downloads,
+    installs: pkg.stats.installs,
   };
-
-  if (slug === needle) setMatch(0, 200);
-  else if (slug.startsWith(needle)) setMatch(1, 120);
-  else if (slug.includes(needle)) setMatch(1, 80);
-
-  if (display === needle) setMatch(0, 150);
-  else if (display.startsWith(needle)) setMatch(1, 70);
-  else if (display.includes(needle)) setMatch(1, 40);
-
-  if (matchesAllTokens(queryTokens, [...slugTokens, ...displayTokens], (a, b) => a === b)) {
-    setMatch(1, 65);
-  } else if (
-    matchesAllTokens(queryTokens, [...slugTokens, ...displayTokens], (a, b) => a.startsWith(b))
-  ) {
-    setMatch(1, 35);
-  }
-
-  if (
-    matchesExploratoryTokenPrefixes(
-      queryTokens,
-      digest.capabilityTags ?? [],
-      EXPLORATORY_SKILL_CATALOG_SEARCH_MIN_TOKEN_LENGTH,
-    )
-  ) {
-    setMatch(2, 12);
-  }
-  if (
-    matchesExploratoryTokenPrefixes(
-      queryTokens,
-      [digest.summary],
-      EXPLORATORY_SKILL_CATALOG_SEARCH_MIN_TOKEN_LENGTH,
-    )
-  ) {
-    setMatch(3, 20);
-  }
-  if (!Number.isFinite(rankTier)) return null;
-  return { rankTier, score };
 }
 
 function compareSkillCatalogSearchMatches<
   T extends SkillCatalogSearchMatch & {
-    package: Pick<PublicSkillCatalogItem, "isOfficial" | "updatedAt">;
+    package: Pick<PublicSkillCatalogItem, "channel" | "featuredAt" | "updatedAt" | "stats">;
   },
 >(a: T, b: T) {
   return (
-    a.rankTier - b.rankTier ||
-    b.score - a.score ||
-    Number(b.package.isOfficial) - Number(a.package.isOfficial) ||
+    compareRankedSearchKeys(
+      rankedSearchKey(a, skillTrustSignals(a.package)),
+      rankedSearchKey(b, skillTrustSignals(b.package)),
+    ) ||
+    Number(b.package.channel === "official") - Number(a.package.channel === "official") ||
     b.package.updatedAt - a.package.updatedAt
   );
-}
-
-function isKnownSkillCapabilityTag(tag: string | undefined) {
-  return typeof tag === "string" && SKILL_CAPABILITY_TAG_SET.has(tag);
 }
 
 export const listPackageCatalogPage = query({
@@ -5588,92 +5910,112 @@ export const listPackageCatalogPage = query({
     ),
     isOfficial: v.optional(v.boolean()),
     highlightedOnly: v.optional(v.boolean()),
-    executesCode: v.optional(v.boolean()),
-    capabilityTag: v.optional(v.string()),
-    sort: v.optional(v.union(v.literal("updated"), v.literal("downloads"))),
+    topic: v.optional(v.string()),
+    sort: v.optional(
+      v.union(
+        v.literal("updated"),
+        v.literal("downloads"),
+        v.literal("installs"),
+        v.literal("recommended"),
+      ),
+    ),
     paginationOpts: paginationOptsValidator,
   },
   handler: async (ctx, args) => {
-    if (args.capabilityTag && !isKnownSkillCapabilityTag(args.capabilityTag)) {
-      return { page: [], isDone: true, continueCursor: "" };
-    }
-    if (args.channel === "private" || args.executesCode === true) {
+    if (args.channel === "private") {
       return { page: [], isDone: true, continueCursor: "" };
     }
 
-    const targetCount = args.paginationOpts.numItems;
-    const collected: PublicSkillCatalogItem[] = [];
-    const decodedCursor = decodeSkillCatalogCursor(args.paginationOpts.cursor);
-    let cursor = decodedCursor.cursor;
-    let offset = decodedCursor.offset;
-    let pageSize = decodedCursor.pageSize;
-    let done = decodedCursor.done;
-    let loops = 0;
-    let remainingScanBudget = MAX_SKILL_CATALOG_SCAN_DOCUMENTS;
-
-    while (
-      (offset > 0 || !done) &&
-      collected.length < targetCount &&
-      loops < MAX_SKILL_CATALOG_SCAN_PAGES &&
-      remainingScanBudget > 0
-    ) {
-      loops += 1;
-      const effectivePageSize = Math.min(
-        remainingScanBudget,
-        250,
-        offset > 0 && pageSize
-          ? Math.max(pageSize, offset + 1)
-          : Math.max(targetCount * 3, targetCount),
-      );
-      if (effectivePageSize <= 0) break;
-      remainingScanBudget -= effectivePageSize;
-      const pageCursor = cursor;
-      const indexName =
-        args.sort === "downloads" ? "by_active_stats_downloads" : "by_active_updated";
-      const page = await paginator(ctx.db, schema)
-        .query("skillSearchDigest")
-        .withIndex(indexName, (q) => q.eq("softDeletedAt", undefined))
-        .order("desc")
-        .paginate({ cursor: pageCursor, numItems: effectivePageSize });
-
-      for (let index = offset; index < page.page.length; index += 1) {
-        const digest = page.page[index];
-        if (!skillCatalogMatchesFilters(digest, args)) continue;
-        collected.push(await toPublicSkillCatalogItem(ctx, digest));
-        if (collected.length >= targetCount) {
-          const nextOffset = index + 1;
-          if (nextOffset < page.page.length) {
-            cursor = pageCursor;
-            offset = nextOffset;
-            pageSize = effectivePageSize;
-            done = page.isDone;
-          } else {
-            cursor = page.continueCursor;
-            offset = 0;
-            pageSize = effectivePageSize;
-            done = page.isDone;
-          }
-          return {
-            page: collected,
-            isDone: done && offset === 0,
-            continueCursor: encodeSkillCatalogCursor({ cursor, offset, pageSize, done }),
-          };
-        }
+    const topic = args.topic ? normalizeCatalogTopic(args.topic) : undefined;
+    if (args.topic !== undefined && !topic) {
+      return { page: [], isDone: true, continueCursor: "" };
+    }
+    if (args.highlightedOnly) {
+      const skills = await loadHighlightedSkills(ctx, MAX_LIST_TAKE);
+      const page: PublicSkillCatalogItem[] = [];
+      for (const skill of skills) {
+        const digest = await ctx.db
+          .query("skillSearchDigest")
+          .withIndex("by_skill", (q) => q.eq("skillId", skill._id))
+          .unique();
+        if (!digest || !(await skillCatalogMatchesFilters(ctx, digest, { ...args, topic })))
+          continue;
+        const item = await toPublicSkillCatalogItem(ctx, digest);
+        if (item) page.push(item);
       }
-
-      done = page.isDone;
-      cursor = page.continueCursor;
-      offset = 0;
-      pageSize = effectivePageSize;
+      const { offset } = decodeSkillCatalogCursor(args.paginationOpts.cursor);
+      const end = offset + args.paginationOpts.numItems;
+      const isDone = end >= page.length;
+      return {
+        page: page.slice(offset, end),
+        isDone,
+        continueCursor: encodeSkillCatalogCursor({
+          cursor: null,
+          offset: isDone ? 0 : end,
+          pageSize: null,
+          done: isDone,
+        }),
+      };
     }
-
-    return {
-      page: collected,
-      isDone: done,
-      continueCursor: encodeSkillCatalogCursor({ cursor, offset, pageSize, done }),
-    };
+    if (topic) {
+      return await collectSkillPackageCatalogPage(
+        ctx,
+        { ...args, topic },
+        {
+          loadPage: async (paginationOpts, catalogSort) => {
+            const indexName =
+              catalogSort === "downloads"
+                ? "by_active_topic_downloads"
+                : catalogSort === "installs"
+                  ? "by_active_topic_installs"
+                  : catalogSort === "recommended"
+                    ? "by_active_topic_recommended_score"
+                    : "by_active_topic_updated";
+            return await paginator(ctx.db, schema)
+              .query("skillTopicSearchDigest")
+              .withIndex(indexName, (q) => q.eq("softDeletedAt", undefined).eq("topic", topic))
+              .order("desc")
+              .paginate(paginationOpts);
+          },
+          loadDigest: (topicDigest) =>
+            ctx.db
+              .query("skillSearchDigest")
+              .withIndex("by_skill", (q) => q.eq("skillId", topicDigest.skillId))
+              .unique(),
+        },
+      );
+    }
+    return await collectSkillPackageCatalogPage(ctx, args, {
+      loadPage: async (paginationOpts, catalogSort) => {
+        const indexName =
+          catalogSort === "downloads"
+            ? "by_active_stats_downloads"
+            : catalogSort === "installs"
+              ? "by_active_stats_installs_all_time"
+              : catalogSort === "recommended"
+                ? "by_active_recommended_score"
+                : "by_active_updated";
+        return await paginator(ctx.db, schema)
+          .query("skillSearchDigest")
+          .withIndex(indexName, (q) => q.eq("softDeletedAt", undefined))
+          .order("desc")
+          .paginate(paginationOpts);
+      },
+      loadDigest: (digest) => digest,
+    });
   },
 });
+
+export const hasMissingPackageCatalogRecommendationScoresInternal = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    return await hasMissingRecommendedScores(ctx, false, null);
+  },
+});
+
+function skillCatalogPrefixUpperBound(value: string) {
+  return `${value}\uffff`;
+}
 
 type SkillPackageCatalogSearchArgs = {
   query: string;
@@ -5681,19 +6023,56 @@ type SkillPackageCatalogSearchArgs = {
   channel?: "official" | "community" | "private";
   isOfficial?: boolean;
   highlightedOnly?: boolean;
-  executesCode?: boolean;
-  capabilityTag?: string;
+  topic?: string;
 };
 
 async function searchPackageCatalogImpl(ctx: QueryCtx, args: SkillPackageCatalogSearchArgs) {
   const queryText = args.query.trim().toLowerCase();
   if (!queryText) return [];
-  if (args.capabilityTag && !isKnownSkillCapabilityTag(args.capabilityTag)) return [];
-  if (args.channel === "private" || args.executesCode === true) return [];
+  if (args.channel === "private") return [];
 
+  const topic = args.topic ? normalizeCatalogTopic(args.topic) : undefined;
+  if (args.topic !== undefined && !topic) return [];
+  const filters = { ...args, topic };
   const targetCount = Math.max(1, Math.min(args.limit ?? 20, 100));
   const matches: Array<SkillCatalogSearchMatch & { package: PublicSkillCatalogItem }> = [];
   const seen = new Set<string>();
+
+  // Curated rows have their own bounded projection, so recall them before the
+  // result quota can be filled by recent community matches. Eligibility still
+  // comes exclusively from the normal filters and text matcher below.
+  const officialPool = args.isOfficial === true ? await readSmallOfficialSkillPool(ctx) : null;
+  const candidates = Array.isArray(officialPool)
+    ? officialPool
+    : await ctx.db
+        .query("curatedSkillSearchDigest")
+        .withIndex("by_active_updated", (q) => q.eq("softDeletedAt", undefined))
+        .order("desc")
+        .take(MAX_SKILL_CATALOG_SEARCH_PAGE_SIZE);
+  for (const candidate of candidates) {
+    const digest =
+      "stats" in candidate
+        ? candidate
+        : await ctx.db
+            .query("skillSearchDigest")
+            .withIndex("by_skill", (q) => q.eq("skillId", candidate.skillId))
+            .unique();
+    if (
+      !digest ||
+      (!Array.isArray(officialPool) && !isCuratedSkillDigest(digest)) ||
+      !(await skillCatalogMatchesFilters(ctx, digest, filters))
+    )
+      continue;
+    const match = skillCatalogSearchMatch(digest, queryText);
+    if (!match || seen.has(digest.skillId)) continue;
+    const catalogItem = await toPublicSkillCatalogItem(ctx, digest);
+    if (!catalogItem) continue;
+    seen.add(digest.skillId);
+    matches.push({ ...match, package: catalogItem });
+  }
+
+  if (Array.isArray(officialPool))
+    return matches.sort(compareSkillCatalogSearchMatches).slice(0, targetCount);
 
   const exactSkill = await resolveSkillBySlugOrAlias(ctx, queryText);
   if (exactSkill.skill) {
@@ -5701,34 +6080,115 @@ async function searchPackageCatalogImpl(ctx: QueryCtx, args: SkillPackageCatalog
       .query("skillSearchDigest")
       .withIndex("by_skill", (q) => q.eq("skillId", exactSkill.skill!._id))
       .unique();
-    if (exactDigest && skillCatalogMatchesFilters(exactDigest, args)) {
+    if (
+      exactDigest &&
+      !seen.has(exactDigest.skillId) &&
+      (await skillCatalogMatchesFilters(ctx, exactDigest, filters))
+    ) {
       const match = skillCatalogSearchMatch(exactDigest, queryText);
       if (match) {
         seen.add(exactDigest.skillId);
-        matches.push({
-          ...match,
-          package: await toPublicSkillCatalogItem(ctx, exactDigest),
-        });
+        const catalogItem = await toPublicSkillCatalogItem(ctx, exactDigest);
+        if (catalogItem) {
+          matches.push({
+            ...match,
+            package: catalogItem,
+          });
+        }
       }
     }
   }
 
-  if (matches.length < targetCount) {
-    const pageSize = Math.min(MAX_SKILL_CATALOG_SEARCH_PAGE_SIZE, Math.max(targetCount * 5, 50));
-    const page = await ctx.db
-      .query("skillSearchDigest")
-      .withIndex("by_active_updated", (q) => q.eq("softDeletedAt", undefined))
-      .order("desc")
-      .paginate({ cursor: null, numItems: pageSize });
+  // Demoted exact hits never satisfy the collection quota: the fallback scans
+  // must still gather the adopted lexical alternatives they are ranked against
+  // (top-1 queries would otherwise return a slug squat unchallenged).
+  const authoritativeMatchCount = () =>
+    matches.filter((entry) => !isDemotedExactMatch(entry, skillTrustSignals(entry.package))).length;
 
-    for (const digest of page.page) {
-      if (!skillCatalogMatchesFilters(digest, args)) continue;
+  if (!topic && authoritativeMatchCount() < targetCount) {
+    const directTopic = normalizeCatalogTopic(queryText);
+    if (directTopic) {
+      const exactTopicDigests = await ctx.db
+        .query("skillTopicSearchDigest")
+        .withIndex("by_active_topic_updated", (q) =>
+          q.eq("softDeletedAt", undefined).eq("topic", directTopic),
+        )
+        .order("desc")
+        .take(MAX_DIRECT_SKILL_CATALOG_SEARCH_CANDIDATES);
+      const prefixTopicDigests =
+        exactTopicDigests.length < MAX_DIRECT_SKILL_CATALOG_SEARCH_CANDIDATES
+          ? await ctx.db
+              .query("skillTopicSearchDigest")
+              .withIndex("by_active_topic_updated", (q) =>
+                q
+                  .eq("softDeletedAt", undefined)
+                  .gte("topic", directTopic)
+                  .lt("topic", skillCatalogPrefixUpperBound(directTopic)),
+              )
+              .order("desc")
+              .take(MAX_DIRECT_SKILL_CATALOG_SEARCH_CANDIDATES - exactTopicDigests.length)
+          : [];
+      const topicDigests = [...exactTopicDigests, ...prefixTopicDigests].filter(
+        (digest, index, all) =>
+          all.findIndex((candidate) => candidate.skillId === digest.skillId) === index,
+      );
+      for (const topicDigest of topicDigests) {
+        const digest = await ctx.db
+          .query("skillSearchDigest")
+          .withIndex("by_skill", (q) => q.eq("skillId", topicDigest.skillId))
+          .unique();
+        if (!digest || !(await skillCatalogMatchesFilters(ctx, digest, filters))) continue;
+        const match = skillCatalogSearchMatch(digest, queryText);
+        if (!match || seen.has(digest.skillId)) continue;
+        seen.add(digest.skillId);
+        const catalogItem = await toPublicSkillCatalogItem(ctx, digest);
+        if (!catalogItem) continue;
+        matches.push({
+          ...match,
+          package: catalogItem,
+        });
+        if (authoritativeMatchCount() >= targetCount) break;
+      }
+    }
+  }
+
+  if (authoritativeMatchCount() < targetCount) {
+    const pageSize = Math.min(MAX_SKILL_CATALOG_SEARCH_PAGE_SIZE, Math.max(targetCount * 5, 50));
+    const candidateDigests: Doc<"skillSearchDigest">[] = [];
+    if (topic) {
+      const page = await ctx.db
+        .query("skillTopicSearchDigest")
+        .withIndex("by_active_topic_updated", (q) =>
+          q.eq("softDeletedAt", undefined).eq("topic", topic),
+        )
+        .order("desc")
+        .paginate({ cursor: null, numItems: pageSize });
+      for (const topicDigest of page.page) {
+        const digest = await ctx.db
+          .query("skillSearchDigest")
+          .withIndex("by_skill", (q) => q.eq("skillId", topicDigest.skillId))
+          .unique();
+        if (digest) candidateDigests.push(digest);
+      }
+    } else {
+      const page = await ctx.db
+        .query("skillSearchDigest")
+        .withIndex("by_active_updated", (q) => q.eq("softDeletedAt", undefined))
+        .order("desc")
+        .paginate({ cursor: null, numItems: pageSize });
+      candidateDigests.push(...page.page);
+    }
+
+    for (const digest of candidateDigests) {
+      if (!(await skillCatalogMatchesFilters(ctx, digest, filters))) continue;
       const match = skillCatalogSearchMatch(digest, queryText);
       if (!match || seen.has(digest.skillId)) continue;
       seen.add(digest.skillId);
+      const catalogItem = await toPublicSkillCatalogItem(ctx, digest);
+      if (!catalogItem) continue;
       matches.push({
         ...match,
-        package: await toPublicSkillCatalogItem(ctx, digest),
+        package: catalogItem,
       });
     }
   }
@@ -5754,8 +6214,7 @@ export const searchPackageCatalogPublic = query({
     ),
     isOfficial: v.optional(v.boolean()),
     highlightedOnly: v.optional(v.boolean()),
-    executesCode: v.optional(v.boolean()),
-    capabilityTag: v.optional(v.string()),
+    topic: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     return (await searchPackageCatalogImpl(ctx, args)).map(toPublicSkillCatalogSearchEntry);
@@ -5771,11 +6230,13 @@ export const searchPackageCatalogForHttpInternal = internalQuery({
     ),
     isOfficial: v.optional(v.boolean()),
     highlightedOnly: v.optional(v.boolean()),
-    executesCode: v.optional(v.boolean()),
-    capabilityTag: v.optional(v.string()),
+    topic: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    return await searchPackageCatalogImpl(ctx, args);
+    return (await searchPackageCatalogImpl(ctx, args)).map((entry) => ({
+      ...entry,
+      rankingOfficial: entry.package.channel === "official",
+    }));
   },
 });
 
@@ -5792,76 +6253,126 @@ function resolvePublicListDir(sort: SortKeyInput, dir: "asc" | "desc" | undefine
   return dir ?? (normalizedSort === "name" ? "asc" : "desc");
 }
 
-function resolveRecommendedPublicListSort({
-  decodedCursor,
-  hasMissingRankStats,
-}: {
-  decodedCursor: readonly unknown[] | null;
-  hasMissingRankStats: boolean;
-}): SortKey {
-  if (decodedCursor) {
-    return decodedCursor.length <= 5 ? "updated" : "recommended";
-  }
-  return hasMissingRankStats ? "updated" : "recommended";
+function getRecommendedRankIndexName(nonSuspiciousOnly: boolean) {
+  return nonSuspiciousOnly
+    ? RECOMMENDED_RANK_INDEXES.nonSuspicious
+    : RECOMMENDED_RANK_INDEXES.active;
 }
 
-async function hasMissingRecommendedRankStats(
+function getRecommendedRankCursorKey({
+  cursor,
+  nonSuspiciousOnly,
+  eqPrefix,
+}: {
+  cursor?: string;
+  nonSuspiciousOnly: boolean;
+  eqPrefix: IndexKey;
+}) {
+  const rankKey = nonSuspiciousOnly ? "nonSuspicious" : "active";
+  return decodePublicListCursor({
+    cursor,
+    indexName: RECOMMENDED_RANK_INDEXES[rankKey],
+    maxIndexKeyLength: RECOMMENDED_RANK_INDEX_FIELD_COUNTS[rankKey],
+    eqPrefix,
+  });
+}
+
+function resolveRecommendedPublicListQuery({
+  scoreIndexName,
+  rankIndexName,
+  updatedIndexName,
+  scoreCursor,
+  rankCursor,
+  updatedCursor,
+  hasMissingScores,
+}: {
+  scoreIndexName: SkillSearchDigestSortIndexName;
+  rankIndexName: SkillSearchDigestSortIndexName;
+  updatedIndexName: SkillSearchDigestSortIndexName;
+  scoreCursor: IndexKey | null;
+  rankCursor: IndexKey | null;
+  updatedCursor: IndexKey | null;
+  hasMissingScores: boolean;
+}): { sort: SortKey; indexName: SkillSearchDigestSortIndexName; decodedCursor: IndexKey | null } {
+  if (scoreCursor) {
+    return { sort: "recommended", indexName: scoreIndexName, decodedCursor: scoreCursor };
+  }
+  if (rankCursor) {
+    return { sort: "recommended", indexName: rankIndexName, decodedCursor: rankCursor };
+  }
+  if (updatedCursor) {
+    return { sort: "updated", indexName: updatedIndexName, decodedCursor: updatedCursor };
+  }
+  if (hasMissingScores) {
+    return { sort: "recommended", indexName: rankIndexName, decodedCursor: null };
+  }
+  return { sort: "recommended", indexName: scoreIndexName, decodedCursor: null };
+}
+
+async function hasMissingRecommendedScores(
   ctx: Pick<QueryCtx, "db">,
   nonSuspiciousOnly: boolean,
   decodedCursor: IndexKey | null,
 ) {
   if (decodedCursor) return false;
   if (nonSuspiciousOnly) {
-    const [missingStars, missingInstalls, missingDownloads] = await Promise.all([
-      ctx.db
-        .query("skillSearchDigest")
-        .withIndex("by_nonsuspicious_stars", (q) =>
-          q.eq("softDeletedAt", undefined).eq("isSuspicious", false).eq("statsStars", undefined),
-        )
-        .first(),
-      ctx.db
-        .query("skillSearchDigest")
-        .withIndex("by_nonsuspicious_installs", (q) =>
-          q
-            .eq("softDeletedAt", undefined)
-            .eq("isSuspicious", false)
-            .eq("statsInstallsAllTime", undefined),
-        )
-        .first(),
-      ctx.db
-        .query("skillSearchDigest")
-        .withIndex("by_nonsuspicious_downloads", (q) =>
-          q
-            .eq("softDeletedAt", undefined)
-            .eq("isSuspicious", false)
-            .eq("statsDownloads", undefined),
-        )
-        .first(),
-    ]);
-    return Boolean(missingStars || missingInstalls || missingDownloads);
+    const missingScore = await ctx.db
+      .query("skillSearchDigest")
+      .withIndex("by_nonsuspicious_recommended_score", (q) =>
+        q
+          .eq("softDeletedAt", undefined)
+          .eq("isSuspicious", false)
+          .eq("recommendedScore", undefined),
+      )
+      .first();
+    if (missingScore) return true;
+
+    const missingVersion = await ctx.db
+      .query("skillSearchDigest")
+      .withIndex("by_nonsuspicious_recommended_score_version", (q) =>
+        q
+          .eq("softDeletedAt", undefined)
+          .eq("isSuspicious", false)
+          .eq("recommendedScoreVersion", undefined),
+      )
+      .first();
+    if (missingVersion) return true;
+
+    const staleVersion = await ctx.db
+      .query("skillSearchDigest")
+      .withIndex("by_nonsuspicious_recommended_score_version", (q) =>
+        q
+          .eq("softDeletedAt", undefined)
+          .eq("isSuspicious", false)
+          .lt("recommendedScoreVersion", RECOMMENDATION_SCORE_VERSION),
+      )
+      .first();
+    return Boolean(staleVersion);
   }
 
-  const [missingStars, missingInstalls, missingDownloads] = await Promise.all([
-    ctx.db
-      .query("skillSearchDigest")
-      .withIndex("by_active_stats_stars", (q) =>
-        q.eq("softDeletedAt", undefined).eq("statsStars", undefined),
-      )
-      .first(),
-    ctx.db
-      .query("skillSearchDigest")
-      .withIndex("by_active_stats_installs_all_time", (q) =>
-        q.eq("softDeletedAt", undefined).eq("statsInstallsAllTime", undefined),
-      )
-      .first(),
-    ctx.db
-      .query("skillSearchDigest")
-      .withIndex("by_active_stats_downloads", (q) =>
-        q.eq("softDeletedAt", undefined).eq("statsDownloads", undefined),
-      )
-      .first(),
-  ]);
-  return Boolean(missingStars || missingInstalls || missingDownloads);
+  const missingScore = await ctx.db
+    .query("skillSearchDigest")
+    .withIndex("by_active_recommended_score", (q) =>
+      q.eq("softDeletedAt", undefined).eq("recommendedScore", undefined),
+    )
+    .first();
+  if (missingScore) return true;
+
+  const missingVersion = await ctx.db
+    .query("skillSearchDigest")
+    .withIndex("by_active_recommended_score_version", (q) =>
+      q.eq("softDeletedAt", undefined).eq("recommendedScoreVersion", undefined),
+    )
+    .first();
+  if (missingVersion) return true;
+
+  const staleVersion = await ctx.db
+    .query("skillSearchDigest")
+    .withIndex("by_active_recommended_score_version", (q) =>
+      q.eq("softDeletedAt", undefined).lt("recommendedScoreVersion", RECOMMENDATION_SCORE_VERSION),
+    )
+    .first();
+  return Boolean(staleVersion);
 }
 
 function readDigestRankStat(
@@ -5873,15 +6384,303 @@ function readDigestRankStat(
   return digest.statsInstallsAllTime ?? digest.stats.installsAllTime ?? 0;
 }
 
-/** Fetch highlighted skills via the skillBadges index, then sort in JS. */
+type OfficialFirstSkillCategoryPageOptions = {
+  sort: PublicListSort;
+  dir: "asc" | "desc";
+  numItems: number;
+  topic?: string;
+  categorySlug: ServerSkillCategorySlug;
+  categoryKeywords: string[];
+  excludeCategoryKeywords: string[];
+  nonSuspiciousOnly: boolean;
+};
+
+type CuratedSkillPageOptions = Omit<OfficialFirstSkillCategoryPageOptions, "categorySlug"> & {
+  categorySlug: ServerSkillCategorySlug | null;
+  officialOnly?: boolean;
+  highlightedOnly?: boolean;
+  createdAfter?: number;
+};
+
+async function listCuratedSkillPage(
+  ctx: QueryCtx,
+  opts: CuratedSkillPageOptions & { cursor: string | null },
+): Promise<PublicSkillListPage> {
+  const indexName = opts.nonSuspiciousOnly
+    ? NONSUSPICIOUS_CURATED_SORT_INDEXES[opts.sort]
+    : CURATED_SORT_INDEXES[opts.sort];
+  const eqPrefix: IndexKey = opts.nonSuspiciousOnly ? [undefined, false] : [undefined];
+  const decodedCursor = getPublicListCursorKey({
+    cursor: opts.cursor ?? undefined,
+    sort: opts.sort,
+    nonSuspiciousOnly: opts.nonSuspiciousOnly,
+    indexName,
+    eqPrefix,
+    allowLegacyArray: false,
+  });
+  const items: PublicSkillEntry[] = [];
+  const ascendingCreatedAfterCursor: IndexKey | null =
+    opts.sort === "newest" && opts.dir === "asc" && typeof opts.createdAfter === "number"
+      ? [...eqPrefix, opts.createdAfter]
+      : null;
+  let scanCursor = decodedCursor ?? ascendingCreatedAfterCursor ?? eqPrefix;
+  let scanInclusive = !decodedCursor;
+  let hasMore = false;
+  let nextCursor: string | null = null;
+  let remainingRows = Math.max(
+    opts.numItems,
+    Math.min(MAX_FILTERED_PUBLIC_LIST_SCAN_ROWS, opts.numItems * 12),
+  );
+
+  for (let pageCount = 0; pageCount < MAX_FILTERED_PUBLIC_LIST_SCAN_PAGES; pageCount += 1) {
+    if (remainingRows <= 0) break;
+    const batchSize = Math.min(remainingRows, Math.max(opts.numItems * 3, opts.numItems));
+    const result = await getPage(ctx, {
+      table: "curatedSkillSearchDigest",
+      startIndexKey: scanCursor,
+      startInclusive: scanInclusive,
+      endIndexKey: eqPrefix,
+      endInclusive: true,
+      absoluteMaxRows: batchSize,
+      order: opts.dir,
+      index: indexName,
+      schema,
+    });
+    remainingRows -= batchSize;
+    if (result.indexKeys.length === 0) {
+      hasMore = false;
+      nextCursor = null;
+      break;
+    }
+
+    for (let index = 0; index < result.page.length; index += 1) {
+      const curatedDigest = result.page[index];
+      const cursor = result.indexKeys[index];
+      if (
+        opts.sort === "newest" &&
+        opts.dir === "desc" &&
+        typeof opts.createdAfter === "number" &&
+        curatedDigest.createdAt < opts.createdAfter
+      ) {
+        return { page: items, hasMore: false, nextCursor: null };
+      }
+      if (
+        (typeof opts.createdAfter !== "number" || curatedDigest.createdAt >= opts.createdAfter) &&
+        digestPassesPublicListFilters(curatedDigest, opts)
+      ) {
+        // The compact projection contains official and highlighted rows but omits badge kind,
+        // so hydrate before applying officialOnly and appending a result.
+        const digest = await ctx.db
+          .query("skillSearchDigest")
+          .withIndex("by_skill", (q) => q.eq("skillId", curatedDigest.skillId))
+          .unique();
+        if (
+          digest &&
+          isCuratedSkillDigest(digest) &&
+          (!opts.highlightedOnly || isSkillHighlighted(digest)) &&
+          (!opts.officialOnly || (await isSkillCatalogOfficial(ctx, digest))) &&
+          (typeof opts.createdAfter !== "number" || digest.createdAt >= opts.createdAfter) &&
+          (!opts.nonSuspiciousOnly || !digest.isSuspicious) &&
+          digestPassesPublicListFilters(digest, opts)
+        ) {
+          const item = await buildPublicSkillEntryFromDigest(ctx, digest);
+          if (item) items.push(item);
+        }
+      }
+      if (items.length >= opts.numItems) {
+        const nextDigest = result.page[index + 1];
+        if (
+          opts.sort === "newest" &&
+          opts.dir === "desc" &&
+          typeof opts.createdAfter === "number" &&
+          nextDigest &&
+          nextDigest.createdAt < opts.createdAfter
+        ) {
+          return { page: items, hasMore: false, nextCursor: null };
+        }
+        hasMore = result.hasMore || index < result.page.length - 1;
+        nextCursor = hasMore ? encodeIndexKey(indexName, cursor) : null;
+        return { page: items, hasMore, nextCursor };
+      }
+    }
+
+    if (!result.hasMore) {
+      hasMore = false;
+      nextCursor = null;
+      break;
+    }
+    scanCursor = result.indexKeys[result.indexKeys.length - 1];
+    scanInclusive = false;
+    hasMore = true;
+    nextCursor = encodeIndexKey(indexName, scanCursor);
+  }
+
+  return { page: items, hasMore, nextCursor };
+}
+
+async function listCommunitySkillCategoryPage(
+  ctx: QueryCtx,
+  opts: OfficialFirstSkillCategoryPageOptions & { cursor: string | null },
+): Promise<PublicSkillListPage> {
+  if (opts.topic) {
+    return await listSkillTopicFilteredPage(ctx, {
+      cursor: opts.cursor ?? undefined,
+      dir: opts.dir,
+      numItems: opts.numItems,
+      sort: opts.sort,
+      topic: opts.topic,
+      categorySlug: opts.categorySlug,
+      categoryKeywords: opts.categoryKeywords,
+      excludeCategoryKeywords: opts.excludeCategoryKeywords,
+      nonSuspiciousOnly: opts.nonSuspiciousOnly,
+      excludeCurated: true,
+    });
+  }
+
+  const indexName = opts.nonSuspiciousOnly
+    ? NONSUSPICIOUS_SORT_INDEXES[opts.sort]
+    : SORT_INDEXES[opts.sort];
+  const eqPrefix: IndexKey = opts.nonSuspiciousOnly ? [undefined, false] : [undefined];
+  const decodedCursor = getPublicListCursorKey({
+    cursor: opts.cursor ?? undefined,
+    sort: opts.sort,
+    nonSuspiciousOnly: opts.nonSuspiciousOnly,
+    indexName,
+    eqPrefix,
+    allowLegacyArray: false,
+  });
+  const items: PublicSkillEntry[] = [];
+  let scanCursor = decodedCursor ?? eqPrefix;
+  let scanInclusive = !decodedCursor;
+  let hasMore = false;
+  let nextCursor: string | null = null;
+  let remainingRows = Math.max(
+    opts.numItems,
+    Math.min(MAX_FILTERED_PUBLIC_LIST_SCAN_ROWS, opts.numItems * 12),
+  );
+
+  for (let pageCount = 0; pageCount < MAX_FILTERED_PUBLIC_LIST_SCAN_PAGES; pageCount += 1) {
+    if (remainingRows <= 0) break;
+    const batchSize = Math.min(remainingRows, Math.max(opts.numItems * 3, opts.numItems));
+    const result = await getPage(ctx, {
+      table: "skillSearchDigest",
+      startIndexKey: scanCursor,
+      startInclusive: scanInclusive,
+      endIndexKey: eqPrefix,
+      endInclusive: true,
+      absoluteMaxRows: batchSize,
+      order: opts.dir,
+      index: indexName,
+      schema,
+    });
+    remainingRows -= batchSize;
+    if (result.indexKeys.length === 0) {
+      hasMore = false;
+      nextCursor = null;
+      break;
+    }
+
+    for (let index = 0; index < result.page.length; index += 1) {
+      const digest = result.page[index];
+      const cursor = result.indexKeys[index];
+      if (!isCuratedSkillDigest(digest) && digestPassesPublicListFilters(digest, opts)) {
+        const item = await buildPublicSkillEntryFromDigest(ctx, digest);
+        if (item) items.push(item);
+      }
+      if (items.length >= opts.numItems) {
+        hasMore = result.hasMore || index < result.page.length - 1;
+        nextCursor = hasMore ? encodeIndexKey(indexName, cursor) : null;
+        return { page: items, hasMore, nextCursor };
+      }
+    }
+
+    if (!result.hasMore) {
+      hasMore = false;
+      nextCursor = null;
+      break;
+    }
+    scanCursor = result.indexKeys[result.indexKeys.length - 1];
+    scanInclusive = false;
+    hasMore = true;
+    nextCursor = encodeIndexKey(indexName, scanCursor);
+  }
+
+  return { page: items, hasMore, nextCursor };
+}
+
+async function listOfficialFirstSkillCategoryPage(
+  ctx: QueryCtx,
+  opts: OfficialFirstSkillCategoryPageOptions & {
+    state: OfficialFirstSkillCategoryCursorState;
+  },
+): Promise<PublicSkillListPage> {
+  const items: PublicSkillEntry[] = [];
+  if (opts.state.phase === "curated") {
+    const curatedPage = await listCuratedSkillPage(ctx, {
+      ...opts,
+      cursor: opts.state.cursor,
+    });
+    items.push(...curatedPage.page);
+    if (curatedPage.hasMore) {
+      return {
+        page: items,
+        hasMore: true,
+        nextCursor: encodeOfficialFirstSkillCategoryCursor({
+          phase: "curated",
+          cursor: curatedPage.nextCursor,
+          sort: opts.sort,
+        }),
+      };
+    }
+    if (items.length >= opts.numItems) {
+      const communityProbe = await listCommunitySkillCategoryPage(ctx, {
+        ...opts,
+        cursor: null,
+        numItems: 1,
+      });
+      const hasCommunityPage = communityProbe.page.length > 0 || communityProbe.hasMore;
+      return {
+        page: items,
+        hasMore: hasCommunityPage,
+        nextCursor: hasCommunityPage
+          ? encodeOfficialFirstSkillCategoryCursor({
+              phase: "community",
+              cursor: communityProbe.page.length > 0 ? null : communityProbe.nextCursor,
+              sort: opts.sort,
+            })
+          : null,
+      };
+    }
+  }
+
+  const communityPage = await listCommunitySkillCategoryPage(ctx, {
+    ...opts,
+    cursor: opts.state.phase === "community" ? opts.state.cursor : null,
+    numItems: opts.numItems - items.length,
+  });
+  items.push(...communityPage.page);
+  return {
+    page: items,
+    hasMore: communityPage.hasMore,
+    nextCursor: communityPage.hasMore
+      ? encodeOfficialFirstSkillCategoryCursor({
+          phase: "community",
+          cursor: communityPage.nextCursor,
+          sort: opts.sort,
+        })
+      : null,
+  };
+}
+
+/** Resolve current highlighted membership newest-featured first. */
 async function fetchHighlightedPage(
   ctx: QueryCtx,
   opts: {
     sort: SortKey;
     dir: "asc" | "desc";
     numItems: number;
-    capabilityTag?: string;
     categorySlug: ServerSkillCategorySlug | null;
+    topic?: string;
     categoryKeywords: string[];
     excludeCategoryKeywords: string[];
     nonSuspiciousOnly: boolean;
@@ -5903,52 +6702,13 @@ async function fetchHighlightedPage(
       .unique();
     if (!digest || digest.softDeletedAt) continue;
     if (opts.nonSuspiciousOnly && digest.isSuspicious) continue;
-    if (
-      !digestPassesPublicListFilters(digest, {
-        capabilityTag: opts.capabilityTag,
-        categorySlug: opts.categorySlug,
-        categoryKeywords: opts.categoryKeywords,
-        excludeCategoryKeywords: opts.excludeCategoryKeywords,
-      })
-    ) {
+    if (!digestPassesPublicListFilters(digest, opts)) {
       continue;
     }
     digests.push(digest);
   }
 
-  // Sort in JS by the requested sort field
-  const multiplier = opts.dir === "asc" ? 1 : -1;
-  digests.sort((a, b) => {
-    switch (opts.sort) {
-      case "downloads":
-        return (
-          (readDigestRankStat(a, "downloads") - readDigestRankStat(b, "downloads")) * multiplier
-        );
-      case "recommended":
-        return (
-          (readDigestRankStat(a, "stars") - readDigestRankStat(b, "stars")) * multiplier ||
-          (readDigestRankStat(a, "installsAllTime") - readDigestRankStat(b, "installsAllTime")) *
-            multiplier ||
-          (readDigestRankStat(a, "downloads") - readDigestRankStat(b, "downloads")) * multiplier ||
-          (a.updatedAt - b.updatedAt) * multiplier
-        );
-      case "stars":
-        return (readDigestRankStat(a, "stars") - readDigestRankStat(b, "stars")) * multiplier;
-      case "installs":
-        return (
-          (readDigestRankStat(a, "installsAllTime") - readDigestRankStat(b, "installsAllTime")) *
-          multiplier
-        );
-      case "updated":
-        return (a.updatedAt - b.updatedAt) * multiplier;
-      case "name":
-        return a.displayName.localeCompare(b.displayName) * multiplier;
-      case "newest":
-      default:
-        return (a.createdAt - b.createdAt) * multiplier;
-    }
-  });
-
+  // Filtering preserves the badge index's newest-featured order before applying the limit.
   const trimmed = digests.slice(0, opts.numItems);
 
   const items: PublicSkillEntry[] = [];
@@ -6013,6 +6773,39 @@ function isStaleCursorError(error: unknown) {
   return patterns.some((p) => msg.includes(p));
 }
 
+async function paginatePublicSkillVersions(
+  ctx: QueryCtx,
+  skillId: Id<"skills">,
+  initialCursor: string | null,
+  limit: number,
+  paginated = true,
+) {
+  if (!(await getPublicSkillMetadataOwner(ctx, await ctx.db.get(skillId)))) {
+    return { items: [] as Doc<"skillVersions">[], nextCursor: null };
+  }
+  // Cursor pages must not skip releases discarded by the slice below.
+  const scanLimit = paginated
+    ? limit
+    : Math.max(
+        limit,
+        Math.min(MAX_FILTERED_PUBLIC_LIST_SCAN_ROWS, limit * MAX_FILTERED_PUBLIC_LIST_SCAN_PAGES),
+      );
+  const runPaginate = (pageCursor: string | null) =>
+    ctx.db
+      .query("skillVersions")
+      .withIndex("by_skill_active_created", (q) =>
+        q.eq("skillId", skillId).eq("softDeletedAt", undefined),
+      )
+      .order("desc")
+      .paginate({ cursor: pageCursor, numItems: scanLimit });
+  const page = await paginateWithStaleCursorRecovery(runPaginate, initialCursor);
+  const items = page.page
+    .filter((version) => isPublicSkillVersionAvailableForSkill(version, skillId))
+    .slice(0, limit);
+
+  return { items, nextCursor: page.isDone ? null : page.continueCursor };
+}
+
 export const countPublicSkills = query({
   args: {},
   handler: async (ctx) => {
@@ -6024,18 +6817,72 @@ export const countPublicSkills = query({
 export const listVersions = query({
   args: { skillId: v.id("skills"), limit: v.optional(v.number()) },
   handler: async (ctx, args) => {
-    const limit = args.limit ?? 20;
+    const limit = clampInt(args.limit ?? 20, 1, MAX_PUBLIC_LIST_LIMIT);
     const authUserId = await getAuthUserId(ctx);
     const actor = authUserId ? await ctx.db.get(authUserId) : null;
     const isStaff = actor?.role === "admin" || actor?.role === "moderator";
-    const versions = await ctx.db
+    if (isStaff) {
+      const versions = await ctx.db
+        .query("skillVersions")
+        .withIndex("by_skill", (q) => q.eq("skillId", args.skillId))
+        .order("desc")
+        .take(limit);
+      return versions.map((version) => toPublicSkillVersion(version)!);
+    }
+    if (actor) {
+      const skill = await ctx.db.get(args.skillId);
+      if (skill && (await canManageSkillOwnerForActor(ctx, actor, skill))) {
+        const versions = await ctx.db
+          .query("skillVersions")
+          .withIndex("by_skill_active_created", (q) =>
+            q.eq("skillId", args.skillId).eq("softDeletedAt", undefined),
+          )
+          .order("desc")
+          .take(limit);
+        return versions.map((version) => toPublicSkillVersion(version)!);
+      }
+    }
+    const publicVersions = await paginatePublicSkillVersions(ctx, args.skillId, null, limit, false);
+    return publicVersions.items.map((version) => toPublicSkillVersion(version)!);
+  },
+});
+
+export const listWithdrawnVersionsForManager = query({
+  args: {
+    skillId: v.id("skills"),
+    paginationOpts: paginationOptsValidator,
+  },
+  handler: async (ctx, args) => {
+    const authUserId = await getAuthUserId(ctx);
+    if (!authUserId) return { page: [], isDone: true, continueCursor: "" };
+    const actor = await ctx.db.get(authUserId);
+    if (!actor || actor.deletedAt || actor.deactivatedAt) {
+      return { page: [], isDone: true, continueCursor: "" };
+    }
+
+    const skill = await ctx.db.get(args.skillId);
+    if (
+      !skill ||
+      skill.softDeletedAt ||
+      (skill.moderationStatus ?? "active") !== "active" ||
+      !(await canManageSkillOwnerForActor(ctx, actor, skill))
+    ) {
+      return { page: [], isDone: true, continueCursor: "" };
+    }
+
+    const result = await ctx.db
       .query("skillVersions")
-      .withIndex("by_skill", (q) => q.eq("skillId", args.skillId))
+      .withIndex("by_skill_owner_deleted_created", (q) =>
+        q.eq("skillId", skill._id).eq("ownerDeletedBy", actor._id),
+      )
       .order("desc")
-      .take(limit);
-    return versions
-      .filter((version) => isStaff || !version.softDeletedAt)
-      .map((version) => toPublicSkillVersion(version)!);
+      .paginate(args.paginationOpts);
+    return {
+      ...result,
+      page: result.page
+        .filter((version) => isSkillVersionRestorableByOwner(version, skill._id, actor._id))
+        .map(toManagerSkillVersion),
+    };
   },
 });
 
@@ -6047,22 +6894,29 @@ export const listVersionsPage = query({
   },
   handler: async (ctx, args) => {
     const limit = clampInt(args.limit ?? 20, 1, MAX_LIST_LIMIT);
-    const { page, isDone, continueCursor } = await ctx.db
-      .query("skillVersions")
-      .withIndex("by_skill", (q) => q.eq("skillId", args.skillId))
-      .order("desc")
-      .paginate({ cursor: args.cursor ?? null, numItems: limit });
-    const items = page
-      .filter((version) => !version.softDeletedAt)
-      .map((version) => toPublicSkillVersion(version)!);
-    return { items, nextCursor: isDone ? null : continueCursor };
+    const page = await paginatePublicSkillVersions(ctx, args.skillId, args.cursor ?? null, limit);
+    return {
+      items: page.items.map((version) => toPublicSkillVersion(version)!),
+      nextCursor: page.nextCursor,
+    };
   },
 });
 
 export const getVersionById = query({
   args: { versionId: v.id("skillVersions") },
-  handler: async (ctx, args) => toPublicSkillVersion(await ctx.db.get(args.versionId)),
+  handler: async (ctx, args) => {
+    const version = await ctx.db.get(args.versionId);
+    if (!version || !isPublicSkillVersionAvailableForSkill(version, version.skillId)) return null;
+    const owner = await getPublicSkillMetadataOwner(ctx, await ctx.db.get(version.skillId));
+    return owner ? toPublicSkillVersion(version) : null;
+  },
 });
+
+// Preserve the existing internal paths while HTTP rechecks use the lightweight module.
+export {
+  getPublicVersionSelectionInternal,
+  getPublicVersionSelectionsInternal,
+} from "./publicSkillVersions";
 
 export const getVersionsByIdsInternal = internalQuery({
   args: { versionIds: v.array(v.id("skillVersions")) },
@@ -6074,10 +6928,12 @@ export const getVersionsByIdsInternal = internalQuery({
   },
 });
 
-export const getVersionByIdInternal = internalQuery({
-  args: { versionId: v.id("skillVersions") },
-  handler: async (ctx, args) => ctx.db.get(args.versionId),
-});
+// Preserve the publishing-module paths while file reads share one implementation.
+export {
+  getSkillByIdInternal,
+  getVersionByIdInternal,
+  listVersionFingerprintsInternal,
+} from "./skillFileReads";
 
 export const getVersionBySkillAndVersionInternal = internalQuery({
   args: { skillId: v.id("skills"), version: v.string() },
@@ -6088,123 +6944,6 @@ export const getVersionBySkillAndVersionInternal = internalQuery({
         q.eq("skillId", args.skillId).eq("version", args.version),
       )
       .unique();
-  },
-});
-
-export const listVersionFingerprintsInternal = internalQuery({
-  args: { skillVersionId: v.id("skillVersions") },
-  handler: async (ctx, args) => {
-    const entries = await ctx.db
-      .query("skillVersionFingerprints")
-      .withIndex("by_version", (q) => q.eq("versionId", args.skillVersionId))
-      .collect();
-    return entries.map((entry) => ({
-      fingerprint: entry.fingerprint,
-      kind: entry.kind,
-      createdAt: entry.createdAt,
-    }));
-  },
-});
-
-export const getSkillByIdInternal = internalQuery({
-  args: { skillId: v.id("skills") },
-  handler: async (ctx, args) => ctx.db.get(args.skillId),
-});
-
-export const getPendingScanSkillsInternal = internalQuery({
-  args: {
-    limit: v.optional(v.number()),
-    skipRecentMinutes: v.optional(v.number()),
-    exhaustive: v.optional(v.boolean()),
-  },
-  handler: async (ctx, args) => {
-    const exhaustive = args.exhaustive ?? false;
-    const limit = exhaustive
-      ? Math.max(1, Math.floor(args.limit ?? 10000))
-      : clampInt(args.limit ?? 10, 1, 100);
-    const skipRecentMinutes = exhaustive ? 0 : (args.skipRecentMinutes ?? 60);
-    const skipThreshold = Date.now() - skipRecentMinutes * 60 * 1000;
-
-    let allSkills: Doc<"skills">[] = [];
-    if (exhaustive) {
-      // Used by manual/backfill tooling where fairness matters more than query cost.
-      allSkills = await ctx.db
-        .query("skills")
-        .withIndex("by_active_updated", (q) => q.eq("softDeletedAt", undefined))
-        .collect();
-    } else {
-      // Mix "most recently updated" with "oldest created" slices so older pending
-      // items don't starve behind high-churn records.
-      const poolSize = Math.min(Math.max(limit * 20, 200), 1000);
-      const [recentSkills, oldestSkills] = await Promise.all([
-        ctx.db
-          .query("skills")
-          .withIndex("by_active_updated", (q) => q.eq("softDeletedAt", undefined))
-          .order("desc")
-          .take(poolSize),
-        ctx.db
-          .query("skills")
-          .withIndex("by_active_created", (q) => q.eq("softDeletedAt", undefined))
-          .order("asc")
-          .take(poolSize),
-      ]);
-
-      const deduped = new Map<Id<"skills">, Doc<"skills">>();
-      for (const skill of [...recentSkills, ...oldestSkills]) {
-        deduped.set(skill._id, skill);
-      }
-      allSkills = [...deduped.values()];
-    }
-
-    const candidates = allSkills.filter((skill) => {
-      const reason = skill.moderationReason;
-      if (skill.moderationStatus === "hidden" && reason === "pending.scan") return true;
-      if (skill.moderationStatus === "hidden" && reason === "quality.low") return true;
-      if (skill.moderationStatus === "active" && reason === "pending.scan") return true;
-      if (skill.moderationStatus === "active" && reason === "scanner.vt.pending") return true;
-      return (
-        reason === "scanner.llm.clean" ||
-        reason === "scanner.llm.suspicious" ||
-        reason === "scanner.llm.malicious"
-      );
-    });
-
-    // Filter out recently checked skills unless caller explicitly disables recency filtering.
-    const skills =
-      skipRecentMinutes <= 0
-        ? candidates
-        : candidates.filter((s) => !s.scanLastCheckedAt || s.scanLastCheckedAt < skipThreshold);
-
-    // Shuffle and take the requested limit (Fisher-Yates)
-    for (let i = skills.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [skills[i], skills[j]] = [skills[j], skills[i]];
-    }
-    const selected = skills.slice(0, limit);
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions"> | null;
-      sha256hash: string | null;
-      checkCount: number;
-    }> = [];
-
-    const FINAL_VT_STATUSES = new Set(["clean", "malicious", "suspicious"]);
-    for (const skill of selected) {
-      const version = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
-      if (!version?.sha256hash) continue;
-      const vtStatus = version.vtAnalysis?.status?.trim().toLowerCase();
-      // Keep retrying unresolved VT results (pending/stale/error), but skip finalized outcomes.
-      if (vtStatus && FINAL_VT_STATUSES.has(vtStatus)) continue;
-      results.push({
-        skillId: skill._id,
-        versionId: version?._id ?? null,
-        sha256hash: version?.sha256hash ?? null,
-        checkCount: skill.scanCheckCount ?? 0,
-      });
-    }
-
-    return results;
   },
 });
 
@@ -6242,387 +6981,6 @@ export const getScanQueueHealthInternal = internalQuery({
       veryStaleCount, // pending > 24 hours
       oldestAgeMinutes: Math.round((now - oldestTimestamp) / 60000),
       healthy: pending.length < 50 && veryStaleCount === 0,
-    };
-  },
-});
-
-/**
- * Get active skills that have a version hash but no vtAnalysis cached.
- * Used to backfill VT results for skills approved before VT integration.
- */
-export const getActiveSkillsMissingVTCacheInternal = internalQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const limit = args.limit ?? 100;
-    const poolSize = limit * 2; // Take more to account for some having vtAnalysis
-
-    // Skills waiting for VT + LLM-evaluated skills that still need VT cache
-    const vtPending = await ctx.db
-      .query("skills")
-      .withIndex("by_moderation", (q) =>
-        q.eq("moderationStatus", "active").eq("moderationReason", "scanner.vt.pending"),
-      )
-      .take(poolSize);
-    const [llmClean, llmSuspicious, llmMalicious] = await Promise.all([
-      ctx.db
-        .query("skills")
-        .withIndex("by_moderation", (q) =>
-          q.eq("moderationStatus", "active").eq("moderationReason", "scanner.llm.clean"),
-        )
-        .take(poolSize),
-      ctx.db
-        .query("skills")
-        .withIndex("by_moderation", (q) =>
-          q.eq("moderationStatus", "active").eq("moderationReason", "scanner.llm.suspicious"),
-        )
-        .take(poolSize),
-      ctx.db
-        .query("skills")
-        .withIndex("by_moderation", (q) =>
-          q.eq("moderationStatus", "active").eq("moderationReason", "scanner.llm.malicious"),
-        )
-        .take(poolSize),
-    ]);
-    const llmEvaluated = [...llmClean, ...llmSuspicious, ...llmMalicious];
-
-    // Dedup across pools
-    const seen = new Set<string>();
-    const allSkills: typeof vtPending = [];
-    for (const skill of [...vtPending, ...llmEvaluated]) {
-      if (!seen.has(skill._id)) {
-        seen.add(skill._id);
-        allSkills.push(skill);
-      }
-    }
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      sha256hash: string;
-      slug: string;
-    }> = [];
-
-    for (const skill of allSkills) {
-      if (results.length >= limit) break;
-      if (!skill.latestVersionId) continue;
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version) continue;
-      // Include if version has hash but no vtAnalysis
-      if (version.sha256hash && !version.vtAnalysis) {
-        results.push({
-          skillId: skill._id,
-          versionId: version._id,
-          sha256hash: version.sha256hash,
-          slug: skill.slug,
-        });
-      }
-    }
-
-    return results;
-  },
-});
-
-/**
- * Get all active skills with VT analysis for daily re-scan.
- */
-export const getAllActiveSkillsForRescanInternal = internalQuery({
-  args: {},
-  handler: async (ctx) => {
-    const activeSkills = await ctx.db
-      .query("skills")
-      .withIndex("by_moderation", (q) => q.eq("moderationStatus", "active"))
-      .collect();
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      sha256hash: string;
-      slug: string;
-    }> = [];
-
-    for (const skill of activeSkills) {
-      if (!skill.latestVersionId) continue;
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version?.sha256hash) continue;
-
-      results.push({
-        skillId: skill._id,
-        versionId: version._id,
-        sha256hash: version.sha256hash,
-        slug: skill.slug,
-      });
-    }
-
-    return results;
-  },
-});
-
-/**
- * Cursor-based batch query for daily rescan. Uses _creationTime for stable pagination.
- * Returns a batch of active skills with sha256hash, plus a cursor and done flag.
- */
-export const getActiveSkillBatchForRescanInternal = internalQuery({
-  args: {
-    cursor: v.optional(v.number()),
-    batchSize: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const batchSize = args.batchSize ?? 100;
-    const cursor = args.cursor ?? 0;
-
-    // Use built-in by_creation_time index for stable cursor-based pagination
-    const candidates = await ctx.db
-      .query("skills")
-      .withIndex("by_creation_time", (q) => q.gt("_creationTime", cursor))
-      .order("asc")
-      .take(batchSize * 3); // Over-fetch to account for filtering
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      sha256hash: string;
-      slug: string;
-      wasFlagged: boolean;
-    }> = [];
-    let nextCursor = cursor;
-
-    for (const skill of candidates) {
-      nextCursor = skill._creationTime;
-      if (results.length >= batchSize) break;
-
-      // Filter out soft-deleted and non-active
-      if (skill.softDeletedAt) continue;
-      if ((skill.moderationStatus ?? "active") !== "active") continue;
-      if (!skill.latestVersionId) continue;
-
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version?.sha256hash) continue;
-
-      results.push({
-        skillId: skill._id,
-        versionId: version._id,
-        sha256hash: version.sha256hash,
-        slug: skill.slug,
-        wasFlagged:
-          (skill.moderationFlags as string[] | undefined)?.includes("flagged.suspicious") ?? false,
-      });
-    }
-
-    // Done when we got fewer candidates than our over-fetch limit
-    const done = candidates.length < batchSize * 3;
-
-    return { skills: results, nextCursor, done };
-  },
-});
-
-/**
- * Get active skills whose latest version has no llmAnalysis.
- * Used for LLM evaluation backfill. Same cursor pattern as getActiveSkillBatchForRescanInternal.
- */
-export const getActiveSkillBatchForLlmBackfillInternal = internalQuery({
-  args: {
-    cursor: v.optional(v.number()),
-    batchSize: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const batchSize = clampInt(args.batchSize ?? 10, 1, 50);
-    const cursor = args.cursor ?? 0;
-
-    // Use built-in by_creation_time index for stable cursor-based pagination
-    const candidates = await ctx.db
-      .query("skills")
-      .withIndex("by_creation_time", (q) => q.gt("_creationTime", cursor))
-      .order("asc")
-      .take(batchSize * 3);
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-    }> = [];
-    let nextCursor = cursor;
-
-    for (const skill of candidates) {
-      nextCursor = skill._creationTime;
-      if (results.length >= batchSize) break;
-
-      if (skill.softDeletedAt) continue;
-      if ((skill.moderationStatus ?? "active") !== "active") continue;
-      if (!skill.latestVersionId) continue;
-
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version) continue;
-      // Re-evaluate all skills (full file content reading upgrade)
-      // if (version.llmAnalysis && version.llmAnalysis.status !== 'error') continue
-
-      results.push({
-        skillId: skill._id,
-        versionId: version._id,
-        slug: skill.slug,
-      });
-    }
-
-    const done = candidates.length < batchSize * 3;
-
-    return { skills: results, nextCursor, done };
-  },
-});
-
-const suspiciousSkillLlmRescanBucketValidator = v.union(
-  v.literal("all"),
-  v.literal("llm-only"),
-  v.literal("vt-only"),
-  v.literal("both"),
-);
-
-function skillHasReasonCode(
-  skill: Pick<Doc<"skills">, "moderationReason" | "moderationReasonCodes">,
-  code: string,
-) {
-  return (skill.moderationReasonCodes ?? []).includes(code);
-}
-
-function skillHasScannerSuspiciousReason(
-  skill: Pick<Doc<"skills">, "moderationReason" | "moderationReasonCodes">,
-  scanner: "llm" | "vt",
-) {
-  return (
-    skillHasReasonCode(skill, `suspicious.${scanner}_suspicious`) ||
-    skill.moderationReason === `scanner.${scanner}.suspicious`
-  );
-}
-
-/**
- * Targeted LLM rescan batches for suspicious latest skill versions.
- * Uses the suspicious index, then filters bucket membership in-page.
- */
-export const getSuspiciousSkillBatchForLlmRescanInternal = internalQuery({
-  args: {
-    bucket: suspiciousSkillLlmRescanBucketValidator,
-    cursor: v.optional(v.union(v.string(), v.null())),
-    batchSize: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const batchSize = clampInt(args.batchSize ?? 100, 1, 200);
-    const { page, continueCursor, isDone } = await ctx.db
-      .query("skills")
-      .withIndex("by_nonsuspicious_updated", (q) =>
-        q.eq("softDeletedAt", undefined).eq("isSuspicious", true),
-      )
-      .order("asc")
-      .paginate({ cursor: args.cursor ?? null, numItems: batchSize });
-
-    const skills: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-      reasonCodes: string[];
-    }> = [];
-
-    for (const skill of page) {
-      if (!skill.latestVersionId) continue;
-      if (skill.moderationVerdict === "malicious") continue;
-      if ((skill.moderationReasonCodes ?? []).some((code) => code.startsWith("malicious."))) {
-        continue;
-      }
-      if ((skill.moderationFlags ?? []).includes("blocked.malware")) continue;
-
-      const hasLlmSuspicious = skillHasScannerSuspiciousReason(skill, "llm");
-      const hasVtSuspicious = skillHasScannerSuspiciousReason(skill, "vt");
-      const matches =
-        args.bucket === "all" ||
-        (args.bucket === "llm-only" && hasLlmSuspicious && !hasVtSuspicious) ||
-        (args.bucket === "vt-only" && hasVtSuspicious && !hasLlmSuspicious) ||
-        (args.bucket === "both" && hasLlmSuspicious && hasVtSuspicious);
-      if (!matches) continue;
-
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version) continue;
-      skills.push({
-        skillId: skill._id,
-        versionId: version._id,
-        slug: skill.slug,
-        reasonCodes: skill.moderationReasonCodes ?? [],
-      });
-    }
-
-    return {
-      skills,
-      examined: page.length,
-      continueCursor,
-      isDone,
-    };
-  },
-});
-
-export const getSuspiciousSkillCountPageInternal = internalQuery({
-  args: {
-    cursor: v.optional(v.union(v.string(), v.null())),
-    batchSize: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const batchSize = clampInt(args.batchSize ?? 200, 1, 200);
-    const { page, continueCursor, isDone } = await ctx.db
-      .query("skills")
-      .withIndex("by_nonsuspicious_updated", (q) =>
-        q.eq("softDeletedAt", undefined).eq("isSuspicious", true),
-      )
-      .order("asc")
-      .paginate({ cursor: args.cursor ?? null, numItems: batchSize });
-
-    let malicious = 0;
-    let blocked = 0;
-    let noLatestVersion = 0;
-    let rescanable = 0;
-    let llmOnly = 0;
-    let vtOnly = 0;
-    let both = 0;
-    let noScannerReason = 0;
-
-    for (const skill of page) {
-      const hasMaliciousCode =
-        skill.moderationVerdict === "malicious" ||
-        (skill.moderationReasonCodes ?? []).some((code) => code.startsWith("malicious."));
-      if (hasMaliciousCode) {
-        malicious++;
-        continue;
-      }
-      if ((skill.moderationFlags ?? []).includes("blocked.malware")) {
-        blocked++;
-        continue;
-      }
-      if (!skill.latestVersionId) {
-        noLatestVersion++;
-        continue;
-      }
-
-      rescanable++;
-      const hasLlmSuspicious = skillHasScannerSuspiciousReason(skill, "llm");
-      const hasVtSuspicious = skillHasScannerSuspiciousReason(skill, "vt");
-      if (hasLlmSuspicious && hasVtSuspicious) {
-        both++;
-      } else if (hasLlmSuspicious) {
-        llmOnly++;
-      } else if (hasVtSuspicious) {
-        vtOnly++;
-      } else {
-        noScannerReason++;
-      }
-    }
-
-    return {
-      examined: page.length,
-      suspicious: page.length,
-      malicious,
-      blocked,
-      noLatestVersion,
-      rescanable,
-      llmOnly,
-      vtOnly,
-      both,
-      noScannerReason,
-      continueCursor,
-      isDone,
     };
   },
 });
@@ -6704,321 +7062,6 @@ export const hideObviousJunkSuspiciousSkillsInternal = internalMutation({
 });
 
 /**
- * Get active latest skill versions whose static scan is missing or uses an older engine version.
- * Used to backfill new static rules onto already-published skills.
- */
-export const getActiveSkillBatchForStaticScanBackfillInternal = internalQuery({
-  args: {
-    cursor: v.optional(v.number()),
-    batchSize: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const batchSize = args.batchSize ?? 25;
-    const cursor = args.cursor ?? 0;
-
-    const candidates = await ctx.db
-      .query("skills")
-      .withIndex("by_creation_time", (q) => q.gt("_creationTime", cursor))
-      .order("asc")
-      .take(batchSize * 4);
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-    }> = [];
-    let nextCursor = cursor;
-
-    for (const skill of candidates) {
-      nextCursor = skill._creationTime;
-      if (results.length >= batchSize) break;
-
-      if (skill.softDeletedAt) continue;
-      if ((skill.moderationStatus ?? "active") !== "active") continue;
-      if (!skill.latestVersionId) continue;
-
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version) continue;
-      if (version.staticScan?.engineVersion === MODERATION_ENGINE_VERSION) continue;
-
-      results.push({
-        skillId: skill._id,
-        versionId: version._id,
-        slug: skill.slug,
-      });
-    }
-
-    const done = candidates.length < batchSize * 4;
-    return { skills: results, nextCursor, done };
-  },
-});
-
-/**
- * Get skills with stale moderationReason that have vtAnalysis cached.
- * Used to sync moderationReason with cached VT results.
- */
-export const getSkillsWithStaleModerationReasonInternal = internalQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const limit = args.limit ?? 100;
-
-    // Over-fetch from each bucket since some will be filtered out (no vtAnalysis).
-    const poolSize = limit * 2;
-    // Find skills with pending-like moderationReason using indexed queries
-    const [vtPending, pendingScan] = await Promise.all([
-      ctx.db
-        .query("skills")
-        .withIndex("by_moderation", (q) =>
-          q.eq("moderationStatus", "active").eq("moderationReason", "scanner.vt.pending"),
-        )
-        .take(poolSize),
-      ctx.db
-        .query("skills")
-        .withIndex("by_moderation", (q) =>
-          q.eq("moderationStatus", "active").eq("moderationReason", "pending.scan"),
-        )
-        .take(poolSize),
-    ]);
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-      currentReason: string;
-      vtStatus: string | null;
-      sha256hash: string | null;
-    }> = [];
-
-    for (const skill of [...vtPending, ...pendingScan]) {
-      if (results.length >= limit) break;
-      if (!skill.moderationReason) continue;
-      if (!skill.latestVersionId) continue;
-
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version?.vtAnalysis?.status) continue; // Skip if no vtAnalysis
-
-      results.push({
-        skillId: skill._id,
-        versionId: version._id,
-        slug: skill.slug,
-        currentReason: skill.moderationReason,
-        vtStatus: version.vtAnalysis.status,
-        sha256hash: version.sha256hash ?? null,
-      });
-    }
-
-    return results;
-  },
-});
-
-/**
- * Get skill versions with pending VT cache rows that need reanalysis.
- */
-export const getPendingVTSkillsInternal = internalQuery({
-  args: { limit: v.optional(v.number()), cursor: v.optional(v.union(v.string(), v.null())) },
-  handler: async (ctx, args) => {
-    const limit = args.limit ?? 100;
-
-    const { page, continueCursor, isDone } = await ctx.db
-      .query("skillVersions")
-      .withIndex("by_active_vt_status_created", (q) =>
-        q.eq("softDeletedAt", undefined).eq("vtAnalysis.status", "pending"),
-      )
-      .paginate({ cursor: args.cursor ?? null, numItems: limit });
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-      sha256hash: string;
-      isLatest: boolean;
-    }> = [];
-
-    for (const version of page) {
-      if (!version.sha256hash) continue;
-      const skill = await ctx.db.get(version.skillId);
-      if (!skill || skill.softDeletedAt) continue;
-
-      results.push({
-        skillId: skill._id,
-        versionId: version._id,
-        slug: skill.slug,
-        sha256hash: version.sha256hash,
-        isLatest: skill.latestVersionId === version._id,
-      });
-    }
-
-    return { skills: results, cursor: continueCursor, done: isDone };
-  },
-});
-
-export const updateSkillVersionStaticScanInternal = internalMutation({
-  args: {
-    skillId: v.id("skills"),
-    versionId: v.id("skillVersions"),
-    staticScan: v.object({
-      status: v.union(v.literal("clean"), v.literal("suspicious"), v.literal("malicious")),
-      reasonCodes: v.array(v.string()),
-      findings: v.array(
-        v.object({
-          code: v.string(),
-          severity: v.union(v.literal("info"), v.literal("warn"), v.literal("critical")),
-          file: v.string(),
-          line: v.number(),
-          message: v.string(),
-          evidence: v.string(),
-        }),
-      ),
-      summary: v.string(),
-      engineVersion: v.string(),
-      checkedAt: v.number(),
-    }),
-  },
-  handler: async (ctx, args) => {
-    const version = await ctx.db.get(args.versionId);
-    if (!version || version.skillId !== args.skillId)
-      return { ok: true as const, skipped: "missing" as const };
-
-    await ctx.db.patch(version._id, {
-      staticScan: args.staticScan,
-    });
-    await ctx.scheduler?.runAfter(0, internal.skillCards.enqueueForVersionInternal, {
-      versionId: version._id,
-      source: "scan",
-    });
-
-    return { ok: true as const, status: args.staticScan.status };
-  },
-});
-
-export const updateVersionDepRegistryAnalysisInternal = internalMutation({
-  args: {
-    versionId: v.id("skillVersions"),
-    depRegistryAnalysis: depRegistryAnalysisValidator,
-  },
-  handler: async (ctx, args) => {
-    const version = await ctx.db.get(args.versionId);
-    if (!version) return { ok: true as const, skipped: "missing" as const };
-
-    const staticScan = mergeDepRegistryFinding({
-      staticScan: version.staticScan,
-      analysis: args.depRegistryAnalysis,
-      statusFromCodes: verdictFromCodes,
-      summarizeCodes: summarizeReasonCodes,
-    });
-    const versionPatch = {
-      depRegistryAnalysis: args.depRegistryAnalysis,
-      depRegistryScanStatus: args.depRegistryAnalysis.status,
-      staticScan,
-    };
-
-    await ctx.db.patch(version._id, versionPatch);
-    await ctx.scheduler?.runAfter(0, internal.skillCards.enqueueForVersionInternal, {
-      versionId: version._id,
-      source: "scan",
-    });
-    return { ok: true as const, status: args.depRegistryAnalysis.status };
-  },
-});
-
-export const scanSkillVersionStaticallyInternal: ReturnType<typeof internalAction> = internalAction(
-  {
-    args: {
-      skillId: v.id("skills"),
-      versionId: v.id("skillVersions"),
-    },
-    handler: async (ctx, args) => {
-      const [skill, version] = await Promise.all([
-        ctx.runQuery(internal.skills.getSkillByIdInternal, { skillId: args.skillId }),
-        ctx.runQuery(internal.skills.getVersionByIdInternal, { versionId: args.versionId }),
-      ]);
-
-      if (!skill || !version) {
-        return { ok: true as const, skipped: "missing" as const };
-      }
-
-      const fingerprintEntries = await ctx.runQuery(
-        internal.skills.listVersionFingerprintsInternal,
-        {
-          skillVersionId: version._id,
-        },
-      );
-      const generatedBundleFingerprints = fingerprintEntries
-        .filter((entry) => entry.kind === "generated-bundle")
-        .map((entry) => entry.fingerprint);
-      const staticScan = await runStaticPublishScan(ctx, {
-        slug: skill.slug,
-        displayName: skill.displayName,
-        summary: skill.summary ?? undefined,
-        frontmatter: version.parsed?.frontmatter ?? {},
-        metadata: version.parsed?.metadata,
-        files: sourceSkillVersionFiles(version.files, { generatedBundleFingerprints }),
-      });
-
-      return await ctx.runMutation(internal.skills.updateSkillVersionStaticScanInternal, {
-        skillId: skill._id,
-        versionId: version._id,
-        staticScan,
-      });
-    },
-  },
-);
-
-export const backfillSkillStaticScansInternal: ReturnType<typeof internalAction> = internalAction({
-  args: {
-    cursor: v.optional(v.number()),
-    batchSize: v.optional(v.number()),
-    rescanned: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const batchSize = Math.max(1, Math.min(args.batchSize ?? 25, 100));
-    const batch = await ctx.runQuery(
-      internal.skills.getActiveSkillBatchForStaticScanBackfillInternal,
-      {
-        cursor: args.cursor,
-        batchSize,
-      },
-    );
-
-    let rescanned = args.rescanned ?? 0;
-    for (const skill of batch.skills) {
-      await ctx.scheduler.runAfter(0, internal.skills.scanSkillVersionStaticallyInternal, {
-        skillId: skill.skillId,
-        versionId: skill.versionId,
-      });
-      rescanned += 1;
-    }
-
-    if (!batch.done) {
-      await ctx.scheduler.runAfter(0, internal.skills.backfillSkillStaticScansInternal, {
-        cursor: batch.nextCursor,
-        batchSize,
-        rescanned,
-      });
-    }
-
-    return {
-      rescanned,
-      nextCursor: batch.nextCursor,
-      done: batch.done,
-    };
-  },
-});
-
-export const backfillSkillStaticScans: ReturnType<typeof action> = action({
-  args: {
-    batchSize: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const { user } = await requireUserFromAction(ctx);
-    assertAdmin(user);
-    return await ctx.runAction(internal.skills.backfillSkillStaticScansInternal, {
-      batchSize: args.batchSize,
-    });
-  },
-});
-
-/**
  * Emergency escalation by skillId for legacy rows without sha256hash.
  * Rebuilds the full moderation snapshot so legacy rows stay in sync with structured fields.
  */
@@ -7037,33 +7080,16 @@ export const escalateSkillByIdInternal = internalMutation({
     const version = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
     const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
     const normalizedReason = args.moderationReason.trim().toLowerCase();
-    const reasonMatch = /^scanner\.(vt|llm)\.([^.]+)$/.exec(normalizedReason);
-    const vtStatus = reasonMatch?.[1] === "vt" ? reasonMatch[2] : version?.vtAnalysis?.status;
-    const llmStatus = reasonMatch?.[1] === "llm" ? reasonMatch[2] : version?.llmAnalysis?.status;
+    const reasonMatch = /^scanner\.llm\.([^.]+)$/.exec(normalizedReason);
+    const llmStatus = reasonMatch ? reasonMatch[1] : version?.llmAnalysis?.status;
     const snapshot = buildModerationSnapshot({
-      staticScan: version?.staticScan,
-      vtAnalysis: version?.vtAnalysis,
-      vtStatus,
       llmStatus,
       llmAnalysis: version?.llmAnalysis,
       sourceVersionId: version?._id,
     });
     const sourceReasonCodes = snapshot.reasonCodes;
-    const vtStatusForReason = scannerStatusFromReasonCodes({
-      scanner: "vt",
-      status: vtStatus,
-      reasonCodes: sourceReasonCodes,
-    });
-    const rawVtStatus = normalizeAnalysisStatus(vtStatus);
-    const llmStatusForReason =
-      !vtStatusForReason &&
-      (rawVtStatus === "malicious" || rawVtStatus === "suspicious") &&
-      normalizeAnalysisStatus(llmStatus) === "clean"
-        ? undefined
-        : llmStatus;
     const sourceReason = resolveScannerModerationReason({
-      vtStatus: vtStatusForReason,
-      llmStatus: llmStatusForReason,
+      llmStatus,
       verdict: snapshot.verdict,
     });
     const bypassSuspicious =
@@ -7113,11 +7139,7 @@ export const escalateSkillByIdInternal = internalMutation({
       lastReviewedAt: moderationStatus === "hidden" ? now : undefined,
       updatedAt: now,
     };
-    const patch = applySkillManualOverrideToSkillPatch({
-      skill,
-      basePatch,
-      now,
-    });
+    const patch = basePatch;
     const nextSkill = { ...skill, ...patch };
     await ctx.db.patch(skill._id, patch);
     await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
@@ -7141,47 +7163,6 @@ export const updateSkillModerationReasonInternal = internalMutation({
         moderationReason: args.moderationReason,
       }),
     });
-  },
-});
-
-/**
- * Get skills with null moderationStatus that need to be normalized.
- */
-export const getSkillsWithNullModerationStatusInternal = internalQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const limit = args.limit ?? 100;
-    const skills = await ctx.db
-      .query("skills")
-      .filter((q) =>
-        q.and(
-          q.eq(q.field("moderationStatus"), undefined),
-          q.eq(q.field("softDeletedAt"), undefined),
-        ),
-      )
-      .take(limit);
-
-    return skills.map((s) => ({
-      skillId: s._id,
-      slug: s.slug,
-      moderationReason: s.moderationReason,
-    }));
-  },
-});
-
-/**
- * Set moderationStatus to 'active' for a skill.
- */
-export const setSkillModerationStatusActiveInternal = internalMutation({
-  args: { skillId: v.id("skills") },
-  handler: async (ctx, args) => {
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) return;
-
-    const patch: Partial<Doc<"skills">> = { moderationStatus: "active" };
-    const nextSkill = { ...skill, ...patch };
-    await ctx.db.patch(args.skillId, patch);
-    await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
   },
 });
 
@@ -7212,7 +7193,7 @@ async function restoreSkillEmbeddingsVisibility(
   }
 }
 
-async function setSkillEmbeddingsSoftDeleted(
+export async function setSkillEmbeddingsSoftDeleted(
   ctx: MutationCtx,
   skillId: Id<"skills">,
   deleted: boolean,
@@ -7231,13 +7212,14 @@ async function setSkillEmbeddingsLatestVersion(
   skillId: Id<"skills">,
   latestVersionId: Id<"skillVersions">,
   now: number,
+  skillHidden = false,
 ) {
   const embeddings = await listSkillEmbeddingsForSkill(ctx, skillId);
   for (const embedding of embeddings) {
     const isLatest = embedding.versionId === latestVersionId;
     await ctx.db.patch(embedding._id, {
       isLatest,
-      visibility: embeddingVisibilityFor(isLatest, embedding.isApproved),
+      visibility: skillHidden ? "deleted" : embeddingVisibilityFor(isLatest, embedding.isApproved),
       updatedAt: now,
     });
   }
@@ -7421,7 +7403,7 @@ export const applyPublisherDeletionToOwnedSkillsBatchInternal = internalMutation
   },
   handler: async (ctx, args) => {
     const publisher = await ctx.db.get(args.ownerPublisherId);
-    if (!publisher || publisher.deletedAt !== args.deletedAt) {
+    if (publisher && publisher.deletedAt !== args.deletedAt) {
       return { ok: true as const, hiddenCount: 0, scheduled: false, stale: true as const };
     }
 
@@ -7436,29 +7418,10 @@ export const applyPublisherDeletionToOwnedSkillsBatchInternal = internalMutation
 
     let hiddenCount = 0;
     for (const skill of page) {
-      if (skill.softDeletedAt) continue;
-
-      const patch: Partial<Doc<"skills">> = {
-        softDeletedAt: args.deletedAt,
-        moderationStatus: "hidden",
-        moderationReason: "publisher.deleted",
-        hiddenAt: args.deletedAt,
-        hiddenBy: args.actorUserId,
-        lastReviewedAt: args.deletedAt,
-        unpublishedSlugReservedUntil: undefined,
-        unpublishedSlugReleasedAt: undefined,
-        unpublishedOriginalSlug: undefined,
-        updatedAt: args.deletedAt,
-        isSuspicious: computeIsSuspicious({
-          moderationFlags: skill.moderationFlags,
-          moderationReason: "publisher.deleted",
-        }),
-      };
-      const nextSkill = { ...skill, ...patch };
-      await ctx.db.patch(skill._id, patch);
-      await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-      await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
-      await setSkillEmbeddingsSoftDeleted(ctx, skill._id, true, args.deletedAt);
+      await hardDeleteSkillStep(ctx, skill, args.actorUserId, "versions", {
+        source: "publisher.delete",
+        ownerPublisherId: args.ownerPublisherId,
+      });
       hiddenCount += 1;
     }
 
@@ -7493,33 +7456,10 @@ export const applyAccountDeletionToOwnedSkillsBatchInternal = internalMutation({
 
     let hiddenCount = 0;
     for (const skill of page) {
-      if (skill.ownerPublisherId) {
-        const ownerPublisher = await ctx.db.get(skill.ownerPublisherId);
-        if (ownerPublisher?.kind === "org") continue;
-      }
-      if (skill.softDeletedAt) continue;
-
-      const patch: Partial<Doc<"skills">> = {
-        softDeletedAt: args.deletedAt,
-        moderationStatus: "hidden",
-        moderationReason: "user.deactivated",
-        hiddenAt: args.deletedAt,
-        hiddenBy: args.hiddenBy,
-        lastReviewedAt: args.deletedAt,
-        unpublishedSlugReservedUntil: undefined,
-        unpublishedSlugReleasedAt: undefined,
-        unpublishedOriginalSlug: undefined,
-        updatedAt: args.deletedAt,
-        isSuspicious: computeIsSuspicious({
-          moderationFlags: skill.moderationFlags,
-          moderationReason: "user.deactivated",
-        }),
-      };
-      const nextSkill = { ...skill, ...patch };
-      await ctx.db.patch(skill._id, patch);
-      await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-      await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
-      await setSkillEmbeddingsSoftDeleted(ctx, skill._id, true, args.deletedAt);
+      if (skill.ownerPublisherId) continue;
+      await hardDeleteSkillStep(ctx, skill, args.hiddenBy ?? args.ownerUserId, "versions", {
+        source: "account.delete",
+      });
       hiddenCount += 1;
     }
 
@@ -7603,111 +7543,6 @@ export const restoreOwnedSkillsForUnbanBatchInternal = internalMutation({
   },
 });
 
-export const restoreOwnedSkillsForAutobanRemediationBatchInternal = internalMutation({
-  args: {
-    actorUserId: v.id("users"),
-    ownerUserId: v.id("users"),
-    bannedAt: v.number(),
-    cursor: v.optional(v.string()),
-  },
-  handler: async (ctx, args) => {
-    const now = Date.now();
-    const owner = await ctx.db.get(args.ownerUserId);
-    if (!owner || owner.deletedAt || owner.deactivatedAt || owner.purgedAt) {
-      return {
-        ok: true as const,
-        restoredCount: 0,
-        skippedMalicious: 0,
-        scheduled: false,
-        aborted: true,
-      };
-    }
-
-    const { page, isDone, continueCursor } = await ctx.db
-      .query("skills")
-      .withIndex("by_owner", (q) => q.eq("ownerUserId", args.ownerUserId))
-      .order("desc")
-      .paginate({
-        cursor: args.cursor ?? null,
-        numItems: BAN_USER_SKILLS_BATCH_SIZE,
-      });
-
-    let restoredCount = 0;
-    let skippedMalicious = 0;
-    for (const skill of page) {
-      if (!skill.softDeletedAt || skill.softDeletedAt !== args.bannedAt) continue;
-
-      const existingFlags = skill.moderationFlags ?? [];
-      const reasonCodes = skill.moderationReasonCodes ?? [];
-      const isStillMalicious =
-        skill.moderationVerdict === "malicious" || existingFlags.includes("blocked.malware");
-      const hasFreshCleanVerdict =
-        skill.moderationVerdict === "clean" && (skill.moderationEvaluatedAt ?? 0) >= args.bannedAt;
-      const hasStaleVtMalwareFlag =
-        existingFlags.includes("blocked.malware") && reasonCodes.length > 0;
-      if (isStillMalicious && !(hasStaleVtMalwareFlag && hasFreshCleanVerdict)) {
-        skippedMalicious += 1;
-        continue;
-      }
-
-      const shouldReplaceReason = skill.moderationReason === "user.banned";
-      const nextReason = shouldReplaceReason
-        ? "restored.autoban_remediation"
-        : skill.moderationReason;
-      const moderationFlags = existingFlags.filter((flag) => flag !== "blocked.malware");
-      const moderationReasonCodes = (skill.moderationReasonCodes ?? []).filter(
-        (code) => !code.startsWith("malicious."),
-      );
-      const keepHiddenForExistingModeration = shouldPreserveAutobanRemediationModerationLock(skill);
-      const patch: Partial<Doc<"skills">> = {
-        softDeletedAt: undefined,
-        moderationStatus: keepHiddenForExistingModeration ? "hidden" : "active",
-        moderationReason: nextReason,
-        moderationFlags,
-        moderationReasonCodes: moderationReasonCodes.length ? moderationReasonCodes : undefined,
-        isSuspicious: computeIsSuspicious({
-          moderationFlags,
-          moderationReason: nextReason,
-        }),
-        hiddenAt: keepHiddenForExistingModeration ? skill.hiddenAt : undefined,
-        hiddenBy: keepHiddenForExistingModeration ? skill.hiddenBy : undefined,
-        lastReviewedAt: keepHiddenForExistingModeration ? skill.lastReviewedAt : now,
-        updatedAt: now,
-      };
-      const nextSkill = { ...skill, ...patch };
-      await ctx.db.patch(skill._id, patch);
-      await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-      await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
-      await setSkillEmbeddingsSoftDeleted(ctx, skill._id, false, now);
-      await ctx.db.insert("auditLogs", {
-        actorUserId: args.actorUserId,
-        action: "skill.autoban_remediation.restore",
-        targetType: "skill",
-        targetId: skill._id,
-        metadata: {
-          slug: skill.slug,
-          ownerUserId: skill.ownerUserId,
-          bannedAt: args.bannedAt,
-          previousReason: skill.moderationReason,
-        },
-        createdAt: now,
-      });
-      restoredCount += 1;
-    }
-
-    scheduleNextBatchIfNeeded(
-      ctx.scheduler,
-      skillAutobanRemediationInternalRefs.skills
-        .restoreOwnedSkillsForAutobanRemediationBatchInternal,
-      args,
-      isDone,
-      continueCursor,
-    );
-
-    return { ok: true as const, restoredCount, skippedMalicious, scheduled: !isDone };
-  },
-});
-
 /**
  * Batch restore skills hidden by a moderation hold.
  * Only restores skills where moderationReason is "user.moderation"
@@ -7764,27 +7599,39 @@ export const restoreOwnedSkillsForModerationLiftBatchInternal = internalMutation
 
       const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
 
-      // If the skill was never scanned (or was pending scan when the hold
-      // was placed), re-queue it into the VT pipeline instead of marking it
-      // as restored. The VT queue selector only picks up "pending.scan",
-      // "pending.scan.stale", and "scanner.*" reasons, so
-      // "restored.moderation_lift" would leave these skills permanently
-      // unscanned.
-      const vtStatus = latestVersion?.vtAnalysis?.status;
-      const needsScan = !vtStatus || vtStatus === "pending" || vtStatus === "loading";
-      const nextReason = needsScan ? "pending.scan" : "restored.moderation_lift";
-      const patch: Partial<Doc<"skills">> = {
-        moderationStatus: needsScan ? "hidden" : "active",
-        moderationReason: nextReason,
-        isSuspicious: computeIsSuspicious({
-          moderationFlags: skill.moderationFlags,
-          moderationReason: nextReason,
-        }),
-        hiddenAt: undefined,
-        hiddenBy: undefined,
-        lastReviewedAt: now,
-        updatedAt: now,
-      };
+      // Restore from the current ClawScan result. A version without one stays
+      // pending and gets a ClawScan job, whose completion re-derives moderation;
+      // nothing else (retired VirusTotal polling included) would resolve it.
+      const hasClawScanResult = Boolean(latestVersion && hasCompletedScannerResult(latestVersion));
+      if (latestVersion && !hasClawScanResult) {
+        await ctx.scheduler.runAfter(0, internal.securityScan.enqueueSkillVersionScanInternal, {
+          versionId: latestVersion._id,
+          source: "backfill",
+          preserveActiveJob: true,
+        });
+      }
+      const patch: Partial<Doc<"skills">> =
+        latestVersion && hasClawScanResult
+          ? {
+              ...buildScannerModerationPatchFromVersion({
+                owner: user,
+                version: latestVersion,
+                now,
+              }),
+              updatedAt: now,
+            }
+          : {
+              moderationStatus: "hidden",
+              moderationReason: "pending.scan",
+              isSuspicious: computeIsSuspicious({
+                moderationFlags: skill.moderationFlags,
+                moderationReason: "pending.scan",
+              }),
+              hiddenAt: undefined,
+              hiddenBy: undefined,
+              lastReviewedAt: now,
+              updatedAt: now,
+            };
       const nextSkill = { ...skill, ...patch };
       await ctx.db.patch(skill._id, patch);
       await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
@@ -7803,115 +7650,6 @@ export const restoreOwnedSkillsForModerationLiftBatchInternal = internalMutation
   },
 });
 
-/**
- * Get legacy skills that are active but still have "pending.scan" reason.
- * These need to be scanned through VT to get proper verdicts.
- */
-export const getLegacyPendingScanSkillsInternal = internalQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const limit = args.limit ?? 1000;
-    const skills = await ctx.db
-      .query("skills")
-      .withIndex("by_moderation", (q) =>
-        q.eq("moderationStatus", "active").eq("moderationReason", "pending.scan"),
-      )
-      .take(limit);
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-      hasHash: boolean;
-    }> = [];
-
-    for (const skill of skills) {
-      if (!skill.latestVersionId) continue;
-      const version = await ctx.db.get(skill.latestVersionId);
-      results.push({
-        skillId: skill._id,
-        versionId: version?._id ?? ("" as Id<"skillVersions">),
-        slug: skill.slug,
-        hasHash: Boolean(version?.sha256hash),
-      });
-    }
-
-    return results;
-  },
-});
-
-/**
- * Get active skills that bypassed VT entirely (null moderationReason).
- */
-export const getUnscannedActiveSkillsInternal = internalQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const limit = args.limit ?? 1000;
-    const skills = await ctx.db
-      .query("skills")
-      .withIndex("by_moderation", (q) =>
-        q.eq("moderationStatus", "active").eq("moderationReason", undefined),
-      )
-      .take(limit);
-
-    const results: Array<{
-      skillId: Id<"skills">;
-      versionId: Id<"skillVersions">;
-      slug: string;
-    }> = [];
-
-    for (const skill of skills) {
-      if (skill.softDeletedAt) continue;
-      if (!skill.latestVersionId) continue;
-      const version = await ctx.db.get(skill.latestVersionId);
-      results.push({
-        skillId: skill._id,
-        versionId: version?._id ?? ("" as Id<"skillVersions">),
-        slug: skill.slug,
-      });
-    }
-
-    return results;
-  },
-});
-
-/**
- * Update scan tracking for a skill (called after each VT check)
- */
-export const updateScanCheckInternal = internalMutation({
-  args: { skillId: v.id("skills") },
-  handler: async (ctx, args) => {
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) return;
-
-    await ctx.db.patch(args.skillId, {
-      scanLastCheckedAt: Date.now(),
-      scanCheckCount: (skill.scanCheckCount ?? 0) + 1,
-    });
-  },
-});
-
-/**
- * Mark a skill as stale after too many failed scan checks
- * TODO: Setup webhook/notification when skills are marked stale for manual review
- */
-export const markScanStaleInternal = internalMutation({
-  args: { skillId: v.id("skills") },
-  handler: async (ctx, args) => {
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) return;
-
-    await ctx.db.patch(args.skillId, {
-      moderationReason: "pending.scan.stale",
-      isSuspicious: computeIsSuspicious({
-        moderationFlags: skill.moderationFlags,
-        moderationReason: "pending.scan.stale",
-      }),
-      updatedAt: Date.now(),
-    });
-  },
-});
-
 export const listVersionsInternal = internalQuery({
   args: { skillId: v.id("skills") },
   handler: async (ctx, args) => {
@@ -7922,27 +7660,15 @@ export const listVersionsInternal = internalQuery({
   },
 });
 
-export const updateVersionScanResultsInternal = internalMutation({
+export const updateVersionSha256HashInternal = internalMutation({
   args: {
     versionId: v.id("skillVersions"),
-    sha256hash: v.optional(v.string()),
-    vtAnalysis: v.optional(vtAnalysisValidator),
+    sha256hash: v.string(),
   },
   handler: async (ctx, args) => {
     const version = await ctx.db.get(args.versionId);
-    if (!version) return;
-
-    const patch: Partial<Doc<"skillVersions">> = {};
-    if (args.sha256hash !== undefined) {
-      patch.sha256hash = args.sha256hash;
-    }
-    if (args.vtAnalysis !== undefined) {
-      patch.vtAnalysis = args.vtAnalysis;
-    }
-
-    if (Object.keys(patch).length > 0) {
-      await ctx.db.patch(args.versionId, patch);
-    }
+    if (!version || version.sha256hash === args.sha256hash) return;
+    await ctx.db.patch(args.versionId, { sha256hash: args.sha256hash });
   },
 });
 
@@ -7960,376 +7686,66 @@ export const updateVersionSkillSpectorAnalysisInternal = internalMutation({
   },
 });
 
-export const updateVersionLlmAnalysisInternal = internalMutation({
+export const updateVersionAigAnalysisInternal = internalMutation({
   args: {
     versionId: v.id("skillVersions"),
-    moderationMode: v.optional(v.union(v.literal("normal"), v.literal("preserve"))),
-    llmAnalysis: v.object({
-      status: v.string(),
-      verdict: v.optional(v.string()),
-      confidence: v.optional(v.string()),
-      summary: v.optional(v.string()),
-      dimensions: v.optional(
-        v.array(
-          v.object({
-            name: v.string(),
-            label: v.string(),
-            rating: v.string(),
-            detail: v.string(),
-          }),
-        ),
-      ),
-      guidance: v.optional(v.string()),
-      findings: v.optional(v.string()),
-      agenticRiskFindings: v.optional(
-        v.array(
-          v.object({
-            categoryId: v.string(),
-            categoryLabel: v.string(),
-            riskBucket: v.union(
-              v.literal("abnormal_behavior_control"),
-              v.literal("permission_boundary"),
-              v.literal("sensitive_data_protection"),
-            ),
-            status: v.union(v.literal("none"), v.literal("note"), v.literal("concern")),
-            severity: v.string(),
-            confidence: v.union(v.literal("high"), v.literal("medium"), v.literal("low")),
-            evidence: v.optional(
-              v.object({
-                path: v.string(),
-                snippet: v.string(),
-                explanation: v.string(),
-              }),
-            ),
-            userImpact: v.string(),
-            recommendation: v.string(),
-          }),
-        ),
-      ),
-      riskSummary: v.optional(
-        v.object({
-          abnormal_behavior_control: v.object({
-            status: v.union(v.literal("none"), v.literal("note"), v.literal("concern")),
-            summary: v.string(),
-            highestSeverity: v.optional(v.string()),
-          }),
-          permission_boundary: v.object({
-            status: v.union(v.literal("none"), v.literal("note"), v.literal("concern")),
-            summary: v.string(),
-            highestSeverity: v.optional(v.string()),
-          }),
-          sensitive_data_protection: v.object({
-            status: v.union(v.literal("none"), v.literal("note"), v.literal("concern")),
-            summary: v.string(),
-            highestSeverity: v.optional(v.string()),
-          }),
-        }),
-      ),
-      model: v.optional(v.string()),
-      checkedAt: v.number(),
-    }),
+    aigAnalysis: aigAnalysisValidator,
   },
   handler: async (ctx, args) => {
     const version = await ctx.db.get(args.versionId);
     if (!version) return;
+    await ctx.db.patch(args.versionId, {
+      aigAnalysis: args.aigAnalysis,
+    });
+  },
+});
+
+export const updateVersionLlmAnalysisInternal = internalMutation({
+  args: {
+    versionId: v.id("skillVersions"),
+    scannerReportsStorageId: v.optional(v.id("_storage")),
+    moderationMode: v.optional(v.union(v.literal("normal"), v.literal("preserve"))),
+    llmAnalysis: llmAnalysisValidator,
+  },
+  handler: async (ctx, args) => {
+    const version = await ctx.db.get(args.versionId);
+    if (!version) {
+      if (args.scannerReportsStorageId) throw new ConvexError("Version not found");
+      return;
+    }
     const nextVersion = { ...version, llmAnalysis: args.llmAnalysis };
-    await ctx.db.patch(args.versionId, { llmAnalysis: args.llmAnalysis });
-    await ctx.scheduler?.runAfter(0, internal.skillCards.enqueueForVersionInternal, {
-      versionId: args.versionId,
-      source: "scan",
+    if (
+      version.scannerReportsStorageId &&
+      version.scannerReportsStorageId !== args.scannerReportsStorageId
+    ) {
+      await ctx.storage.delete(version.scannerReportsStorageId);
+    }
+    await ctx.db.patch(args.versionId, {
+      llmAnalysis: args.llmAnalysis,
+      scannerReportsStorageId: args.scannerReportsStorageId,
     });
     if (args.moderationMode === "preserve") return;
 
     const skill = await ctx.db.get(version.skillId);
-    if (!skill || skill.latestVersionId !== version._id) return;
-    await patchStructuredModerationFromVersion(ctx, skill, nextVersion);
-  },
-});
-
-export const updateVersionApiKeyRequiredInternal = internalMutation({
-  args: {
-    versionId: v.id("skillVersions"),
-    apiKeyRequired: v.boolean(),
-  },
-  handler: async (ctx, args) => {
-    const version = await ctx.db.get(args.versionId);
-    if (!version) return;
-    await ctx.db.patch(args.versionId, { apiKeyRequired: args.apiKeyRequired });
-
-    // Mirror onto `skills.latestVersionSummary` when this is the current
-    // latest, so list/detail surfaces can render the badge without reading
-    // the full version doc.
-    const skill = await ctx.db.get(version.skillId);
-    if (!skill || skill.latestVersionId !== version._id) return;
-    if (!skill.latestVersionSummary) return;
-    if (skill.latestVersionSummary.apiKeyRequired === args.apiKeyRequired) return;
-    await ctx.db.patch(skill._id, {
-      latestVersionSummary: {
-        ...skill.latestVersionSummary,
-        apiKeyRequired: args.apiKeyRequired,
-      },
-    });
-  },
-});
-
-export const approveSkillByHashInternal = internalMutation({
-  args: {
-    sha256hash: v.string(),
-    scanner: v.string(),
-    status: v.string(),
-    moderationStatus: v.optional(v.union(v.literal("active"), v.literal("hidden"))),
-  },
-  handler: async (ctx, args) => {
-    const version = await ctx.db
-      .query("skillVersions")
-      .withIndex("by_sha256hash", (q) => q.eq("sha256hash", args.sha256hash))
-      .unique();
-
-    if (!version) throw new Error("Version not found for hash");
-
-    // Update the skill's moderation status based on scan result
-    const skill = await ctx.db.get(version.skillId);
-    if (skill) {
-      if (skill.latestVersionId && skill.latestVersionId !== version._id) {
-        return { ok: true, skillId: version.skillId, versionId: version._id };
-      }
-
-      const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
-      const isMalicious = args.status === "malicious";
-      const isSuspicious = args.status === "suspicious";
-      const isClean = !isMalicious && !isSuspicious;
-
-      // Defense-in-depth: read existing flags to merge scanner results.
-      // The stricter verdict always wins across scanners.
-      const existingFlags: string[] = (skill.moderationFlags as string[] | undefined) ?? [];
-      const existingReason: string | undefined = skill.moderationReason as string | undefined;
-      const alreadyBlocked = existingFlags.includes("blocked.malware");
-      const bypassSuspicious =
-        isSuspicious && !alreadyBlocked && isPrivilegedOwnerForSuspiciousBypass(owner);
-
-      // Determine new flags based on multi-scanner merge
-      let newFlags: string[] | undefined;
-      if (isMalicious || alreadyBlocked) {
-        // Malicious from ANY scanner → blocked.malware (upgrade from suspicious)
-        newFlags = ["blocked.malware"];
-      } else if (isSuspicious && !bypassSuspicious) {
-        // Suspicious from this scanner → flagged.suspicious
-        newFlags = ["flagged.suspicious"];
-      } else if (isClean) {
-        // Clean from this scanner — only clear if no other scanner has flagged
-        const otherScannerFlagged =
-          existingReason?.startsWith("scanner.") &&
-          !existingReason.startsWith(`scanner.${args.scanner}.`) &&
-          !existingReason.endsWith(".clean") &&
-          !existingReason.endsWith(".pending");
-        newFlags = otherScannerFlagged ? existingFlags : undefined;
-      }
-      if (!alreadyBlocked && isPrivilegedOwnerForSuspiciousBypass(owner)) {
-        newFlags = stripSuspiciousFlag(newFlags ?? existingFlags);
-      }
-
-      const now = Date.now();
-      const qualityLocked = skill.moderationReason === "quality.low" && !isMalicious;
-      const nextModerationNotes = qualityLocked
-        ? (skill.moderationNotes ??
-          "Quality gate quarantine is still active. Manual moderation review required.")
-        : undefined;
-      const scanner = args.scanner.trim().toLowerCase();
-      const snapshot = buildModerationSnapshot({
-        staticScan: version.staticScan,
-        vtAnalysis: version.vtAnalysis,
-        vtStatus: scanner === "vt" ? args.status : version.vtAnalysis?.status,
-        llmStatus: scanner === "llm" ? args.status : version.llmAnalysis?.status,
-        llmAnalysis: version.llmAnalysis,
-        sourceVersionId: version._id,
-      });
-      const nextReasonCodes =
-        bypassSuspicious && !isMalicious
-          ? snapshot.reasonCodes.filter((code) => !code.startsWith("suspicious."))
-          : snapshot.reasonCodes;
-      const nextVerdict = verdictFromCodes(nextReasonCodes);
-      const nextLegacyFlags = legacyFlagsFromVerdict(nextVerdict);
-      const isReviewOnlyVerdict = nextVerdict === "clean" && hasReviewReasonCode(nextReasonCodes);
-      if (nextVerdict === "clean") {
-        newFlags = isReviewOnlyVerdict ? ["flagged.review"] : undefined;
-      }
-      const nextModerationReason = qualityLocked
-        ? "quality.low"
-        : isReviewOnlyVerdict
-          ? "scanner.llm.review"
-          : bypassSuspicious
-            ? `scanner.${args.scanner}.clean`
-            : nextVerdict === "clean"
-              ? "scanner.aggregate.clean"
-              : `scanner.${args.scanner}.${args.status}`;
-      const nextModerationStatus =
-        nextVerdict === "malicious" || qualityLocked ? "hidden" : "active";
-
-      const basePatch: SkillModerationPatch = {
-        moderationStatus: nextModerationStatus,
-        moderationReason: nextModerationReason,
-        moderationFlags: newFlags ?? nextLegacyFlags,
-        moderationVerdict: nextVerdict,
-        moderationReasonCodes: nextReasonCodes.length ? nextReasonCodes : undefined,
-        moderationEvidence: snapshot.evidence.length ? snapshot.evidence : undefined,
-        moderationSummary: summarizeReasonCodes(nextReasonCodes),
-        moderationEngineVersion: snapshot.engineVersion,
-        moderationEvaluatedAt: snapshot.evaluatedAt,
-        moderationSourceVersionId: version._id,
-        moderationNotes: nextModerationNotes,
-        isSuspicious: computeIsSuspicious({
-          moderationFlags: (newFlags ?? nextLegacyFlags) as string[] | undefined,
-          moderationReason: nextModerationReason,
-        }),
-        hiddenAt: nextModerationStatus === "hidden" ? now : undefined,
-        hiddenBy: undefined,
-        unpublishedSlugReservedUntil: undefined,
-        unpublishedSlugReleasedAt: undefined,
-        unpublishedOriginalSlug: undefined,
-        lastReviewedAt: nextModerationStatus === "hidden" ? now : undefined,
-      };
-      const patch = applySkillManualOverrideToSkillPatch({
-        skill,
-        basePatch,
-        now,
-        stripUpdatedAt: true,
-      });
-      const nextSkill = { ...skill, ...patch };
-      await ctx.db.patch(skill._id, patch);
-      await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-    }
-
-    return { ok: true, skillId: version.skillId, versionId: version._id };
-  },
-});
-
-/**
- * Lighter VT-only escalation: adds moderation flags and hides/bans for malicious,
- * but never touches moderationReason (preserves the LLM verdict).
- */
-export const escalateByVtInternal = internalMutation({
-  args: {
-    sha256hash: v.string(),
-    status: v.union(v.literal("malicious"), v.literal("suspicious")),
-  },
-  handler: async (ctx, args) => {
-    const version = await ctx.db
-      .query("skillVersions")
-      .withIndex("by_sha256hash", (q) => q.eq("sha256hash", args.sha256hash))
-      .unique();
-
-    if (!version) throw new Error("Version not found for hash");
-
-    const skill = await ctx.db.get(version.skillId);
     if (!skill) return;
-    if (skill.latestVersionId && skill.latestVersionId !== version._id) return;
-
-    const isMalicious = args.status === "malicious";
-    const existingFlags: string[] = (skill.moderationFlags as string[] | undefined) ?? [];
-    const alreadyBlocked = existingFlags.includes("blocked.malware");
-    const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
-    const bypassSuspicious =
-      !isMalicious && !alreadyBlocked && isPrivilegedOwnerForSuspiciousBypass(owner);
-
-    const snapshot = buildModerationSnapshot({
-      staticScan: version.staticScan,
-      vtAnalysis: version.vtAnalysis,
-      vtStatus: args.status,
-      llmStatus: version.llmAnalysis?.status,
-      llmAnalysis: version.llmAnalysis,
-      sourceVersionId: version._id,
-    });
-    const nextReasonCodes =
-      bypassSuspicious && !isMalicious
-        ? snapshot.reasonCodes.filter((code) => !code.startsWith("suspicious."))
-        : snapshot.reasonCodes;
-    const nextVerdict = verdictFromCodes(nextReasonCodes);
-    const nextLegacyFlags = legacyFlagsFromVerdict(nextVerdict);
-
-    // Determine new flags — stricter structured verdict wins.
-    let newFlags: string[];
-    if (nextVerdict === "malicious" || alreadyBlocked) {
-      newFlags = ["blocked.malware"];
-    } else if (bypassSuspicious) {
-      newFlags = stripSuspiciousFlag(existingFlags) ?? [];
-    } else {
-      newFlags = ["flagged.suspicious"];
-    }
-
-    const isReviewOnlyVerdict = nextVerdict === "clean" && hasReviewReasonCode(nextReasonCodes);
-    const nextModerationFlags = isReviewOnlyVerdict
-      ? ["flagged.review"]
-      : nextVerdict === "clean"
-        ? undefined
-        : newFlags.length
-          ? newFlags
-          : nextLegacyFlags;
-    const now = Date.now();
-    const basePatch: SkillModerationPatch = {
-      moderationFlags: nextModerationFlags,
-      moderationVerdict: nextVerdict,
-      moderationReasonCodes: nextReasonCodes.length ? nextReasonCodes : undefined,
-      moderationEvidence: snapshot.evidence.length ? snapshot.evidence : undefined,
-      moderationSummary: summarizeReasonCodes(nextReasonCodes),
-      moderationEngineVersion: snapshot.engineVersion,
-      moderationEvaluatedAt: snapshot.evaluatedAt,
-      moderationSourceVersionId: version._id,
-    };
-    if (bypassSuspicious) {
-      basePatch.moderationReason = normalizeScannerSuspiciousReason(
-        skill.moderationReason as string | undefined,
-      );
-    } else if (isReviewOnlyVerdict) {
-      basePatch.moderationReason = "scanner.llm.review";
-    } else if (nextVerdict === "clean") {
-      const existingReason = skill.moderationReason as string | undefined;
+    if (skill.latestVersionId !== version._id) {
+      const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
+      const now = Date.now();
+      const patch = buildScannerModerationPatchFromVersion({
+        owner,
+        version: nextVersion,
+        now,
+      });
       if (
-        existingReason?.startsWith("scanner.") &&
-        (existingReason.endsWith(".suspicious") || existingReason.endsWith(".malicious"))
+        patch.moderationVerdict === "malicious" &&
+        isClawScanMaliciousAnalysis(args.llmAnalysis)
       ) {
-        basePatch.moderationReason = normalizeScannerSuspiciousReason(existingReason);
+        await scheduleClawScanMaliciousArtifactFinding(ctx, skill, nextVersion, patch);
+        await quarantineMaliciousNonLatestSkillVersion(ctx, skill, version._id, now);
       }
+      return;
     }
-
-    // Only hide for malicious — suspicious stays visible with a flag
-    if (nextVerdict === "malicious") {
-      basePatch.moderationStatus = "hidden";
-      // Security: reset hide provenance so the owner-undelete gate cannot
-      // mistake prior owner-initiated soft-deletes (hiddenBy === owner,
-      // moderationReason === undefined) for self-service state. The
-      // moderationReason is intentionally NOT overwritten here to preserve
-      // the aggregate LLM verdict (see function doc), but `blocked.malware`
-      // is stamped into moderationFlags above and `moderationVerdict` is
-      // "malicious", both of which the undelete gate also enforces.
-      basePatch.hiddenAt = now;
-      basePatch.hiddenBy = undefined;
-      basePatch.unpublishedSlugReservedUntil = undefined;
-      basePatch.unpublishedSlugReleasedAt = undefined;
-      basePatch.unpublishedOriginalSlug = undefined;
-      basePatch.lastReviewedAt = now;
-    } else if (nextVerdict === "clean") {
-      basePatch.moderationStatus = "active";
-      basePatch.hiddenAt = undefined;
-      basePatch.hiddenBy = undefined;
-      basePatch.lastReviewedAt = undefined;
-    }
-
-    basePatch.isSuspicious = computeIsSuspicious({
-      moderationFlags: nextModerationFlags,
-      moderationReason: (basePatch.moderationReason ?? skill.moderationReason) as
-        | string
-        | undefined,
-    });
-
-    const patch = applySkillManualOverrideToSkillPatch({
-      skill,
-      basePatch,
-      now,
-      stripUpdatedAt: true,
-    });
-    const nextSkill = { ...skill, ...patch };
-    await ctx.db.patch(skill._id, patch);
-    await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+    await patchStructuredModerationFromVersion(ctx, skill, nextVersion);
   },
 });
 
@@ -8355,7 +7771,37 @@ export const backfillLatestSkillModerationInternal = internalMutation({
         ? shouldForceBackfillLatestSkillModeration(skill)
         : shouldBackfillLatestSkillModeration(skill);
       if (!shouldBackfill) continue;
-      await syncSkillModerationFromLatestVersion(ctx, skill, Date.now());
+      const now = Date.now();
+      const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
+      // An empty or unfinished ClawScan is not a clean verdict. Stay hidden
+      // and enqueue a replacement scan, the same as a moderation lift.
+      if (!latestVersion || !hasCompletedScannerResult(latestVersion)) {
+        if (latestVersion) {
+          await ctx.scheduler.runAfter(0, internal.securityScan.enqueueSkillVersionScanInternal, {
+            versionId: latestVersion._id,
+            source: "backfill",
+            preserveActiveJob: true,
+          });
+        }
+        const patch: SkillModerationPatch = {
+          moderationStatus: "hidden",
+          moderationReason: "pending.scan",
+          isSuspicious: computeIsSuspicious({
+            moderationFlags: skill.moderationFlags,
+            moderationReason: "pending.scan",
+          }),
+          hiddenAt: undefined,
+          hiddenBy: undefined,
+          lastReviewedAt: now,
+          updatedAt: now,
+        };
+        const nextSkill = { ...skill, ...patch };
+        await ctx.db.patch(skill._id, patch);
+        await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+        patched++;
+        continue;
+      }
+      await syncSkillModerationFromLatestVersion(ctx, skill, now);
       patched++;
     }
 
@@ -8380,13 +7826,455 @@ export const getVersionBySkillAndVersion = query({
         q.eq("skillId", args.skillId).eq("version", args.version),
       )
       .unique();
-    return toPublicSkillVersion(version);
+    if (!version || !isPublicSkillVersionAvailableForSkill(version, args.skillId)) return null;
+    const owner = await getPublicSkillMetadataOwner(ctx, await ctx.db.get(args.skillId));
+    return owner ? toPublicSkillVersion(version) : null;
+  },
+});
+
+async function hasBoundedAvailableSkillVersionSurvivor(
+  ctx: MutationCtx,
+  skillId: Id<"skills">,
+  targetVersionId: Id<"skillVersions">,
+) {
+  const candidates = await ctx.db
+    .query("skillVersions")
+    .withIndex("by_skill_active_created", (q) =>
+      q.eq("skillId", skillId).eq("softDeletedAt", undefined),
+    )
+    .take(MAX_POINTERLESS_VERSION_SURVIVOR_SCAN + 1);
+  const hasSurvivor = candidates.some(
+    (candidate) =>
+      candidate._id !== targetVersionId &&
+      isSkillVersionAvailableForOwnerDeleteSafety(candidate, skillId),
+  );
+  if (hasSurvivor) return true;
+  if (candidates.length > MAX_POINTERLESS_VERSION_SURVIVOR_SCAN) {
+    throw new ConvexError(
+      "This skill has too many active versions to safely delete an individual version.",
+    );
+  }
+  return false;
+}
+
+async function hasAvailableLatestSkillVersionPointer(
+  ctx: MutationCtx,
+  skill: Pick<Doc<"skills">, "_id" | "latestVersionId" | "tags">,
+) {
+  const pointerIds = new Set<Id<"skillVersions">>();
+  if (skill.latestVersionId) pointerIds.add(skill.latestVersionId);
+  if (skill.tags.latest) pointerIds.add(skill.tags.latest);
+
+  for (const pointerId of pointerIds) {
+    const pointer = await ctx.db.get(pointerId);
+    if (isSkillVersionAvailableForOwnerDeleteSafety(pointer, skill._id)) return true;
+  }
+  return false;
+}
+
+export async function deleteOwnedSkillVersionForActor(
+  ctx: MutationCtx,
+  actor: Doc<"users">,
+  args: { versionId: Id<"skillVersions"> },
+) {
+  const version = await ctx.db.get(args.versionId);
+  if (!version) throw new ConvexError("Forbidden");
+
+  const skill = await ctx.db.get(version.skillId);
+  if (!skill) throw new ConvexError("Forbidden");
+
+  await assertCanManageOwnedResource(ctx, {
+    actor,
+    ownerUserId: skill.ownerUserId,
+    ownerPublisherId: skill.ownerPublisherId,
+    allowedPublisherRoles: ["admin"],
+  });
+
+  if (!isSkillVersionAvailableForOwnerDeleteSafety(version, skill._id)) {
+    throw new ConvexError("This skill version is already unavailable and cannot be deleted.");
+  }
+  if (skill.softDeletedAt || (skill.moderationStatus ?? "active") !== "active") {
+    throw new ConvexError("This skill is unavailable and its versions cannot be deleted.");
+  }
+
+  let mustPublishReplacement =
+    skill.latestVersionId === version._id ||
+    skill.tags.latest === version._id ||
+    skill.latestVersionSummary?.version === version.version;
+  if (!mustPublishReplacement && !(await hasAvailableLatestSkillVersionPointer(ctx, skill))) {
+    // Admin cleanup can clear latest pointers, so prove a survivor with a bounded indexed read.
+    mustPublishReplacement = !(await hasBoundedAvailableSkillVersionSurvivor(
+      ctx,
+      skill._id,
+      version._id,
+    ));
+  }
+  if (mustPublishReplacement) {
+    throw new ConvexError(
+      "Publish a replacement version before deleting the current latest version.",
+    );
+  }
+
+  const now = Date.now();
+  await ctx.db.patch(version._id, {
+    softDeletedAt: now,
+    ownerDeletedAt: now,
+    ownerDeletedBy: actor._id,
+  });
+
+  const nextTags = Object.fromEntries(
+    Object.entries(skill.tags ?? {}).filter(([, versionId]) => versionId !== version._id),
+  ) as Doc<"skills">["tags"];
+
+  if (Object.keys(nextTags).length !== Object.keys(skill.tags ?? {}).length) {
+    const skillPatch: Partial<Doc<"skills">> = {
+      tags: nextTags,
+      updatedAt: now,
+    };
+    await ctx.db.patch(skill._id, skillPatch);
+    await syncSkillSearchDigestForSkillDoc(ctx, { ...skill, ...skillPatch });
+  }
+
+  await ctx.db.insert("auditLogs", {
+    actorUserId: actor._id,
+    action: "skill.version.delete",
+    targetType: "skillVersion",
+    targetId: version._id,
+    metadata: {
+      skillId: skill._id,
+      slug: skill.slug,
+      version: version.version,
+    },
+    createdAt: now,
+  });
+
+  return { ok: true as const, skillId: skill._id, versionId: version._id };
+}
+
+export async function deleteOwnedSkillVersionForUser(
+  ctx: MutationCtx,
+  args: {
+    actorUserId: Id<"users">;
+    slug: string;
+    version: string;
+  },
+) {
+  const actor = await requireActiveUserById(ctx, args.actorUserId);
+
+  const slug = args.slug.trim();
+  if (!slug) throw new ConvexError("Slug required");
+  const version = args.version.trim();
+  if (!version) throw new ConvexError("Version required");
+
+  const resolved = await resolveSkillBySlugOrAlias(ctx, slug);
+  const skill = resolved.skill;
+  if (!skill) throw new ConvexError("Skill not found");
+
+  await assertCanManageOwnedResource(ctx, {
+    actor,
+    ownerUserId: skill.ownerUserId,
+    ownerPublisherId: skill.ownerPublisherId,
+    allowedPublisherRoles: ["admin"],
+  });
+
+  const skillVersion = await ctx.db
+    .query("skillVersions")
+    .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", version))
+    .unique();
+  if (!skillVersion) throw new ConvexError("Skill version not found");
+
+  return await deleteOwnedSkillVersionForActor(ctx, actor, { versionId: skillVersion._id });
+}
+
+export const deleteOwnedVersionForUserInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    slug: v.string(),
+    version: v.string(),
+  },
+  handler: async (ctx, args) => {
+    return await deleteOwnedSkillVersionForUser(ctx, args);
+  },
+});
+
+function isSkillVersionRestorableByOwner(
+  version: Doc<"skillVersions"> | null | undefined,
+  skillId: Id<"skills">,
+  actorUserId: Id<"users">,
+): version is Doc<"skillVersions"> {
+  return Boolean(
+    version &&
+    version.skillId === skillId &&
+    version.softDeletedAt !== undefined &&
+    version.ownerDeletedAt !== undefined &&
+    version.softDeletedAt === version.ownerDeletedAt &&
+    version.ownerDeletedBy === actorUserId &&
+    !version.manualRevocation &&
+    !isKnownMaliciousSkillVersion(version),
+  );
+}
+
+export async function restoreOwnedSkillVersionForActor(
+  ctx: MutationCtx,
+  actor: Doc<"users">,
+  args: { versionId: Id<"skillVersions"> },
+) {
+  const version = await ctx.db.get(args.versionId);
+  if (!version) throw new ConvexError("Forbidden");
+
+  const skill = await ctx.db.get(version.skillId);
+  if (!skill) throw new ConvexError("Forbidden");
+
+  await assertCanManageOwnedResource(ctx, {
+    actor,
+    ownerUserId: skill.ownerUserId,
+    ownerPublisherId: skill.ownerPublisherId,
+    allowedPublisherRoles: ["admin"],
+  });
+
+  if (skill.softDeletedAt || (skill.moderationStatus ?? "active") !== "active") {
+    throw new ConvexError("This skill is unavailable and its versions cannot be restored.");
+  }
+  if (!isSkillVersionRestorableByOwner(version, skill._id, actor._id)) {
+    throw new ConvexError(
+      "This skill version was not withdrawn by this owner and cannot be restored.",
+    );
+  }
+
+  const now = Date.now();
+  await ctx.db.patch(version._id, {
+    softDeletedAt: undefined,
+    ownerDeletedAt: undefined,
+    ownerDeletedBy: undefined,
+  });
+  await ctx.db.insert("auditLogs", {
+    actorUserId: actor._id,
+    action: "skill.version.restore",
+    targetType: "skillVersion",
+    targetId: version._id,
+    metadata: {
+      skillId: skill._id,
+      slug: skill.slug,
+      version: version.version,
+    },
+    createdAt: now,
+  });
+
+  return { ok: true as const, skillId: skill._id, versionId: version._id };
+}
+
+export async function restoreOwnedSkillVersionForUser(
+  ctx: MutationCtx,
+  args: {
+    actorUserId: Id<"users">;
+    slug: string;
+    version: string;
+    ownerHandle?: string;
+  },
+) {
+  const actor = await requireActiveUserById(ctx, args.actorUserId);
+
+  const slug = args.slug.trim().toLowerCase();
+  if (!slug) throw new ConvexError("Slug required");
+  const version = args.version.trim();
+  if (!version) throw new ConvexError("Version required");
+  const ownerHandle = args.ownerHandle?.trim().replace(/^@+/, "") || undefined;
+
+  const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, slug, ownerHandle);
+  const skill = resolved.skill;
+  if (!skill) throw new ConvexError("Skill not found");
+
+  await assertCanManageOwnedResource(ctx, {
+    actor,
+    ownerUserId: skill.ownerUserId,
+    ownerPublisherId: skill.ownerPublisherId,
+    allowedPublisherRoles: ["admin"],
+  });
+
+  const skillVersion = await ctx.db
+    .query("skillVersions")
+    .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", version))
+    .unique();
+  if (!skillVersion) throw new ConvexError("Skill version not found");
+
+  return await restoreOwnedSkillVersionForActor(ctx, actor, { versionId: skillVersion._id });
+}
+
+export const restoreOwnedVersionForUserInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    slug: v.string(),
+    version: v.string(),
+    ownerHandle: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    return await restoreOwnedSkillVersionForUser(ctx, args);
+  },
+});
+
+export const restoreOwnedVersion = mutation({
+  args: { versionId: v.id("skillVersions") },
+  handler: async (ctx, args) => {
+    const { user } = await requireUser(ctx);
+    return await restoreOwnedSkillVersionForActor(ctx, user, args);
+  },
+});
+
+export async function revokeSkillVersionForUser(
+  ctx: MutationCtx,
+  args: {
+    actorUserId: Id<"users">;
+    slug: string;
+    version: string;
+    reason: string;
+    ownerHandle?: string;
+  },
+) {
+  const actor = await requireActiveUserById(ctx, args.actorUserId);
+  assertModerator(actor);
+
+  const slug = args.slug.trim().toLowerCase();
+  if (!slug) throw new ConvexError("Slug required");
+  const versionName = args.version.trim();
+  if (!versionName) throw new ConvexError("Version required");
+  const reason = trimModerationNote(args.reason);
+  const ownerHandle = args.ownerHandle?.trim().replace(/^@+/, "") || undefined;
+
+  const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, slug, ownerHandle, {
+    includeSoftDeleted: true,
+  });
+  if (resolved.ambiguous) {
+    throw new ConvexError("Slug is used by multiple publishers. Pass an owner handle.");
+  }
+  const skill = resolved.skill;
+  if (!skill) throw new ConvexError("Skill not found");
+
+  const version = await ctx.db
+    .query("skillVersions")
+    .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", versionName))
+    .unique();
+  if (!version) throw new ConvexError("Skill version not found");
+
+  if (version.manualRevocation) {
+    return {
+      ok: true as const,
+      slug: skill.slug,
+      version: version.version,
+      skillId: skill._id,
+      versionId: version._id,
+      alreadyRevoked: true,
+      replacementVersion:
+        skill.latestVersionId === version._id
+          ? null
+          : (skill.latestVersionSummary?.version ?? null),
+      skillHidden: Boolean(skill.softDeletedAt),
+    };
+  }
+
+  const isLatest =
+    skill.latestVersionId === version._id ||
+    skill.tags.latest === version._id ||
+    skill.latestVersionSummary?.version === version.version;
+  const replacement = isLatest
+    ? await findReplacementLatestSkillVersion(ctx, skill._id, version._id)
+    : null;
+  const now = Date.now();
+  const plan = buildSkillVersionRevocationPlan({
+    actorUserId: actor._id,
+    skill,
+    target: version,
+    replacement,
+    reason,
+    now,
+  });
+
+  if (replacement && !shouldPreserveExistingModerationLock(skill)) {
+    const owner = skill.ownerUserId ? await ctx.db.get(skill.ownerUserId) : null;
+    Object.assign(
+      plan.skillPatch,
+      buildScannerModerationPatchFromVersion({
+        owner,
+        version: replacement,
+        now,
+      }),
+    );
+  }
+
+  await ctx.db.patch(version._id, plan.versionPatch);
+  const nextSkill = { ...skill, ...plan.skillPatch };
+  await ctx.db.patch(skill._id, plan.skillPatch);
+  await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+  await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
+
+  if (plan.isLatest) {
+    if (replacement) {
+      await setSkillEmbeddingsLatestVersion(
+        ctx,
+        skill._id,
+        replacement._id,
+        now,
+        Boolean(nextSkill.softDeletedAt),
+      );
+    } else {
+      await clearSkillEmbeddingsLatestVersion(ctx, skill._id, now);
+      await setSkillEmbeddingsSoftDeleted(ctx, skill._id, true, now);
+    }
+  }
+  await syncSkillSearchDigestForSkillDoc(ctx, nextSkill);
+
+  await ctx.db.insert("auditLogs", {
+    actorUserId: actor._id,
+    action: "skill.version.revoke",
+    targetType: "skillVersion",
+    targetId: version._id,
+    metadata: {
+      skillId: skill._id,
+      slug: skill.slug,
+      version: version.version,
+      reason,
+      replacementVersion: replacement?.version ?? null,
+      skillHidden: Boolean(nextSkill.softDeletedAt),
+    },
+    createdAt: now,
+  });
+
+  return {
+    ok: true as const,
+    slug: skill.slug,
+    version: version.version,
+    skillId: skill._id,
+    versionId: version._id,
+    alreadyRevoked: false,
+    replacementVersion: replacement?.version ?? null,
+    skillHidden: Boolean(nextSkill.softDeletedAt),
+  };
+}
+
+export const revokeSkillVersionForUserInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    slug: v.string(),
+    version: v.string(),
+    reason: v.string(),
+    ownerHandle: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    return await revokeSkillVersionForUser(ctx, args);
+  },
+});
+
+export const deleteOwnedVersion = mutation({
+  args: { versionId: v.id("skillVersions") },
+  handler: async (ctx, args) => {
+    const { user } = await requireUser(ctx);
+    return await deleteOwnedSkillVersionForActor(ctx, user, args);
   },
 });
 
 export const publishVersion: ReturnType<typeof action> = action({
   args: {
     ownerHandle: v.optional(v.string()),
+    sourceOwnerHandle: v.optional(v.string()),
     // Explicit opt-in from the client to migrate an existing skill's owner
     // when `ownerHandle` differs from the skill's current owner. Without this
     // flag, a mismatching Owner selector is treated as a slug collision so
@@ -8394,42 +8282,51 @@ export const publishVersion: ReturnType<typeof action> = action({
     migrateOwner: v.optional(v.boolean()),
     slug: v.string(),
     displayName: v.string(),
-    // Skill icon hint chosen by the publisher in the publish form. Stored as
-    // a protocol-prefixed string (e.g. `lucide:Plug`). Unknown values are
-    // silently dropped server-side; see lib/skillIcon.ts.
+    // Legacy cached clients may still send this; accept and ignore it.
     icon: v.optional(v.string()),
     version: v.string(),
     changelog: v.string(),
     acceptLicenseTerms: v.optional(v.boolean()),
     tags: v.optional(v.array(v.string())),
+    categories: v.optional(v.array(v.string())),
+    topics: v.optional(v.array(v.string())),
+    summary: v.optional(v.string()),
     forkOf: v.optional(
       v.object({
         slug: v.string(),
+        ownerHandle: v.optional(v.string()),
         version: v.optional(v.string()),
       }),
     ),
-    files: v.array(
-      v.object({
-        path: v.string(),
-        size: v.number(),
-        storageId: v.id("_storage"),
-        sha256: v.string(),
-        contentType: v.optional(v.string()),
-      }),
-    ),
+    files: storedFilesValidator,
   },
-  handler: async (ctx, args): Promise<PublishResult> => {
+  handler: async (ctx, args): Promise<SkillPublishResult> => {
     if (args.acceptLicenseTerms !== true) {
       throw new ConvexError("MIT-0 license terms must be accepted to publish skills");
     }
-    const { userId } = await requireUserFromAction(ctx);
+    const { userId, user } = await requireUserFromAction(ctx);
     const target = (await ctx.runMutation(internal.publishers.resolvePublishTargetForUserInternal, {
       actorUserId: userId,
       ownerHandle: args.ownerHandle,
       minimumRole: "publisher",
-    })) as { publisherId: Id<"publishers"> };
-    return publishVersionForUser(ctx, userId, args, {
+    })) as { publisherId: Id<"publishers">; handle: string };
+    const sourceOwnerHandle =
+      args.migrateOwner === true
+        ? args.sourceOwnerHandle?.trim() || user.handle?.trim() || undefined
+        : undefined;
+    const source =
+      sourceOwnerHandle && sourceOwnerHandle !== args.ownerHandle
+        ? ((await ctx.runMutation(internal.publishers.resolvePublishTargetForUserInternal, {
+            actorUserId: userId,
+            ownerHandle: sourceOwnerHandle,
+            minimumRole: "publisher",
+          })) as { publisherId: Id<"publishers"> })
+        : null;
+    const { icon: _legacyIcon, ...publishArgs } = args;
+    return publishVersionForUser(ctx, userId, publishArgs, {
       ownerPublisherId: target.publisherId,
+      ownerHandle: target.handle,
+      sourceOwnerPublisherId: source?.publisherId,
       migrateOwner: args.migrateOwner,
     });
   },
@@ -8442,10 +8339,28 @@ export const generateChangelogPreview = action({
     readmeText: v.string(),
     filePaths: v.optional(v.array(v.string())),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ changelog: string; source: "auto" }> => {
     await requireUserFromAction(ctx);
+    const slug = args.slug.trim().toLowerCase();
+    const skill: Doc<"skills"> | null = await ctx.runQuery(internal.skills.getSkillBySlugInternal, {
+      slug,
+    });
+    const previous: Doc<"skillVersions"> | null = skill?.latestVersionId
+      ? await ctx.runQuery(internal.skillFileReads.getVersionByIdInternal, {
+          versionId: skill.latestVersionId,
+        })
+      : null;
+    // Changelog generation reads files and sends them to an external provider.
+    // Apply the same access check as direct file reads before either can happen.
+    if (
+      previous &&
+      (previous.skillId !== skill?._id || !(await canReadSkillVersionFiles(ctx, previous)))
+    ) {
+      throw new ConvexError("Version not available");
+    }
     const changelog = await buildChangelogPreview(ctx, {
-      slug: args.slug.trim().toLowerCase(),
+      slug,
+      previous,
       version: args.version.trim(),
       readmeText: args.readmeText,
       filePaths: args.filePaths?.map((value) => value.trim()).filter(Boolean),
@@ -8453,42 +8368,6 @@ export const generateChangelogPreview = action({
     return { changelog, source: "auto" as const };
   },
 });
-
-async function canReadSkillVersionFiles(ctx: ActionCtx, version: Doc<"skillVersions">) {
-  const skill = (await ctx.runQuery(internal.skills.getSkillByIdInternal, {
-    skillId: version.skillId,
-  })) as Doc<"skills"> | null;
-  if (!skill) return false;
-
-  const authUserId = await getOptionalActiveAuthUserIdFromAction(ctx);
-  if (authUserId) {
-    if (isDirectSkillOwner(skill, authUserId) && !skill.softDeletedAt && !version.softDeletedAt) {
-      return true;
-    }
-    if (skill.ownerPublisherId && !skill.softDeletedAt && !version.softDeletedAt) {
-      const canAccessOwnerScope = (await ctx.runQuery(
-        internal.publishers.canAccessOwnerScopeInternal,
-        {
-          publisherId: skill.ownerPublisherId,
-          userId: authUserId,
-          allowedPublisherRoles: ["publisher"],
-          legacyOwnerUserId: skill.ownerUserId,
-        },
-      )) as boolean;
-      if (canAccessOwnerScope) {
-        return true;
-      }
-    }
-    const actor = (await ctx.runQuery(internal.users.getByIdInternal, {
-      userId: authUserId,
-    })) as Doc<"users"> | null;
-    if (actor?.role === "admin" || actor?.role === "moderator") return true;
-  }
-
-  if (skill.softDeletedAt || version.softDeletedAt) return false;
-
-  return Boolean(toPublicSkill(skill));
-}
 
 async function canReadGitHubSkillContent(ctx: QueryCtx, skill: Doc<"skills">) {
   const authUserId = await getOptionalActiveAuthUserId(ctx);
@@ -8530,7 +8409,11 @@ export const getGitHubSkillContent = query({
 
     const source = await ctx.db.get(content.githubSourceId);
     const resultSource = source
-      ? buildGitHubMarkdownSourceBaseUrl(source.repo, content.githubCommit, content.githubPath)
+      ? buildGitHubMarkdownSourceBaseUrl(
+          skill.githubCurrentRepo ?? source.repo,
+          content.githubCommit,
+          content.githubPath,
+        )
       : undefined;
 
     if (args.kind === "skill-card") {
@@ -8566,29 +8449,13 @@ function buildGitHubMarkdownSourceBaseUrl(repo: string, commit: string, githubPa
   return `https://github.com/${encodedRepo}/blob/${encodeURIComponent(commit)}${encodedPath}`;
 }
 
-export const getReadme: ReturnType<typeof action> = action({
-  args: { versionId: v.id("skillVersions") },
-  handler: async (ctx, args): Promise<ReadmeResult> => {
-    const version = (await ctx.runQuery(internal.skills.getVersionByIdInternal, {
-      versionId: args.versionId,
-    })) as Doc<"skillVersions"> | null;
-    if (!version) throw new ConvexError("Version not found");
-    if (!(await canReadSkillVersionFiles(ctx, version))) {
-      throw new ConvexError("Version not available");
-    }
-    const readmeFile = version.files.find(
-      (file) => file.path.toLowerCase() === "skill.md" || file.path.toLowerCase() === "skills.md",
-    );
-    if (!readmeFile) throw new ConvexError("SKILL.md not found");
-    const text = await fetchText(ctx, readmeFile.storageId);
-    return { path: readmeFile.path, text };
-  },
-});
+// Retain the existing public RPC name for older clients.
+export { getReadme } from "./skillReadme";
 
 export const getSkillCard: ReturnType<typeof action> = action({
   args: { versionId: v.id("skillVersions") },
   handler: async (ctx, args): Promise<FileTextResult> => {
-    const version = (await ctx.runQuery(internal.skills.getVersionByIdInternal, {
+    const version = (await ctx.runQuery(internal.skillFileReads.getVersionByIdInternal, {
       versionId: args.versionId,
     })) as Doc<"skillVersions"> | null;
     if (!version) throw new ConvexError("Version not found");
@@ -8597,7 +8464,7 @@ export const getSkillCard: ReturnType<typeof action> = action({
     }
 
     const fingerprintEntries = (await ctx.runQuery(
-      internal.skills.listVersionFingerprintsInternal,
+      internal.skillFileReads.listVersionFingerprintsInternal,
       {
         skillVersionId: version._id,
       },
@@ -8621,7 +8488,7 @@ export const getSkillCard: ReturnType<typeof action> = action({
 export const getFileText: ReturnType<typeof action> = action({
   args: { versionId: v.id("skillVersions"), path: v.string() },
   handler: async (ctx, args): Promise<FileTextResult> => {
-    const version = (await ctx.runQuery(internal.skills.getVersionByIdInternal, {
+    const version = (await ctx.runQuery(internal.skillFileReads.getVersionByIdInternal, {
       versionId: args.versionId,
     })) as Doc<"skillVersions"> | null;
     if (!version) throw new ConvexError("Version not found");
@@ -8644,16 +8511,60 @@ export const getFileText: ReturnType<typeof action> = action({
   },
 });
 
+export const getFilePreview: ReturnType<typeof action> = action({
+  args: { versionId: v.id("skillVersions"), path: v.string() },
+  handler: async (ctx, args): Promise<FilePreviewResult> => {
+    const version = (await ctx.runQuery(internal.skillFileReads.getVersionByIdInternal, {
+      versionId: args.versionId,
+    })) as Doc<"skillVersions"> | null;
+    if (!version) throw new ConvexError("Version not found");
+    if (!(await canReadSkillVersionFiles(ctx, version))) {
+      throw new ConvexError("Version not available");
+    }
+
+    const normalizedPath = args.path.trim();
+    const normalizedLower = normalizedPath.toLowerCase();
+    const file =
+      version.files.find((entry) => entry.path === normalizedPath) ??
+      version.files.find((entry) => entry.path.toLowerCase() === normalizedLower);
+    if (!file) throw new ConvexError("File not found");
+
+    if (file.size > MAX_DIFF_FILE_BYTES) {
+      return {
+        path: file.path,
+        text: null,
+        size: file.size,
+        sha256: file.sha256,
+      };
+    }
+
+    const blob = await ctx.storage.get(file.storageId);
+    if (!blob) throw new ConvexError("File missing in storage");
+    const text = decodeUtf8Text(new Uint8Array(await blob.arrayBuffer()));
+    return { path: file.path, text, size: file.size, sha256: file.sha256 };
+  },
+});
+
 export const resolveVersionByHash = query({
-  args: { slug: v.string(), hash: v.string() },
+  args: { slug: v.string(), hash: v.string(), ownerHandle: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const slug = args.slug.trim().toLowerCase();
     const hash = args.hash.trim().toLowerCase();
     if (!slug || !/^[a-f0-9]{64}$/.test(hash)) return null;
 
-    const resolved = await resolveSkillBySlugOrAlias(ctx, slug);
+    const resolved = args.ownerHandle
+      ? await resolveSkillBySlugOrAliasForOwner(ctx, slug, args.ownerHandle)
+      : await resolveSkillBySlugOrAlias(ctx, slug);
+    if (resolved.ambiguous) {
+      return {
+        match: null,
+        latestVersion: null,
+        ambiguous: true as const,
+        ambiguousMatches: resolved.ambiguousMatches,
+      };
+    }
     const skill = resolved.skill;
-    if (!skill) return null;
+    if (!skill || !(await getPublicSkillMetadataOwner(ctx, skill))) return null;
 
     const latestVersionDoc = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
     const latestVersion = isPublicSkillVersionAvailableForSkill(latestVersionDoc, skill._id)
@@ -8667,13 +8578,15 @@ export const resolveVersionByHash = query({
 
     let match: { version: string } | null = null;
     if (fingerprintMatches.length > 0) {
-      const newest = fingerprintMatches.reduce(
-        (best, entry) => (entry.createdAt > best.createdAt ? entry : best),
-        fingerprintMatches[0] as (typeof fingerprintMatches)[number],
-      );
-      const version = await ctx.db.get(newest.versionId);
-      if (version && !version.softDeletedAt) {
-        match = { version: version.version };
+      // Staged publishes already have fingerprint rows. A newer withheld match
+      // must not hide an older published version with the same content.
+      const newestFirst = [...fingerprintMatches].sort((a, b) => b.createdAt - a.createdAt);
+      for (const entry of newestFirst) {
+        const version = await ctx.db.get(entry.versionId);
+        if (version && isPublicSkillVersionAvailableForSkill(version, skill._id)) {
+          match = { version: version.version };
+          break;
+        }
       }
     }
 
@@ -8685,7 +8598,7 @@ export const resolveVersionByHash = query({
         .take(200);
 
       for (const version of versions) {
-        if (version.softDeletedAt) continue;
+        if (!isPublicSkillVersionAvailableForSkill(version, skill._id)) continue;
         if (typeof version.fingerprint === "string" && version.fingerprint === hash) {
           match = { version: version.version };
           break;
@@ -8711,6 +8624,101 @@ export const resolveVersionByHash = query({
   },
 });
 
+async function updateSkillTagsForActor(
+  ctx: MutationCtx,
+  actor: Doc<"users">,
+  skill: Doc<"skills">,
+  tags: Array<{ tag: string; versionId: Id<"skillVersions"> }>,
+) {
+  if (actor.role !== "admin" && actor.role !== "moderator") {
+    await assertCanManageOwnedResource(ctx, {
+      actor,
+      ownerUserId: skill.ownerUserId,
+      ownerPublisherId: skill.ownerPublisherId,
+      allowedPublisherRoles: ["admin"],
+    });
+  }
+
+  const versionsById = new Map<Id<"skillVersions">, Doc<"skillVersions">>();
+  for (const entry of tags) {
+    let version = versionsById.get(entry.versionId) ?? null;
+    if (!version) {
+      version = await ctx.db.get(entry.versionId);
+      if (version) versionsById.set(entry.versionId, version);
+    }
+    if (!isPublicSkillVersionAvailableForSkill(version, skill._id)) {
+      throw new Error("Version not found");
+    }
+  }
+
+  const nextTags = { ...skill.tags };
+  for (const entry of tags) {
+    nextTags[entry.tag] = entry.versionId;
+  }
+
+  const changedTags = tags.filter((entry) => skill.tags[entry.tag] !== entry.versionId);
+  if (changedTags.length === 0) return { ok: true as const, skillId: skill._id };
+
+  let latestEntry: (typeof tags)[number] | undefined;
+  for (const entry of tags) {
+    if (entry.tag === "latest") latestEntry = entry;
+  }
+  const now = Date.now();
+  const patch: Partial<Doc<"skills">> = {
+    tags: nextTags,
+    latestVersionId: latestEntry ? latestEntry.versionId : skill.latestVersionId,
+    updatedAt: now,
+  };
+
+  // Keep latestVersionSummary in sync when the latest tag is repointed.
+  if (latestEntry && latestEntry.versionId !== skill.latestVersionId) {
+    const version = versionsById.get(latestEntry.versionId)!;
+    patch.latestVersionSummary = {
+      version: version.version,
+      createdAt: version.createdAt,
+      changelog: version.changelog,
+      changelogSource: version.changelogSource,
+      description: skillSummaryFromSkillVersion(version),
+      clawdis: version.parsed?.clawdis,
+    };
+  }
+
+  await ctx.db.patch(skill._id, patch);
+
+  if (
+    latestEntry &&
+    latestEntry.versionId !== skill.latestVersionId &&
+    shouldSyncModerationFromLatestVersion(skill)
+  ) {
+    await syncSkillModerationFromLatestVersion(
+      ctx,
+      { ...skill, latestVersionId: latestEntry.versionId },
+      now,
+    );
+  }
+
+  if (latestEntry) {
+    await setSkillEmbeddingsLatestVersion(ctx, skill._id, latestEntry.versionId, now);
+  }
+
+  await ctx.db.insert("auditLogs", {
+    actorUserId: actor._id,
+    action: "skill.tags.update",
+    targetType: "skill",
+    targetId: skill._id,
+    metadata: {
+      slug: skill.slug,
+      previous: Object.fromEntries(
+        changedTags.map((entry) => [entry.tag, skill.tags[entry.tag] ?? null]),
+      ),
+      next: Object.fromEntries(changedTags.map((entry) => [entry.tag, entry.versionId])),
+    },
+    createdAt: now,
+  });
+
+  return { ok: true as const, skillId: skill._id };
+}
+
 export const updateTags = mutation({
   args: {
     skillId: v.id("skills"),
@@ -8720,66 +8728,55 @@ export const updateTags = mutation({
     const { user } = await requireUser(ctx);
     const skill = await ctx.db.get(args.skillId);
     if (!skill) throw new Error("Skill not found");
-    if (skill.ownerUserId !== user._id) {
-      assertModerator(user);
-    }
+    return await updateSkillTagsForActor(ctx, user, skill, args.tags);
+  },
+});
 
-    const versionsById = new Map<Id<"skillVersions">, Doc<"skillVersions">>();
-    for (const entry of args.tags) {
-      let version = versionsById.get(entry.versionId) ?? null;
-      if (!version) {
-        version = await ctx.db.get(entry.versionId);
-        if (version) versionsById.set(entry.versionId, version);
-      }
-      if (!isPublicSkillVersionAvailableForSkill(version, skill._id)) {
-        throw new Error("Version not found");
-      }
-    }
+export const setSkillTagForUserInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    slug: v.string(),
+    tag: v.string(),
+    version: v.string(),
+    ownerHandle: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
 
-    const nextTags = { ...skill.tags };
-    for (const entry of args.tags) {
-      nextTags[entry.tag] = entry.versionId;
-    }
+    const slug = args.slug.trim().toLowerCase();
+    if (!slug) throw new ConvexError("Slug required");
+    const requestedTag = args.tag.trim();
+    const normalizedTag =
+      requestedTag.toLowerCase() === "latest"
+        ? "latest"
+        : (normalizeSkillTags([requestedTag])?.[0] ?? "");
+    if (!normalizedTag) throw new ConvexError("Valid tag required");
+    const versionName = args.version.trim();
+    if (!versionName) throw new ConvexError("Version required");
+    const ownerHandle = args.ownerHandle?.trim().replace(/^@+/, "") || undefined;
 
-    const latestEntry = args.tags.find((entry) => entry.tag === "latest");
-    const now = Date.now();
-    const patch: Partial<Doc<"skills">> = {
-      tags: nextTags,
-      latestVersionId: latestEntry ? latestEntry.versionId : skill.latestVersionId,
-      updatedAt: now,
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, slug, ownerHandle);
+    if (resolved.ambiguous) {
+      throw new ConvexError("Slug is used by multiple publishers. Pass an owner handle.");
+    }
+    const skill = resolved.skill;
+    if (!skill) throw new ConvexError("Skill not found");
+
+    const version = await ctx.db
+      .query("skillVersions")
+      .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", versionName))
+      .unique();
+    if (!version) throw new ConvexError("Skill version not found");
+
+    await updateSkillTagsForActor(ctx, actor, skill, [
+      { tag: normalizedTag, versionId: version._id },
+    ]);
+    return {
+      ok: true as const,
+      slug: skill.slug,
+      tag: normalizedTag,
+      version: version.version,
     };
-
-    // Keep latestVersionSummary in sync when the latest tag is repointed
-    if (latestEntry && latestEntry.versionId !== skill.latestVersionId) {
-      const version = versionsById.get(latestEntry.versionId)!;
-      patch.latestVersionSummary = {
-        version: version.version,
-        createdAt: version.createdAt,
-        changelog: version.changelog,
-        changelogSource: version.changelogSource,
-        clawdis: version.parsed?.clawdis,
-        apiKeyRequired: version.apiKeyRequired,
-      };
-      patch.capabilityTags = version.capabilityTags;
-    }
-
-    await ctx.db.patch(skill._id, patch);
-
-    if (
-      latestEntry &&
-      latestEntry.versionId !== skill.latestVersionId &&
-      shouldSyncModerationFromLatestVersion(skill)
-    ) {
-      await syncSkillModerationFromLatestVersion(
-        ctx,
-        { ...skill, latestVersionId: latestEntry.versionId },
-        now,
-      );
-    }
-
-    if (latestEntry) {
-      await setSkillEmbeddingsLatestVersion(ctx, skill._id, latestEntry.versionId, now);
-    }
   },
 });
 
@@ -8792,8 +8789,13 @@ export const deleteTags = mutation({
     const { user } = await requireUser(ctx);
     const skill = await ctx.db.get(args.skillId);
     if (!skill) throw new Error("Skill not found");
-    if (skill.ownerUserId !== user._id) {
-      assertModerator(user);
+    if (user.role !== "admin" && user.role !== "moderator") {
+      await assertCanManageOwnedResource(ctx, {
+        actor: user,
+        ownerUserId: skill.ownerUserId,
+        ownerPublisherId: skill.ownerPublisherId,
+        allowedPublisherRoles: ["admin"],
+      });
     }
 
     const nextTags = { ...skill.tags };
@@ -8847,6 +8849,81 @@ export const updateSummary = mutation({
   },
 });
 
+export const setCatalogMetadata = mutation({
+  args: {
+    skillId: v.id("skills"),
+    categories: v.optional(v.array(v.string())),
+    topics: v.array(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const { user } = await requireUser(ctx);
+    const skill = await ctx.db.get(args.skillId);
+    if (!skill) throw new ConvexError("Skill not found");
+    if (user.role !== "admin" && user.role !== "moderator") {
+      await assertCanManageOwnedResource(ctx, {
+        actor: user,
+        ownerUserId: skill.ownerUserId,
+        ownerPublisherId: skill.ownerPublisherId,
+        allowedPublisherRoles: ["admin"],
+      });
+    }
+
+    let categories: string[];
+    let topics: string[];
+    try {
+      categories = resolveSkillCategories({ declared: args.categories });
+      topics = normalizeCatalogTopics(args.topics);
+    } catch (error) {
+      throw new ConvexError(error instanceof Error ? error.message : "Invalid catalog metadata");
+    }
+
+    const now = Date.now();
+    const nextSkill = {
+      ...skill,
+      categories,
+      topics: topics.length ? topics : undefined,
+      inferredCategories: undefined,
+      inferredTopics: undefined,
+      inferredFromVersionId: undefined,
+      inferredCategoryConfidence: undefined,
+      inferredTopicConfidence: undefined,
+      inferredClassifierVersion: undefined,
+      inferredTopicClassifierVersion: undefined,
+      inferredInputHash: undefined,
+      inferredTopicInputHash: undefined,
+      inferredAt: undefined,
+      updatedAt: now,
+    };
+    await ctx.db.patch(skill._id, {
+      categories: nextSkill.categories,
+      topics: nextSkill.topics,
+      inferredCategories: nextSkill.inferredCategories,
+      inferredTopics: nextSkill.inferredTopics,
+      inferredFromVersionId: nextSkill.inferredFromVersionId,
+      inferredCategoryConfidence: nextSkill.inferredCategoryConfidence,
+      inferredTopicConfidence: nextSkill.inferredTopicConfidence,
+      inferredClassifierVersion: nextSkill.inferredClassifierVersion,
+      inferredTopicClassifierVersion: nextSkill.inferredTopicClassifierVersion,
+      inferredInputHash: nextSkill.inferredInputHash,
+      inferredTopicInputHash: nextSkill.inferredTopicInputHash,
+      inferredAt: nextSkill.inferredAt,
+      updatedAt: now,
+    });
+    await syncSkillSearchDigestForSkillDoc(ctx, nextSkill);
+    await ctx.db.insert("auditLogs", {
+      actorUserId: user._id,
+      action: "skill.catalog_metadata.set",
+      targetType: "skill",
+      targetId: skill._id,
+      metadata: {
+        previous: { categories: skill.categories, topics: skill.topics },
+        next: { categories: nextSkill.categories, topics: nextSkill.topics },
+      },
+      createdAt: now,
+    });
+  },
+});
+
 export const setRedactionApproved = mutation({
   args: { skillId: v.id("skills"), approved: v.boolean() },
   handler: async (ctx, args) => {
@@ -8888,135 +8965,40 @@ export const setBatch = mutation({
     assertModerator(user);
     const skill = await ctx.db.get(args.skillId);
     if (!skill) throw new Error("Skill not found");
-    const existingBadges = await getSkillBadgeMap(ctx, skill._id);
-    const previousHighlighted = isSkillHighlighted({ badges: existingBadges });
     const nextBatch = args.batch?.trim() || undefined;
-    const nextHighlighted = nextBatch === "highlighted";
-    const now = Date.now();
-
-    if (nextHighlighted) {
-      await upsertSkillBadge(ctx, skill._id, "highlighted", user._id, now);
-    } else {
-      await removeSkillBadge(ctx, skill._id, "highlighted");
-    }
-
-    await ctx.db.patch(skill._id, {
-      batch: nextBatch,
-      updatedAt: now,
-    });
-    await ctx.db.insert("auditLogs", {
-      actorUserId: user._id,
-      action: "badge.highlighted",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: { highlighted: nextHighlighted },
-      createdAt: now,
-    });
-
-    if (nextHighlighted && !previousHighlighted) {
-      void queueHighlightedWebhook(ctx, skill._id);
-    }
+    await setSkillFeaturedForActor(ctx, user, skill, nextBatch);
   },
 });
 
-export const setSkillManualOverride = mutation({
+export const setSkillFeaturedForUserInternal = internalMutation({
   args: {
-    skillId: v.id("skills"),
-    note: v.string(),
+    actorUserId: v.id("users"),
+    slug: v.string(),
+    ownerHandle: v.optional(v.string()),
+    featured: v.boolean(),
   },
   handler: async (ctx, args) => {
-    const { user } = await requireUser(ctx);
-    assertModerator(user);
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
+    assertModerator(actor);
 
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) throw new ConvexError("Skill not found");
-    if (skill.softDeletedAt || skill.moderationStatus === "removed") {
-      throw new ConvexError("Removed skills cannot be manually unflagged.");
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, args.slug, args.ownerHandle);
+    if (resolved.ambiguous) {
+      throw new ConvexError(
+        "Slug is used by multiple publishers. Use an owner-qualified skill URL.",
+      );
     }
-    if (!canApplySkillManualOverride(skill)) {
-      throw new ConvexError("Skill is not currently suspicious.");
-    }
-
-    const now = Date.now();
-    const manualOverride = buildManualOverrideRecord({
-      note: args.note,
-      reviewerUserId: user._id,
-      updatedAt: now,
-    });
-
-    const patch = applyManualOverrideToSkillPatch({
-      basePatch: buildPreservedSkillModerationPatch(skill),
-      override: manualOverride,
-      now,
-    });
-
-    await ctx.db.patch(skill._id, {
-      manualOverride,
-      ...patch,
-    });
-    const nextSkill = { ...skill, manualOverride, ...patch };
-    await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-
-    await ctx.db.insert("auditLogs", {
-      actorUserId: user._id,
-      action: "skill.manual_override.set",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: {
-        verdict: manualOverride.verdict,
-        note: manualOverride.note,
-        previousReason: skill.moderationReason ?? null,
-        previousVerdict: skill.moderationVerdict ?? null,
-      },
-      createdAt: now,
-    });
-
-    return { ok: true, manualOverride };
-  },
-});
-
-export const clearSkillManualOverride = mutation({
-  args: {
-    skillId: v.id("skills"),
-    note: v.string(),
-  },
-  handler: async (ctx, args) => {
-    const { user } = await requireUser(ctx);
-    assertModerator(user);
-
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) throw new ConvexError("Skill not found");
-    if (!skill.manualOverride) {
-      throw new ConvexError("Skill does not have a manual override.");
+    const skill = resolved.skill;
+    if (!skill || skill.softDeletedAt || skill.moderationStatus === "removed") {
+      throw new ConvexError("Skill not found");
     }
 
-    const now = Date.now();
-    const note = trimManualOverrideNote(args.note);
-    const previousOverride = skill.manualOverride;
-
-    await ctx.db.patch(skill._id, {
-      manualOverride: undefined,
-      updatedAt: now,
-    });
-
-    await ctx.db.insert("auditLogs", {
-      actorUserId: user._id,
-      action: "skill.manual_override.clear",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: {
-        note,
-        previousVerdict: previousOverride.verdict,
-        previousNote: previousOverride.note,
-        previousReviewerUserId: previousOverride.reviewerUserId,
-        previousUpdatedAt: previousOverride.updatedAt,
-      },
-      createdAt: now,
-    });
-
-    await syncSkillModerationFromLatestVersion(ctx, { ...skill, manualOverride: undefined }, now);
-
-    return { ok: true };
+    const result = await setSkillFeaturedForActor(
+      ctx,
+      actor,
+      skill,
+      args.featured ? "highlighted" : undefined,
+    );
+    return { ...result, ownerHandle: args.ownerHandle ?? null };
   },
 });
 
@@ -9033,7 +9015,7 @@ export const setSoftDeleted = mutation({
     if (!skill) throw new Error("Skill not found");
 
     const now = Date.now();
-    const note = args.reason ? trimManualOverrideNote(args.reason) : undefined;
+    const note = args.reason ? trimModerationNote(args.reason) : undefined;
     if (!note) {
       throw new ConvexError(
         args.deleted ? "Hide reason is required." : "Restore reason is required.",
@@ -9106,10 +9088,11 @@ export const renameOwnedSkill = mutation({
   args: {
     slug: v.string(),
     newSlug: v.string(),
+    ownerHandle: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const { user } = await requireUser(ctx);
-    return renameOwnedSkillByActor(ctx, user._id, args.slug, args.newSlug);
+    return renameOwnedSkillByActor(ctx, user._id, args.slug, args.newSlug, args.ownerHandle);
   },
 });
 
@@ -9117,10 +9100,41 @@ export const mergeOwnedSkillIntoCanonical = mutation({
   args: {
     sourceSlug: v.string(),
     targetSlug: v.string(),
+    sourceOwnerHandle: v.optional(v.string()),
+    targetOwnerHandle: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const { user } = await requireUser(ctx);
-    return mergeOwnedSkillIntoCanonicalByActor(ctx, user._id, args.sourceSlug, args.targetSlug);
+    return mergeOwnedSkillIntoCanonicalByActor(
+      ctx,
+      user._id,
+      args.sourceSlug,
+      args.targetSlug,
+      args.sourceOwnerHandle,
+      args.targetOwnerHandle,
+    );
+  },
+});
+
+export const setOwnedSkillSoftDeleted = mutation({
+  args: {
+    skillId: v.id("skills"),
+  },
+  handler: async (ctx, args) => {
+    const { user } = await requireUser(ctx);
+    const skill = await ctx.db.get(args.skillId);
+    if (!skill) throw new ConvexError("Skill not found");
+    await assertCanManageOwnedResource(ctx, {
+      actor: user,
+      ownerUserId: skill.ownerUserId,
+      ownerPublisherId: skill.ownerPublisherId,
+      allowedPublisherRoles: ["admin"],
+    });
+    return setSkillSoftDeletedByActor(ctx, {
+      userId: user._id,
+      skillId: skill._id,
+      deleted: true,
+    });
   },
 });
 
@@ -9129,9 +9143,16 @@ export const renameOwnedSkillInternal = internalMutation({
     actorUserId: v.id("users"),
     slug: v.string(),
     newSlug: v.string(),
+    ownerHandle: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    return renameOwnedSkillByActor(ctx, args.actorUserId, args.slug, args.newSlug);
+    return renameOwnedSkillByActor(
+      ctx,
+      args.actorUserId,
+      args.slug,
+      args.newSlug,
+      args.ownerHandle,
+    );
   },
 });
 
@@ -9140,6 +9161,8 @@ export const mergeOwnedSkillIntoCanonicalInternal = internalMutation({
     actorUserId: v.id("users"),
     sourceSlug: v.string(),
     targetSlug: v.string(),
+    sourceOwnerHandle: v.optional(v.string()),
+    targetOwnerHandle: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     return mergeOwnedSkillIntoCanonicalByActor(
@@ -9147,12 +9170,69 @@ export const mergeOwnedSkillIntoCanonicalInternal = internalMutation({
       args.actorUserId,
       args.sourceSlug,
       args.targetSlug,
+      args.sourceOwnerHandle,
+      args.targetOwnerHandle,
     );
   },
 });
 
+export const mergeSamePublisherDuplicateSkillByIdInternal = internalMutation({
+  args: {
+    sourceSkillId: v.id("skills"),
+    targetSkillId: v.id("skills"),
+    expectedSlug: v.string(),
+    expectedSourceVersionId: v.id("skillVersions"),
+    expectedTargetVersionId: v.id("skillVersions"),
+    expectedTargetVersion: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const source = await ctx.db.get(args.sourceSkillId);
+    const target = await ctx.db.get(args.targetSkillId);
+    if (!source || !target) throw new ConvexError("Duplicate repair skill not found");
+    if (
+      source.softDeletedAt &&
+      source.canonicalSkillId === target._id &&
+      source.forkOf?.skillId === target._id
+    ) {
+      return { ok: true as const, alreadyMerged: true as const };
+    }
+    if (source.softDeletedAt || target.softDeletedAt) {
+      throw new ConvexError("Duplicate repair requires two active skills");
+    }
+    if (
+      !source.ownerPublisherId ||
+      source.ownerPublisherId !== target.ownerPublisherId ||
+      source.slug !== target.slug ||
+      source.slug !== args.expectedSlug
+    ) {
+      throw new ConvexError("Duplicate repair invariant changed before apply");
+    }
+    if (
+      source.latestVersionId !== args.expectedSourceVersionId ||
+      target.latestVersionId !== args.expectedTargetVersionId
+    ) {
+      throw new ConvexError("Duplicate repair lineage changed before apply");
+    }
+    const targetVersion = target.latestVersionId ? await ctx.db.get(target.latestVersionId) : null;
+    if (targetVersion?.version !== args.expectedTargetVersion) {
+      throw new ConvexError("Duplicate repair target version changed before apply");
+    }
+
+    const result = await mergeOwnedSkillIntoCanonicalByActor(
+      ctx,
+      target.ownerUserId,
+      source.slug,
+      target.slug,
+      undefined,
+      undefined,
+      { sourceSkillId: source._id, targetSkillId: target._id },
+    );
+    return { ...result, alreadyMerged: false as const };
+  },
+});
+
 async function canManageSkillOwnerForActor(
-  ctx: MutationCtx,
+  ctx: QueryCtx | MutationCtx,
   actor: Doc<"users">,
   skill: Pick<Doc<"skills">, "ownerUserId" | "ownerPublisherId">,
 ) {
@@ -9176,6 +9256,7 @@ async function renameOwnedSkillByActor(
   actorUserId: Id<"users">,
   sourceSlugArg: string,
   newSlugArg: string,
+  ownerHandle?: string,
 ) {
   const user = await ctx.db.get(actorUserId);
   if (!user || user.deletedAt || user.deactivatedAt) {
@@ -9189,7 +9270,7 @@ async function renameOwnedSkillByActor(
   // reserved-word blocklist, no consecutive hyphens.
   const newSlug = assertValidSkillSlug(newSlugArg);
 
-  const resolved = await resolveSkillBySlugOrAlias(ctx, sourceSlug);
+  const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, sourceSlug, ownerHandle);
   const skill = resolved.skill;
   if (!skill || skill.softDeletedAt) throw new ConvexError("Skill not found");
   await assertCanManageOwnedResource(ctx, {
@@ -9203,10 +9284,12 @@ async function renameOwnedSkillByActor(
     return { ok: true as const, slug: skill.slug, previousSlug: skill.slug };
   }
 
-  const existingSkill = await ctx.db
-    .query("skills")
-    .withIndex("by_slug", (q) => q.eq("slug", newSlug))
-    .unique();
+  const skillOwner = await getOwnerPublisher(ctx, {
+    ownerPublisherId: skill.ownerPublisherId,
+    ownerUserId: skill.ownerUserId,
+  });
+  if (!skillOwner) throw new ConvexError("Skill owner not found");
+  const existingSkill = await getSkillBySlugForPublisher(ctx, newSlug, skillOwner);
   if (existingSkill && existingSkill._id !== skill._id) {
     const owner = await ctx.db.get(existingSkill.ownerUserId);
     const ownsExisting =
@@ -9218,7 +9301,7 @@ async function renameOwnedSkillByActor(
     throw new ConvexError(buildSlugTakenErrorMessage(existingSkill, owner));
   }
 
-  const existingAlias = await getSkillSlugAliasBySlug(ctx, newSlug);
+  const existingAlias = await getSkillSlugAliasBySlugForPublisher(ctx, newSlug, skillOwner);
   if (existingAlias && existingAlias.skillId !== skill._id) {
     const aliasSkill = await ctx.db.get(existingAlias.skillId);
     const owner = aliasSkill ? await ctx.db.get(aliasSkill.ownerUserId) : null;
@@ -9229,41 +9312,16 @@ async function renameOwnedSkillByActor(
     );
   }
 
-  const reservation = await getLatestActiveReservedSlug(ctx, newSlug);
+  const reservation = await getLatestActiveReservedSlugForPublisher(ctx, newSlug, skillOwner);
   if (
     reservation &&
     reservation.expiresAt > now &&
-    reservation.originalOwnerUserId !== actorUserId
+    !canReleaseReservedSlugForPublisher(reservation, skillOwner, actorUserId)
   ) {
     throw new ConvexError(formatReservedSlugCooldownMessage(newSlug, reservation.expiresAt));
   }
 
-  const aliasesForSkill = await listSkillSlugAliasesForSkill(ctx, skill._id);
-  const aliasRemovedForNewSlug =
-    existingAlias && existingAlias.skillId === skill._id ? existingAlias : null;
-  const previousAlias = await getSkillSlugAliasBySlug(ctx, skill.slug);
-  const addedSkillAliases = previousAlias?.skillId === skill._id ? 0 : 1;
-  const removedSkillAliases = aliasRemovedForNewSlug ? 1 : 0;
-  const addedOwnerAliases = previousAlias
-    ? sameSkillSlugAliasOwner(previousAlias, skill.ownerUserId, skill.ownerPublisherId)
-      ? 0
-      : 1
-    : 1;
-  const removedOwnerAliases =
-    aliasRemovedForNewSlug &&
-    sameSkillSlugAliasOwner(aliasRemovedForNewSlug, skill.ownerUserId, skill.ownerPublisherId)
-      ? 1
-      : 0;
-  await assertSkillSlugAliasQuota(ctx, {
-    targetSkillId: skill._id,
-    ownerUserId: skill.ownerUserId,
-    ownerPublisherId: skill.ownerPublisherId,
-    currentSkillAliasCount: aliasesForSkill.length,
-    addedSkillAliases,
-    removedSkillAliases,
-    addedOwnerAliases,
-    removedOwnerAliases,
-  });
+  const previousAlias = await getSkillSlugAliasBySlugForPublisher(ctx, skill.slug, skillOwner);
 
   if (existingAlias && existingAlias.skillId === skill._id) {
     await ctx.db.delete(existingAlias._id);
@@ -9273,7 +9331,7 @@ async function renameOwnedSkillByActor(
     slug: newSlug,
     updatedAt: now,
   });
-  await releaseActiveReservationsForSlug(ctx, newSlug, now);
+  await releaseActiveReservedSlugsForPublisher(ctx, newSlug, skillOwner, now);
 
   if (previousAlias) {
     await ctx.db.patch(previousAlias._id, {
@@ -9313,6 +9371,9 @@ async function mergeOwnedSkillIntoCanonicalByActor(
   actorUserId: Id<"users">,
   sourceSlugArg: string,
   targetSlugArg: string,
+  sourceOwnerHandle?: string,
+  targetOwnerHandle?: string,
+  skillIds?: { sourceSkillId: Id<"skills">; targetSkillId: Id<"skills"> },
 ) {
   const user = await ctx.db.get(actorUserId);
   if (!user || user.deletedAt || user.deactivatedAt) {
@@ -9320,23 +9381,33 @@ async function mergeOwnedSkillIntoCanonicalByActor(
   }
 
   const now = Date.now();
-  const sourceSlug = sourceSlugArg.trim().toLowerCase();
-  const targetSlug = targetSlugArg.trim().toLowerCase();
-  if (!sourceSlug || !targetSlug) {
-    throw new ConvexError("Source slug and target slug are required");
-  }
-  if (sourceSlug === targetSlug) {
-    throw new ConvexError("Source and target must be different skills");
-  }
+  let source: Doc<"skills"> | null;
+  let target: Doc<"skills"> | null;
+  if (skillIds) {
+    [source, target] = await Promise.all([
+      ctx.db.get(skillIds.sourceSkillId),
+      ctx.db.get(skillIds.targetSkillId),
+    ]);
+  } else {
+    const sourceSlug = sourceSlugArg.trim().toLowerCase();
+    const targetSlug = targetSlugArg.trim().toLowerCase();
+    if (!sourceSlug || !targetSlug) {
+      throw new ConvexError("Source slug and target slug are required");
+    }
+    const sourceOwnerKey = normalizePublisherHandle(sourceOwnerHandle);
+    const targetOwnerKey = normalizePublisherHandle(targetOwnerHandle);
+    if (sourceSlug === targetSlug && sourceOwnerKey === targetOwnerKey) {
+      throw new ConvexError("Source and target must be different skills");
+    }
 
-  const source = await ctx.db
-    .query("skills")
-    .withIndex("by_slug", (q) => q.eq("slug", sourceSlug))
-    .unique();
+    const [sourceResolved, targetResolved] = await Promise.all([
+      resolveSkillBySlugOrAliasForOwner(ctx, sourceSlug, sourceOwnerHandle),
+      resolveSkillBySlugOrAliasForOwner(ctx, targetSlug, targetOwnerHandle),
+    ]);
+    source = sourceResolved.skill;
+    target = targetResolved.skill;
+  }
   if (!source || source.softDeletedAt) throw new ConvexError("Source skill not found");
-
-  const targetResolved = await resolveSkillBySlugOrAlias(ctx, targetSlug);
-  const target = targetResolved.skill;
   if (!target || target.softDeletedAt) throw new ConvexError("Target skill not found");
   if (source._id === target._id) {
     throw new ConvexError("Source and target must be different skills");
@@ -9355,17 +9426,42 @@ async function mergeOwnedSkillIntoCanonicalByActor(
   const targetLatestVersion = target.latestVersionId
     ? await ctx.db.get(target.latestVersionId)
     : null;
-  const targetCanonicalSkillId = target.canonicalSkillId ?? target._id;
+  const targetLineageIds = [target.canonicalSkillId, target.forkOf?.skillId].filter(
+    (skillId): skillId is Id<"skills"> => Boolean(skillId),
+  );
+  const targetReferencesSource = targetLineageIds.some((skillId) => skillId === source._id);
+  const targetReferencesAnotherSkill = targetLineageIds.some((skillId) => skillId !== source._id);
+  if (targetReferencesAnotherSkill) {
+    throw new ConvexError(
+      "Target skill must be canonical before merging. Merge into its canonical skill instead.",
+    );
+  }
+  const targetCanonicalSkillId = target._id;
 
-  const targetAliases = await listSkillSlugAliasesForSkill(ctx, target._id);
+  const targetAliases = await listSkillSlugAliasesForMerge(ctx, target._id);
   const targetAliasSlugs = new Set(targetAliases.map((alias) => alias.slug));
-  const aliases = await listSkillSlugAliasesForSkill(ctx, source._id);
-  const sourceAlias = await getSkillSlugAliasBySlug(ctx, source.slug);
+  const aliases = await listSkillSlugAliasesForMerge(ctx, source._id);
+  const targetPublisher = await getOwnerPublisher(ctx, {
+    ownerPublisherId: target.ownerPublisherId,
+    ownerUserId: target.ownerUserId,
+  });
+  if (!targetPublisher) throw new ConvexError("Target owner publisher not found");
+  const sourceOwnerMatchesTargetOwner =
+    source.ownerUserId === target.ownerUserId &&
+    (source.ownerPublisherId ?? null) === (target.ownerPublisherId ?? null);
+  const sourceAlias = source.ownerPublisherId
+    ? await getSkillSlugAliasBySlugScoped(
+        ctx,
+        source.slug,
+        source.ownerPublisherId,
+        source.ownerUserId,
+      )
+    : await getSkillSlugAliasBySlug(ctx, source.slug);
   const addedSkillAliasSlugs = new Set<string>();
   const addedOwnerAliasSlugs = new Set<string>();
 
   for (const alias of aliases) {
-    if (alias.slug === target.slug) continue;
+    if (sourceOwnerMatchesTargetOwner && alias.slug === target.slug) continue;
     if (!targetAliasSlugs.has(alias.slug)) {
       addedSkillAliasSlugs.add(alias.slug);
     }
@@ -9381,48 +9477,70 @@ async function mergeOwnedSkillIntoCanonicalByActor(
       addedOwnerAliasSlugs.add(source.slug);
     }
   } else {
-    if (!targetAliasSlugs.has(source.slug)) {
+    const sharedOwnerSlug = sourceOwnerMatchesTargetOwner && source.slug === target.slug;
+    if (!sharedOwnerSlug && !targetAliasSlugs.has(source.slug)) {
       addedSkillAliasSlugs.add(source.slug);
     }
-    addedOwnerAliasSlugs.add(source.slug);
+    if (!sharedOwnerSlug) addedOwnerAliasSlugs.add(source.slug);
   }
 
-  await assertSkillSlugAliasQuota(ctx, {
-    targetSkillId: target._id,
-    ownerUserId: target.ownerUserId,
-    ownerPublisherId: target.ownerPublisherId,
-    currentSkillAliasCount: targetAliases.length,
-    addedSkillAliases: addedSkillAliasSlugs.size,
-    addedOwnerAliases: addedOwnerAliasSlugs.size,
-  });
+  if (sourceOwnerMatchesTargetOwner) {
+    const movedAliasSlugs = new Set([...addedSkillAliasSlugs, ...addedOwnerAliasSlugs]);
+    for (const slug of movedAliasSlugs) {
+      const existingSkill = await getSkillBySlugForPublisher(ctx, slug, targetPublisher);
+      if (existingSkill && existingSkill._id !== source._id && existingSkill._id !== target._id) {
+        throw new ConvexError(buildDestinationSkillExistsMessage(targetPublisher, slug));
+      }
+
+      const existingAlias = await getSkillSlugAliasBySlugForPublisher(ctx, slug, targetPublisher);
+      if (
+        existingAlias &&
+        existingAlias.skillId !== source._id &&
+        existingAlias.skillId !== target._id
+      ) {
+        throw new ConvexError(
+          `Destination owner @${targetPublisher.handle} already has a redirect for skill "${slug}". Rename or merge before merging skills.`,
+        );
+      }
+    }
+  }
+
+  const willInsertSourceAlias =
+    !sourceAlias && (!sourceOwnerMatchesTargetOwner || source.slug !== target.slug);
 
   for (const alias of aliases) {
-    if (alias.slug === target.slug) {
+    if (sourceOwnerMatchesTargetOwner && alias.slug === target.slug) {
       await ctx.db.delete(alias._id);
       continue;
     }
     await ctx.db.patch(alias._id, {
       skillId: target._id,
-      ownerUserId: target.ownerUserId,
-      ownerPublisherId: target.ownerPublisherId,
       updatedAt: now,
     });
   }
 
-  if (sourceAlias) {
+  if (sourceAlias && source.slug === target.slug && sourceOwnerMatchesTargetOwner) {
+    await ctx.db.delete(sourceAlias._id);
+  } else if (sourceAlias) {
     await ctx.db.patch(sourceAlias._id, {
       skillId: target._id,
-      ownerUserId: target.ownerUserId,
-      ownerPublisherId: target.ownerPublisherId,
       updatedAt: now,
     });
-  } else {
+  } else if (willInsertSourceAlias) {
     await ctx.db.insert("skillSlugAliases", {
       slug: source.slug,
       skillId: target._id,
-      ownerUserId: target.ownerUserId,
-      ownerPublisherId: target.ownerPublisherId,
+      ownerUserId: source.ownerUserId,
+      ownerPublisherId: source.ownerPublisherId,
       createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  if (targetReferencesSource) {
+    await ctx.db.patch(target._id, {
+      canonicalSkillId: undefined,
+      forkOf: undefined,
       updatedAt: now,
     });
   }
@@ -9431,6 +9549,7 @@ async function mergeOwnedSkillIntoCanonicalByActor(
     fromSkillId: source._id,
     toSkillId: target._id,
     toCanonicalSkillId: targetCanonicalSkillId,
+    skipSkillId: target._id,
     targetVersion: targetLatestVersion,
     now,
   });
@@ -9484,6 +9603,7 @@ async function transferSkillOwnershipAndEmbeddings(
     ownerUserId: Id<"users">;
     ownerPublisherId?: Id<"publishers"> | null;
     now: number;
+    allowSoftDeleted?: boolean;
   },
 ) {
   const patch: Partial<Doc<"skills">> = {
@@ -9499,22 +9619,14 @@ async function transferSkillOwnershipAndEmbeddings(
   const publisherChanged =
     "ownerPublisherId" in params && params.skill.ownerPublisherId !== params.ownerPublisherId;
   if (!ownerChanged && !publisherChanged) return;
-  if (isSkillTransferBlockedByModeration(params.skill)) {
+  if (
+    isSkillTransferBlockedByModeration(params.skill) &&
+    !(params.allowSoftDeleted && isSoftDeletedSkillEligibleForAdminTransfer(params.skill))
+  ) {
     throw new ConvexError("Skill is not eligible for ownership transfer while under moderation");
   }
 
   await ctx.db.patch(params.skill._id, patch);
-
-  const aliases = await listSkillSlugAliasesForSkill(ctx, params.skill._id);
-  for (const alias of aliases) {
-    await ctx.db.patch(alias._id, {
-      ownerUserId: params.ownerUserId,
-      ...("ownerPublisherId" in params
-        ? { ownerPublisherId: params.ownerPublisherId ?? undefined }
-        : {}),
-      updatedAt: params.now,
-    });
-  }
 
   if (ownerChanged) {
     const embeddings = await listSkillEmbeddingsForSkill(ctx, params.skill._id);
@@ -9551,6 +9663,8 @@ async function canManagePublisherDestination(
   actor: Doc<"users">,
   publisher: Doc<"publishers">,
 ) {
+  // Platform-admin transfers are audited staff recovery/moderation operations,
+  // so they may select any verified active destination without publisher membership.
   if (actor.role === "admin") return true;
   if (publisher.kind === "user") {
     return publisher.linkedUserId
@@ -9561,24 +9675,44 @@ async function canManagePublisherDestination(
   return Boolean(membership && isPublisherRoleAllowed(membership.role, ["admin"]));
 }
 
+async function getDestinationSkillSlugAliasToReplace(
+  ctx: MutationCtx,
+  skill: Doc<"skills">,
+  destinationPublisher: Doc<"publishers">,
+) {
+  const existingSkill = await getSkillBySlugForPublisher(ctx, skill.slug, destinationPublisher);
+  if (existingSkill && existingSkill._id !== skill._id) {
+    throw new ConvexError(buildDestinationSkillExistsMessage(destinationPublisher, skill.slug));
+  }
+
+  return getSkillSlugAliasBySlugForPublisher(ctx, skill.slug, destinationPublisher);
+}
+
 export const transferSkillOwnerForUserInternal = internalMutation({
   args: {
     actorUserId: v.id("users"),
     slug: v.string(),
+    ownerHandle: v.optional(v.string()),
     toOwner: v.string(),
     reason: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new ConvexError("Unauthorized");
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
 
     const slug = normalizeSkillSlug(args.slug);
     if (!slug) throw new ConvexError("Skill slug required");
-    const skill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .unique();
-    if (!skill || skill.softDeletedAt) throw new ConvexError("Skill not found");
+    const skill = args.ownerHandle
+      ? (
+          await resolveSkillBySlugOrAliasForOwner(ctx, slug, args.ownerHandle, {
+            includeSoftDeleted: true,
+          })
+        ).skill
+      : await resolveUnambiguousSkillForLegacySlug(ctx, slug, {
+          includeSoftDeleted: true,
+        });
+    if (!skill || (skill.softDeletedAt && actor.role !== "admin")) {
+      throw new ConvexError("Skill not found");
+    }
 
     await assertCanManageOwnedResource(ctx, {
       actor,
@@ -9587,8 +9721,15 @@ export const transferSkillOwnerForUserInternal = internalMutation({
       allowedPublisherRoles: ["admin"],
       allowPlatformAdmin: true,
     });
-    if (isSkillTransferBlockedByModeration(skill)) {
+    const allowSoftDeletedTransfer =
+      actor.role === "admin" &&
+      isSoftDeletedSkillEligibleForAdminTransfer(skill) &&
+      (await isOwnerInitiatedSkillHideForAdminTransfer(ctx, skill));
+    if (isSkillTransferBlockedByModeration(skill) && !allowSoftDeletedTransfer) {
       throw new ConvexError("Skill is not eligible for ownership transfer while under moderation");
+    }
+    if (allowSoftDeletedTransfer && !args.reason?.trim()) {
+      throw new ConvexError("Reason required for soft-deleted skill ownership transfer");
     }
 
     const destinationHandle = normalizePublisherHandle(args.toOwner);
@@ -9611,12 +9752,22 @@ export const transferSkillOwnerForUserInternal = internalMutation({
       throw new ConvexError("Destination owner user not found");
     }
 
+    const replacedDestinationAlias = await getDestinationSkillSlugAliasToReplace(
+      ctx,
+      skill,
+      destinationPublisher,
+    );
+
     const now = Date.now();
+    if (replacedDestinationAlias) {
+      await ctx.db.delete(replacedDestinationAlias._id);
+    }
     await transferSkillOwnershipAndEmbeddings(ctx, {
       skill,
       ownerUserId: nextOwner._id,
       ownerPublisherId: destinationPublisher._id,
       now,
+      allowSoftDeleted: allowSoftDeletedTransfer,
     });
     await syncSkillSearchDigestForSkillDoc(ctx, {
       ...skill,
@@ -9638,6 +9789,8 @@ export const transferSkillOwnerForUserInternal = internalMutation({
         nextOwnerUserId: nextOwner._id,
         nextOwnerPublisherId: destinationPublisher._id,
         reason: args.reason || undefined,
+        replacedDestinationAliasId: replacedDestinationAlias?._id,
+        replacedDestinationAliasSkillId: replacedDestinationAlias?.skillId,
       },
       createdAt: now,
     });
@@ -9687,10 +9840,9 @@ export const reclaimSlug = mutation({
     const now = Date.now();
 
     // Check if slug is currently occupied by someone else
-    const existingSkill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .unique();
+    const existingSkill = await resolveOptionalUnambiguousSkillForLegacySlug(ctx, slug, {
+      includeSoftDeleted: true,
+    });
 
     if (existingSkill) {
       if (existingSkill.ownerUserId === args.rightfulOwnerUserId) {
@@ -9760,10 +9912,9 @@ export const reclaimSlugInternal = internalMutation({
       throw new Error("Rightful owner not found");
     }
 
-    const existingSkill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .unique();
+    const existingSkill = await resolveOptionalUnambiguousSkillForLegacySlug(ctx, slug, {
+      includeSoftDeleted: true,
+    });
 
     if (transferRootSlugOnly) {
       if (!existingSkill) {
@@ -9885,10 +10036,9 @@ export const reserveSlugInternal = internalMutation({
     }
 
     const now = Date.now();
-    const existingSkill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .unique();
+    const existingSkill = await resolveOptionalUnambiguousSkillForLegacySlug(ctx, slug, {
+      includeSoftDeleted: true,
+    });
 
     if (existingSkill) {
       if (existingSkill.ownerUserId !== args.rightfulOwnerUserId) {
@@ -9938,7 +10088,11 @@ export const reserveSlugInternal = internalMutation({
 });
 
 export const setDuplicate = mutation({
-  args: { skillId: v.id("skills"), canonicalSlug: v.optional(v.string()) },
+  args: {
+    skillId: v.id("skills"),
+    canonicalSlug: v.optional(v.string()),
+    canonicalSkillId: v.optional(v.id("skills")),
+  },
   handler: async (ctx, args) => {
     const { user } = await requireUser(ctx);
     assertModerator(user);
@@ -9948,7 +10102,7 @@ export const setDuplicate = mutation({
     const now = Date.now();
     const canonicalSlug = args.canonicalSlug?.trim().toLowerCase();
 
-    if (!canonicalSlug) {
+    if (!canonicalSlug && !args.canonicalSkillId) {
       await ctx.db.patch(skill._id, {
         canonicalSkillId: undefined,
         forkOf: undefined,
@@ -9966,10 +10120,11 @@ export const setDuplicate = mutation({
       return;
     }
 
-    const canonical = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", canonicalSlug))
-      .unique();
+    const canonical = args.canonicalSkillId
+      ? await ctx.db.get(args.canonicalSkillId)
+      : canonicalSlug
+        ? await resolveUnambiguousSkillForLegacySlug(ctx, canonicalSlug)
+        : null;
     if (!canonical) throw new Error("Canonical skill not found");
     if (canonical._id === skill._id) throw new Error("Cannot duplicate a skill onto itself");
 
@@ -9994,137 +10149,56 @@ export const setDuplicate = mutation({
       action: "skill.duplicate.set",
       targetType: "skill",
       targetId: skill._id,
-      metadata: { canonicalSlug },
+      metadata: { canonicalSlug: canonical.slug, canonicalSkillId: canonical._id },
       createdAt: now,
     });
   },
 });
 
+async function setAdminSkillBadge(
+  ctx: MutationCtx,
+  skillId: Id<"skills">,
+  kind: "official" | "deprecated",
+  enabled: boolean,
+) {
+  const { user } = await requireUser(ctx);
+  assertAdmin(user);
+  const skill = await ctx.db.get(skillId);
+  if (!skill) throw new Error("Skill not found");
+
+  const now = Date.now();
+  if (enabled) {
+    await upsertSkillBadge(ctx, skill._id, kind, user._id, now);
+  } else {
+    await removeSkillBadge(ctx, skill._id, kind);
+  }
+
+  await ctx.db.patch(skill._id, {
+    lastReviewedAt: now,
+    updatedAt: now,
+  });
+
+  await ctx.db.insert("auditLogs", {
+    actorUserId: user._id,
+    action: `badge.${kind}.${enabled ? "set" : "unset"}`,
+    targetType: "skill",
+    targetId: skill._id,
+    metadata: { [kind]: enabled },
+    createdAt: now,
+  });
+}
+
 export const setOfficialBadge = mutation({
   args: { skillId: v.id("skills"), official: v.boolean() },
   handler: async (ctx, args) => {
-    const { user } = await requireUser(ctx);
-    assertAdmin(user);
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) throw new Error("Skill not found");
-
-    const now = Date.now();
-    if (args.official) {
-      await upsertSkillBadge(ctx, skill._id, "official", user._id, now);
-    } else {
-      await removeSkillBadge(ctx, skill._id, "official");
-    }
-
-    await ctx.db.patch(skill._id, {
-      lastReviewedAt: now,
-      updatedAt: now,
-    });
-
-    await ctx.db.insert("auditLogs", {
-      actorUserId: user._id,
-      action: args.official ? "badge.official.set" : "badge.official.unset",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: { official: args.official },
-      createdAt: now,
-    });
+    await setAdminSkillBadge(ctx, args.skillId, "official", args.official);
   },
 });
 
 export const setDeprecatedBadge = mutation({
   args: { skillId: v.id("skills"), deprecated: v.boolean() },
   handler: async (ctx, args) => {
-    const { user } = await requireUser(ctx);
-    assertAdmin(user);
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) throw new Error("Skill not found");
-
-    const now = Date.now();
-    if (args.deprecated) {
-      await upsertSkillBadge(ctx, skill._id, "deprecated", user._id, now);
-    } else {
-      await removeSkillBadge(ctx, skill._id, "deprecated");
-    }
-
-    await ctx.db.patch(skill._id, {
-      lastReviewedAt: now,
-      updatedAt: now,
-    });
-
-    await ctx.db.insert("auditLogs", {
-      actorUserId: user._id,
-      action: args.deprecated ? "badge.deprecated.set" : "badge.deprecated.unset",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: { deprecated: args.deprecated },
-      createdAt: now,
-    });
-  },
-});
-
-export const setSkillCapabilityTags = mutation({
-  args: { skillId: v.id("skills"), capabilityTags: v.array(v.string()) },
-  handler: async (ctx, args) => {
-    const { user } = await requireUser(ctx);
-    assertModerator(user);
-
-    const skill = await ctx.db.get(args.skillId);
-    if (!skill) throw new Error("Skill not found");
-
-    const invalidTags = args.capabilityTags.filter(
-      (tag) => !SKILL_CAPABILITY_TAGS.includes(tag as (typeof SKILL_CAPABILITY_TAGS)[number]),
-    );
-    if (invalidTags.length > 0) {
-      throw new ConvexError(`Unknown capability tags: ${invalidTags.join(", ")}`);
-    }
-
-    const selectedTags = new Set(args.capabilityTags);
-    const normalizedTags = SKILL_CAPABILITY_TAGS.filter((tag) => selectedTags.has(tag));
-    const now = Date.now();
-
-    if (skill.latestVersionId) {
-      const latestVersion = await ctx.db.get(skill.latestVersionId);
-      if (latestVersion) {
-        await ctx.db.patch(latestVersion._id, {
-          capabilityTags: normalizedTags.length ? normalizedTags : undefined,
-        });
-      }
-    }
-
-    const nextSkill = {
-      ...skill,
-      capabilityTags: normalizedTags.length ? normalizedTags : undefined,
-      lastReviewedAt: now,
-      updatedAt: now,
-    };
-
-    await ctx.db.patch(skill._id, {
-      capabilityTags: nextSkill.capabilityTags,
-      lastReviewedAt: now,
-      updatedAt: now,
-    });
-
-    const owner = await getOwnerPublisher(ctx, {
-      ownerPublisherId: nextSkill.ownerPublisherId,
-      ownerUserId: nextSkill.ownerUserId,
-    });
-    await upsertSkillSearchDigest(ctx, {
-      ...(await extractValidatedDigestFields(ctx, nextSkill)),
-      ownerHandle: owner?.handle ?? "",
-      ownerKind: owner?.kind,
-      ownerName: owner?.linkedUserId ? owner.handle : undefined,
-      ownerDisplayName: owner?.displayName,
-      ownerImage: owner?.image,
-    });
-
-    await ctx.db.insert("auditLogs", {
-      actorUserId: user._id,
-      action: "skill.capability_tags.set",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: { capabilityTags: normalizedTags },
-      createdAt: now,
-    });
+    await setAdminSkillBadge(ctx, args.skillId, "deprecated", args.deprecated);
   },
 });
 
@@ -10139,27 +10213,196 @@ export const hardDelete = mutation({
   },
 });
 
+export const hardDeleteForAdminInternal = internalMutation({
+  args: {
+    actorUserId: v.id("users"),
+    slug: v.string(),
+    ownerHandle: v.string(),
+    reason: v.string(),
+    dryRun: v.optional(v.boolean()),
+    confirmationToken: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const actor = await requireActiveUserById(ctx, args.actorUserId);
+    assertAdmin(actor);
+
+    const slug = normalizeSkillSlugKey(args.slug);
+    const ownerHandle = normalizePublisherHandle(args.ownerHandle);
+    const reason = args.reason.trim();
+    if (!slug) throw new ConvexError("Slug required");
+    if (!ownerHandle) throw new ConvexError("Owner handle required");
+    if (!reason) throw new ConvexError("Reason is required");
+    if (reason.length > 500) throw new ConvexError("Reason too long (max 500 chars)");
+
+    const resolved = await resolveSkillBySlugOrAliasForOwner(ctx, slug, ownerHandle, {
+      includeSoftDeleted: true,
+      includeInactiveOwnerFallback: true,
+    });
+    const skill = resolved.skill;
+    if (!skill) throw new ConvexError("Skill not found");
+
+    const generated_token_reference = `hard-delete-skill:@${ownerHandle}/${skill.slug}:${skill._id}`;
+    const baseResult = {
+      ok: true as const,
+      skillId: skill._id,
+      slug: skill.slug,
+      ownerHandle,
+      displayName: skill.displayName,
+      confirmationToken: generated_token_reference,
+    };
+    const dryRun = args.dryRun !== false;
+    if (dryRun) {
+      return {
+        ...baseResult,
+        dryRun: true,
+        scheduled: false,
+      };
+    }
+
+    if (args.confirmationToken !== generated_token_reference) {
+      throw new ConvexError(`Confirmation token must be "${generated_token_reference}"`);
+    }
+
+    const now = Date.now();
+    await ctx.db.insert("auditLogs", {
+      actorUserId: args.actorUserId,
+      action: "skill.hard_delete.requested",
+      targetType: "skill",
+      targetId: skill._id,
+      metadata: {
+        slug: skill.slug,
+        ownerHandle,
+        reason,
+        source: "clawhub-admin",
+      },
+      createdAt: now,
+    });
+    await hardDeleteSkillStep(ctx, skill, args.actorUserId, "versions", {
+      source: "admin",
+      reason,
+    });
+
+    return {
+      ...baseResult,
+      dryRun: false,
+      scheduled: true,
+    };
+  },
+});
+
 export const hardDeleteInternal = internalMutation({
   args: {
     skillId: v.id("skills"),
     actorUserId: v.id("users"),
     phase: v.optional(v.string()),
+    source: hardDeleteSourceValidator,
+    ownerPublisherId: v.optional(v.id("publishers")),
+    reason: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const actor = await ctx.db.get(args.actorUserId);
-    if (!actor || actor.deletedAt || actor.deactivatedAt) throw new Error("User not found");
-    assertAdmin(actor);
     const skill = await ctx.db.get(args.skillId);
     if (!skill) return;
-    const phase = isHardDeletePhase(args.phase) ? args.phase : "versions";
-    await hardDeleteSkillStep(ctx, skill, actor._id, phase);
+    const source = args.source ?? "admin";
+    if (source === "admin") {
+      if (!actor || actor.deletedAt || actor.deactivatedAt) throw new Error("User not found");
+      assertAdmin(actor);
+    } else if (source === "account.delete") {
+      if (!actor) throw new Error("User not found");
+      if (skill.ownerUserId !== args.actorUserId || skill.ownerPublisherId) {
+        throw new Error("Skill is outside account deletion scope");
+      }
+    } else {
+      if (!actor) throw new Error("User not found");
+      if (!args.ownerPublisherId || skill.ownerPublisherId !== args.ownerPublisherId) {
+        throw new Error("Skill is outside publisher deletion scope");
+      }
+    }
+    // Jobs scheduled before earlier cleanup phases were removed should continue
+    // at the next durable phase instead of restarting from the beginning.
+    const phase =
+      args.phase === "rootInstalls"
+        ? "installTelemetryDedupes"
+        : args.phase === "comments" || args.phase === "commentReports"
+          ? "reports"
+          : isHardDeletePhase(args.phase)
+            ? args.phase
+            : "versions";
+    await hardDeleteSkillStep(ctx, skill, args.actorUserId, phase, {
+      source,
+      ownerPublisherId: args.ownerPublisherId,
+      reason: args.reason,
+    });
   },
 });
+
+type SkillPendingPublishArgs = {
+  userId: Id<"users">;
+  ownerPublisherId?: Id<"publishers">;
+  displayName: string;
+  icon?: string;
+  version: string;
+  changelog: string;
+  changelogSource?: "auto" | "user";
+  tags?: string[];
+  categories?: string[];
+  topics?: string[];
+  files: Doc<"skillVersions">["files"];
+  parsed: Doc<"skillVersions">["parsed"];
+  summary?: string;
+  qualityAssessment?: StoredQualityAssessment;
+  llmAnalysis?: Doc<"skillVersions">["llmAnalysis"];
+  embedding: number[];
+};
+
+function asSkillPendingPublishArgs(value: unknown): SkillPendingPublishArgs {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConvexError("Pending skill publication metadata is missing.");
+  }
+  return value as SkillPendingPublishArgs;
+}
+
+function buildInitialSkillModeration(
+  user: Pick<Doc<"users">, "requiresModerationAt" | "requiresModerationReason">,
+  qualityAssessment: StoredQualityAssessment | undefined,
+  now: number,
+) {
+  const isQualityQuarantine = qualityAssessment?.decision === "quarantine";
+  const isPublisherUnderModeration = Boolean(user.requiresModerationAt);
+  return {
+    status:
+      isQualityQuarantine || isPublisherUnderModeration ? ("hidden" as const) : ("active" as const),
+    reason: isQualityQuarantine
+      ? "quality.low"
+      : isPublisherUnderModeration
+        ? USER_MODERATION_REASON
+        : "pending.scan",
+    notes: isQualityQuarantine
+      ? `Auto-quarantined by quality gate (score=${qualityAssessment.score}, tier=${qualityAssessment.trustTier}, similar=${qualityAssessment.similarRecentCount}).`
+      : isPublisherUnderModeration
+        ? (user.requiresModerationReason ??
+          "Publisher is currently under manual moderation review.")
+        : undefined,
+    quality: qualityAssessment
+      ? {
+          score: qualityAssessment.score,
+          decision: qualityAssessment.decision,
+          trustTier: qualityAssessment.trustTier,
+          similarRecentCount: qualityAssessment.similarRecentCount,
+          reason: qualityAssessment.reason,
+          signals: qualityAssessment.signals,
+          evaluatedAt: now,
+        }
+      : undefined,
+  };
+}
 
 export const insertVersion = internalMutation({
   args: {
     userId: v.id("users"),
+    skillPublishUploadTickets: v.optional(v.array(v.id("skillPublishUploadTickets"))),
     ownerPublisherId: v.optional(v.id("publishers")),
+    sourceOwnerPublisherId: v.optional(v.id("publishers")),
     // Explicit opt-in to owner migration. When an existing skill row already has
     // a different `ownerPublisherId` than the one supplied above, the mutation
     // only rewrites ownership if `migrateOwner === true`. Without this flag the
@@ -10169,89 +10412,39 @@ export const insertVersion = internalMutation({
     migrateOwner: v.optional(v.boolean()),
     slug: v.string(),
     displayName: v.string(),
-    // Skill icon hint chosen by the publisher (e.g. `lucide:Plug`). Optional;
-    // omitted on backport publishes to preserve the existing skill icon.
     icon: v.optional(v.string()),
     version: v.string(),
     changelog: v.string(),
     changelogSource: v.optional(v.union(v.literal("auto"), v.literal("user"))),
-    sourceProvenance: v.optional(
-      v.object({
-        kind: v.literal("github"),
-        url: v.string(),
-        repo: v.string(),
-        ref: v.string(),
-        commit: v.string(),
-        path: v.optional(v.string()),
-        importedAt: v.number(),
-      }),
-    ),
+    sourceProvenance: v.optional(skillSourceProvenanceValidator),
     tags: v.optional(v.array(v.string())),
+    categories: v.optional(v.array(v.string())),
+    topics: v.optional(v.array(v.string())),
     fingerprint: v.string(),
     bypassNewSkillRateLimit: v.optional(v.boolean()),
     forkOf: v.optional(
       v.object({
         slug: v.string(),
+        ownerHandle: v.optional(v.string()),
         version: v.optional(v.string()),
       }),
     ),
-    files: v.array(
-      v.object({
-        path: v.string(),
-        size: v.number(),
-        storageId: v.id("_storage"),
-        sha256: v.string(),
-        contentType: v.optional(v.string()),
-      }),
-    ),
-    parsed: v.object({
-      frontmatter: v.record(v.string(), v.any()),
-      metadata: v.optional(v.any()),
-      clawdis: v.optional(v.any()),
-      license: v.optional(v.literal(PLATFORM_SKILL_LICENSE)),
-    }),
-    capabilityTags: v.optional(v.array(v.string())),
+    files: storedFilesValidator,
+    parsed: skillParsedMetadataValidator.omit("moltbot"),
     summary: v.optional(v.string()),
-    qualityAssessment: v.optional(
-      v.object({
-        decision: v.union(v.literal("pass"), v.literal("quarantine"), v.literal("reject")),
-        score: v.number(),
-        reason: v.string(),
-        trustTier: v.union(v.literal("low"), v.literal("medium"), v.literal("trusted")),
-        similarRecentCount: v.number(),
-        signals: v.object({
-          bodyChars: v.number(),
-          bodyWords: v.number(),
-          uniqueWordRatio: v.number(),
-          headingCount: v.number(),
-          bulletCount: v.number(),
-          templateMarkerHits: v.number(),
-          genericSummary: v.boolean(),
-          cjkChars: v.optional(v.number()),
-        }),
-      }),
-    ),
-    staticScan: v.object({
-      status: v.union(v.literal("clean"), v.literal("suspicious"), v.literal("malicious")),
-      reasonCodes: v.array(v.string()),
-      findings: v.array(
-        v.object({
-          code: v.string(),
-          severity: v.union(v.literal("info"), v.literal("warn"), v.literal("critical")),
-          file: v.string(),
-          line: v.number(),
-          message: v.string(),
-          evidence: v.string(),
-        }),
-      ),
-      summary: v.string(),
-      engineVersion: v.string(),
-      checkedAt: v.number(),
-    }),
+    qualityAssessment: v.optional(qualityAssessmentValidator),
+    // Retired static publish scan. Still accepted so stored insert args from
+    // publish attempts staged before its removal can finalize; never persisted.
+    staticScan: v.optional(v.any()),
+    llmAnalysis: v.optional(v.any()),
+    skillSpectorAnalysis: v.optional(skillSpectorAnalysisValidator),
     embedding: v.array(v.number()),
+    publicationStatus: v.optional(v.union(v.literal("pending"), v.literal("published"))),
+    deferredAiEnrichment: v.optional(v.any()),
   },
   handler: async (ctx, args) => {
     const userId = args.userId;
+    const isPendingPublication = args.publicationStatus === "pending";
     // Lenient normalization first so we can look up an existing skill row
     // before deciding whether to enforce the strict write-path validator.
     // Owners of grandfathered slugs (reserved, <3 chars, >48 chars, or other
@@ -10264,6 +10457,13 @@ export const insertVersion = internalMutation({
     if (!normalizedSlug) throw new ConvexError("Slug is required.");
     const user = await ctx.db.get(userId);
     if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
+    if (args.skillPublishUploadTickets) {
+      await consumeSkillPublishUploads(ctx, {
+        userId,
+        uploadTickets: args.skillPublishUploadTickets,
+        files: args.files,
+      });
+    }
     const personalPublisher = await ensurePersonalPublisherForUser(ctx, user, {
       actorUserId: userId,
       source: "skill.publish",
@@ -10279,23 +10479,74 @@ export const insertVersion = internalMutation({
     // upgrade can never re-own an org-owned skill into a personal namespace.
     const callerExplicitlySpecifiedOwner = args.ownerPublisherId !== undefined;
     const ownerPublisherId = args.ownerPublisherId ?? personalPublisher._id;
+    let ownerPublisher: Doc<"publishers"> = personalPublisher;
     if (ownerPublisherId !== personalPublisher._id) {
-      await requirePublisherRole(ctx, {
+      const roleCheck = await requirePublisherRole(ctx, {
         publisherId: ownerPublisherId,
         userId,
         allowed: ["publisher"],
       });
+      if (!roleCheck.publisher) throw new ConvexError("Publisher not found");
+      ownerPublisher = roleCheck.publisher;
     }
 
     const now = Date.now();
 
-    let skill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", normalizedSlug))
-      .unique();
+    const destinationSkill = await getSkillBySlugForPublisher(ctx, normalizedSlug, ownerPublisher);
+    let skill = destinationSkill;
+    if (!skill && ownerPublisherId === personalPublisher._id && args.migrateOwner !== true) {
+      // Older clients do not send an owner namespace, and current CLI builds
+      // default omitted --owner to the caller's personal namespace. Keep the
+      // narrow legacy duplicate-auth repair path for pre-publisher personal
+      // rows in both cases, but do not use global slug matches to block
+      // unrelated owners from publishing the same slug in their own namespace.
+      skill = await resolveLegacyPersonalSkillForSameGitHubOwner(ctx, normalizedSlug, userId);
+    }
+    if (!skill && callerExplicitlySpecifiedOwner && args.migrateOwner !== true) {
+      const legacyPersonalSkill = await resolveLegacyPersonalSkillForSameGitHubOwner(
+        ctx,
+        normalizedSlug,
+        userId,
+      );
+      if (legacyPersonalSkill && isSkillTransferBlockedByModeration(legacyPersonalSkill)) {
+        throw new ConvexError(
+          "Skill is not eligible for ownership transfer while under moderation",
+        );
+      }
+    }
+    if (callerExplicitlySpecifiedOwner && args.migrateOwner === true) {
+      if (args.sourceOwnerPublisherId) {
+        const sourcePublisher = await ctx.db.get(args.sourceOwnerPublisherId);
+        if (!sourcePublisher) throw new ConvexError("Source publisher not found");
+        skill = await getSkillBySlugForPublisher(ctx, normalizedSlug, sourcePublisher);
+        if (!skill) {
+          throw new ConvexError(
+            `Source owner @${sourcePublisher.handle} does not have skill "${normalizedSlug}".`,
+          );
+        }
+        if (destinationSkill && destinationSkill._id !== skill._id) {
+          throw new ConvexError(buildDestinationSkillExistsMessage(ownerPublisher, normalizedSlug));
+        }
+      } else if (destinationSkill) {
+        throw new ConvexError(buildDestinationSkillExistsMessage(ownerPublisher, normalizedSlug));
+      } else {
+        const resolved = await resolveLegacySkillBySlugOrAlias(ctx, normalizedSlug, {
+          includeSoftDeleted: true,
+        });
+        if (resolved.ambiguous) {
+          throw new ConvexError(
+            "Slug is used by multiple publishers. Publish with the source owner namespace instead.",
+          );
+        }
+        skill = resolved.skill;
+      }
+    }
 
-    if (skill && skill.softDeletedAt && skill.ownerUserId !== userId) {
-      const unpublishedReservationExpiresAt = getUnpublishedSlugReservationExpiresAt(skill);
+    if (skill && skill.softDeletedAt && !(await canUserManageSkillOwner(ctx, skill, userId))) {
+      const unpublishedReservationExpiresAt = await getUnpublishedSlugReservationExpiresAt(
+        ctx,
+        skill,
+      );
       if (unpublishedReservationExpiresAt !== null) {
         if (unpublishedReservationExpiresAt > now) {
           throw new ConvexError(
@@ -10315,9 +10566,15 @@ export const insertVersion = internalMutation({
     // For existing rows, keep the already-persisted (possibly grandfathered)
     // slug as-is so legacy publishers are not locked out of version updates.
     const slug = skill ? normalizedSlug : normalizeSkillSlugForWrite(args.slug);
+    const createdNewParent = !skill;
 
     if (!skill) {
-      const alias = await getSkillSlugAliasBySlug(ctx, slug);
+      const alias = await getSkillSlugAliasBySlugScoped(
+        ctx,
+        slug,
+        ownerPublisherId,
+        ownerPublisher.kind === "user" ? ownerPublisher.linkedUserId : undefined,
+      );
       if (alias) {
         const aliasedSkill = await ctx.db.get(alias.skillId);
         const owner = aliasedSkill
@@ -10411,6 +10668,11 @@ export const insertVersion = internalMutation({
         userId,
         allowed: ["admin"],
       });
+      const replacedDestinationAlias = await getDestinationSkillSlugAliasToReplace(
+        ctx,
+        skill,
+        ownerPublisher,
+      );
 
       const previousOwnerPublisherId = skill.ownerPublisherId;
       const previousOwnerUserId = skill.ownerUserId;
@@ -10423,6 +10685,9 @@ export const insertVersion = internalMutation({
         updatedAt: now,
       };
 
+      if (replacedDestinationAlias) {
+        await ctx.db.delete(replacedDestinationAlias._id);
+      }
       await transferSkillOwnershipAndEmbeddings(ctx, {
         skill,
         ownerPublisherId,
@@ -10445,6 +10710,8 @@ export const insertVersion = internalMutation({
             ownerPublisherId,
             ownerUserId: userId,
           },
+          replacedDestinationAliasId: replacedDestinationAlias?._id,
+          replacedDestinationAliasSkillId: replacedDestinationAlias?.skillId,
         },
         createdAt: now,
       });
@@ -10501,52 +10768,25 @@ export const insertVersion = internalMutation({
       skill = { ...skill, ownerPublisherId, lastReviewedAt: now, updatedAt: now };
     }
 
-    const qualityAssessment = args.qualityAssessment;
-    const isQualityQuarantine = qualityAssessment?.decision === "quarantine";
-
     const initialScannerSnapshot = buildModerationSnapshot({});
-    const isPublisherUnderModeration = Boolean(user.requiresModerationAt);
-    const initialModerationStatus =
-      isQualityQuarantine || isPublisherUnderModeration ? "hidden" : "active";
-
-    const moderationReason = isQualityQuarantine
-      ? "quality.low"
-      : isPublisherUnderModeration
-        ? USER_MODERATION_REASON
-        : "pending.scan";
-    const moderationNotes = isQualityQuarantine
-      ? `Auto-quarantined by quality gate (score=${qualityAssessment.score}, tier=${qualityAssessment.trustTier}, similar=${qualityAssessment.similarRecentCount}).`
-      : isPublisherUnderModeration
-        ? (user.requiresModerationReason ??
-          "Publisher is currently under manual moderation review.")
-        : undefined;
-
-    const qualityRecord = qualityAssessment
-      ? {
-          score: qualityAssessment.score,
-          decision: qualityAssessment.decision,
-          trustTier: qualityAssessment.trustTier,
-          similarRecentCount: qualityAssessment.similarRecentCount,
-          reason: qualityAssessment.reason,
-          signals: qualityAssessment.signals,
-          evaluatedAt: now,
-        }
-      : undefined;
+    const initialModeration = buildInitialSkillModeration(user, args.qualityAssessment, now);
 
     if (!skill) {
       // Anti-squatting: enforce reserved slug cooldown.
       await enforceReservedSlugCooldownForNewSkill(ctx, {
         slug,
         userId,
+        ownerPublisher,
         now,
       });
 
       if (!args.bypassNewSkillRateLimit) {
-        const ownerTrustSignals = await getOwnerTrustSignals(ctx, user, now);
-        enforceNewSkillRateLimit(ownerTrustSignals);
+        const ownerPublishActivity = await getOwnerPublishActivity(ctx, user._id, now);
+        enforceNewSkillRateLimit(ownerPublishActivity);
       }
 
       const forkOfSlug = args.forkOf?.slug.trim().toLowerCase() || "";
+      const forkOfOwnerHandle = args.forkOf?.ownerHandle?.trim().replace(/^@+/, "") || undefined;
       const forkOfVersion = args.forkOf?.version?.trim() || undefined;
 
       let canonicalSkillId: Id<"skills"> | undefined;
@@ -10560,10 +10800,11 @@ export const insertVersion = internalMutation({
         | undefined;
 
       if (forkOfSlug) {
-        const upstream = await ctx.db
-          .query("skills")
-          .withIndex("by_slug", (q) => q.eq("slug", forkOfSlug))
-          .unique();
+        const upstream = forkOfOwnerHandle
+          ? (await resolveSkillBySlugOrAliasForOwner(ctx, forkOfSlug, forkOfOwnerHandle)).skill
+          : await resolveUnambiguousSkillForLegacySlug(ctx, forkOfSlug, {
+              notFoundMessage: "Upstream skill not found",
+            });
         if (!upstream || upstream.softDeletedAt) throw new Error("Upstream skill not found");
         canonicalSkillId = upstream.canonicalSkillId ?? upstream._id;
         forkOf = {
@@ -10602,14 +10843,15 @@ export const insertVersion = internalMutation({
         slug,
         displayName: args.displayName,
         summary: summaryValue,
-        icon: normalizeSkillIconValue(args.icon),
+        icon: args.icon,
         ownerUserId: userId,
         ownerPublisherId,
         canonicalSkillId,
         forkOf,
         latestVersionId: undefined,
         tags: {},
-        capabilityTags: args.capabilityTags,
+        categories: args.categories,
+        topics: args.topics,
         softDeletedAt: undefined,
         badges: {
           redactionApproved: undefined,
@@ -10617,9 +10859,11 @@ export const insertVersion = internalMutation({
           official: undefined,
           deprecated: undefined,
         },
-        moderationStatus: initialModerationStatus,
-        moderationReason,
-        moderationNotes,
+        moderationStatus: isPendingPublication ? "hidden" : initialModeration.status,
+        moderationReason: isPendingPublication ? "pending.publication" : initialModeration.reason,
+        moderationNotes: isPendingPublication
+          ? "Pre-publication security checks are pending."
+          : initialModeration.notes,
         moderationVerdict: initialScannerSnapshot.verdict,
         moderationReasonCodes: initialScannerSnapshot.reasonCodes.length
           ? initialScannerSnapshot.reasonCodes
@@ -10631,26 +10875,15 @@ export const insertVersion = internalMutation({
         moderationEngineVersion: initialScannerSnapshot.engineVersion,
         moderationEvaluatedAt: initialScannerSnapshot.evaluatedAt,
         moderationSourceVersionId: undefined,
-        quality: qualityRecord,
+        quality: initialModeration.quality,
         moderationFlags: newSkillFlags.length ? newSkillFlags : undefined,
         isSuspicious: computeIsSuspicious({
           moderationFlags: newSkillFlags.length ? newSkillFlags : undefined,
-          moderationReason: moderationReason,
+          moderationReason: initialModeration.reason,
         }),
         reportCount: 0,
         lastReportedAt: undefined,
-        statsDownloads: 0,
-        statsStars: 0,
-        statsInstallsCurrent: 0,
-        statsInstallsAllTime: 0,
-        stats: {
-          downloads: 0,
-          installsCurrent: 0,
-          installsAllTime: 0,
-          stars: 0,
-          versions: 0,
-          comments: 0,
-        },
+        ...createInitialSkillStats(),
         createdAt: now,
         updatedAt: now,
       });
@@ -10670,24 +10903,47 @@ export const insertVersion = internalMutation({
       .withIndex("by_skill_version", (q) => q.eq("skillId", skill._id).eq("version", args.version))
       .unique();
     if (existingVersion) {
-      throw new ConvexError("Version already exists");
+      throw new ConvexError(
+        `Version ${args.version} already exists. Increment the version number and try again.`,
+      );
     }
 
     const versionId = await ctx.db.insert("skillVersions", {
       skillId: skill._id,
       version: args.version,
+      publicationStatus: args.publicationStatus ?? "published",
+      pendingPublication: isPendingPublication
+        ? stripUndefinedForStoredPublish({ skillInsertArgs: { ...args, staticScan: undefined } })
+        : undefined,
       fingerprint: args.fingerprint,
       sourceProvenance: args.sourceProvenance,
       changelog: args.changelog,
       changelogSource: args.changelogSource,
+      icon: args.icon,
       files: args.files,
       parsed: args.parsed,
-      capabilityTags: args.capabilityTags,
-      staticScan: args.staticScan,
+      llmAnalysis: args.llmAnalysis,
+      skillSpectorAnalysis: args.skillSpectorAnalysis,
       createdBy: userId,
       createdAt: now,
       softDeletedAt: undefined,
     });
+
+    if (isPendingPublication) {
+      await ctx.db.insert("skillVersionFingerprints", {
+        skillId: skill._id,
+        versionId,
+        fingerprint: args.fingerprint,
+        kind: "source",
+        createdAt: now,
+      });
+      return {
+        skillId: skill._id,
+        versionId,
+        publicationStatus: "pending" as const,
+        createdNewParent,
+      };
+    }
 
     // Only promote this version to `latest` if it is strictly greater than the
     // currently published latest version (by semver). This allows backport /
@@ -10716,7 +10972,7 @@ export const insertVersion = internalMutation({
     // comparison above so that backport publishes cannot clobber the latest
     // pointer. Silently drop it (case-insensitively) from caller-provided tags
     // to prevent a trivial bypass via args.tags: ["latest"].
-    for (const tag of args.tags ?? []) {
+    for (const tag of normalizeSkillTags(args.tags) ?? []) {
       if (tag.toLowerCase() === "latest") continue;
       nextTags[tag] = versionId;
     }
@@ -10725,7 +10981,7 @@ export const insertVersion = internalMutation({
 
     const derivedSummary =
       args.summary ?? getFrontmatterValue(args.parsed.frontmatter, "description") ?? skill.summary;
-    // Skill-level fields (displayName / summary / capabilityTags) should only
+    // Skill-level fields (displayName / summary) should only
     // follow the latest version. Backport publishes must not leak their values
     // into the skill card shown on the listing / detail pages.
     const nextSummary = isNewLatest ? derivedSummary : skill.summary;
@@ -10734,12 +10990,6 @@ export const insertVersion = internalMutation({
     // the same values that will actually be persisted. Otherwise we would
     // persist flags derived from text the user can never see on the card.
     const nextDisplayName = isNewLatest ? args.displayName : skill.displayName;
-    // Skill icon follows the same "only update on new latest" rule as
-    // displayName / summary so backport publishes can't surprise the card.
-    // Only update when the publisher explicitly picked one this time —
-    // omitting `args.icon` keeps the previously stored value.
-    const nextIcon =
-      isNewLatest && args.icon !== undefined ? normalizeSkillIconValue(args.icon) : skill.icon;
     const derivedFlags = deriveModerationFlags({
       skill: {
         slug: skill.slug,
@@ -10753,10 +11003,23 @@ export const insertVersion = internalMutation({
     const nextFlags = Array.from(
       new Set([...(derivedFlags ?? []), ...(moderationSnapshot.legacyFlags ?? [])]),
     );
+    const scannerModerationPatch =
+      args.llmAnalysis && initialModeration.status === "active"
+        ? buildScannerModerationPatchFromVersion({
+            owner: null,
+            version: {
+              _id: versionId,
+              llmAnalysis: args.llmAnalysis,
+            },
+            now,
+          })
+        : {};
     const basePatch: SkillModerationPatch = {
       displayName: nextDisplayName,
       summary: nextSummary ?? undefined,
-      icon: nextIcon,
+      icon: isNewLatest
+        ? (args.icon ?? (isHostedSkillPresentationIconPath(skill.icon) ? undefined : skill.icon))
+        : skill.icon,
       ownerPublisherId: skill.ownerPublisherId ?? ownerPublisherId,
       latestVersionId: isNewLatest ? versionId : skill.latestVersionId,
       latestVersionSummary: isNewLatest
@@ -10765,19 +11028,33 @@ export const insertVersion = internalMutation({
             createdAt: now,
             changelog: args.changelog,
             changelogSource: args.changelogSource,
+            description:
+              args.summary ?? getFrontmatterValue(args.parsed.frontmatter, "description")?.trim(),
             clawdis: args.parsed.clawdis,
-            // Filled later by the async analyser via
-            // `updateVersionApiKeyRequiredInternal`.
-            apiKeyRequired: undefined,
           }
         : skill.latestVersionSummary,
       tags: nextTags,
-      capabilityTags: isNewLatest ? args.capabilityTags : skill.capabilityTags,
+      categories: isNewLatest ? args.categories : skill.categories,
+      topics: isNewLatest ? args.topics : skill.topics,
+      ...(isNewLatest
+        ? {
+            inferredCategories: undefined,
+            inferredTopics: undefined,
+            inferredFromVersionId: undefined,
+            inferredCategoryConfidence: undefined,
+            inferredTopicConfidence: undefined,
+            inferredClassifierVersion: undefined,
+            inferredTopicClassifierVersion: undefined,
+            inferredInputHash: undefined,
+            inferredTopicInputHash: undefined,
+            inferredAt: undefined,
+          }
+        : {}),
       stats: { ...skill.stats, versions: skill.stats.versions + 1 },
       softDeletedAt: undefined,
-      moderationStatus: initialModerationStatus,
-      moderationReason,
-      moderationNotes,
+      moderationStatus: initialModeration.status,
+      moderationReason: initialModeration.reason,
+      moderationNotes: initialModeration.notes,
       moderationVerdict: moderationSnapshot.verdict,
       moderationReasonCodes: moderationSnapshot.reasonCodes.length
         ? moderationSnapshot.reasonCodes
@@ -10789,22 +11066,19 @@ export const insertVersion = internalMutation({
       moderationEngineVersion: moderationSnapshot.engineVersion,
       moderationEvaluatedAt: moderationSnapshot.evaluatedAt,
       moderationSourceVersionId: versionId,
-      quality: qualityRecord ?? skill.quality,
+      quality: initialModeration.quality ?? skill.quality,
       moderationFlags: nextFlags.length ? nextFlags : undefined,
       isSuspicious: computeIsSuspicious({
         moderationFlags: nextFlags.length ? nextFlags : undefined,
-        moderationReason: moderationReason,
+        moderationReason: initialModeration.reason,
       }),
       unpublishedSlugReservedUntil: undefined,
       unpublishedSlugReleasedAt: undefined,
       unpublishedOriginalSlug: undefined,
       updatedAt: now,
+      ...scannerModerationPatch,
     };
-    const patch = applySkillManualOverrideToSkillPatch({
-      skill,
-      basePatch,
-      now,
-    });
+    const patch = basePatch;
     const nextSkill = { ...skill, ...patch };
     await ctx.db.patch(skill._id, patch);
     await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
@@ -10857,6 +11131,290 @@ export const insertVersion = internalMutation({
   },
 });
 
+export const getPendingVersionPublishArgsInternal = internalQuery({
+  args: { versionId: v.id("skillVersions") },
+  handler: async (ctx, args) => {
+    const version = await ctx.db.get(args.versionId);
+    if (!version) return null;
+    const pendingPublication =
+      version.pendingPublication &&
+      typeof version.pendingPublication === "object" &&
+      !Array.isArray(version.pendingPublication)
+        ? (version.pendingPublication as { skillInsertArgs?: unknown })
+        : null;
+    return pendingPublication?.skillInsertArgs ?? null;
+  },
+});
+
+export const discardPendingPublicationInternal = internalMutation({
+  args: {
+    skillId: v.id("skills"),
+    versionId: v.id("skillVersions"),
+    createdNewParent: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args) => {
+    const version = await ctx.db.get(args.versionId);
+    if (!version || version.skillId !== args.skillId || version.publicationStatus !== "pending") {
+      return { deleted: false };
+    }
+
+    const storageIds = new Set<Id<"_storage">>();
+    if (version.scannerReportsStorageId) storageIds.add(version.scannerReportsStorageId);
+    for (const file of version.files ?? []) {
+      if (typeof file.storageId === "string") {
+        storageIds.add(file.storageId as Id<"_storage">);
+      }
+    }
+
+    const fingerprints = await ctx.db
+      .query("skillVersionFingerprints")
+      .withIndex("by_version", (q) => q.eq("versionId", version._id))
+      .take(100);
+    for (const fingerprint of fingerprints) {
+      await ctx.db.delete(fingerprint._id);
+    }
+    await ctx.db.delete(version._id);
+    await Promise.allSettled([...storageIds].map((storageId) => ctx.storage.delete(storageId)));
+
+    let parentDeleted = false;
+    if (args.createdNewParent) {
+      const skill = await ctx.db.get(args.skillId);
+      if (skill && !skill.latestVersionId) {
+        const remainingVersions = await ctx.db
+          .query("skillVersions")
+          .withIndex("by_skill", (q) => q.eq("skillId", args.skillId))
+          .take(1);
+        if (remainingVersions.length === 0) {
+          await ctx.db.delete(args.skillId);
+          parentDeleted = true;
+        }
+      }
+    }
+
+    return { deleted: true, parentDeleted };
+  },
+});
+
+export const publishPendingVersionInternal = internalMutation({
+  args: {
+    versionId: v.id("skillVersions"),
+    publishArgs: v.any(),
+    publishAttemptId: v.optional(v.id("publishAttempts")),
+    finalizationClaimId: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const version = await ctx.db.get(args.versionId);
+    if (!version || version.softDeletedAt) {
+      throw new ConvexError("Pending skill version not found.");
+    }
+    const skill = await ctx.db.get(version.skillId);
+    if (!skill) throw new ConvexError("Skill not found.");
+
+    const existingEmbedding = await ctx.db
+      .query("skillEmbeddings")
+      .withIndex("by_version", (q) => q.eq("versionId", version._id))
+      .unique();
+    if (version.publicationStatus === "published" || version.publicationStatus === undefined) {
+      if (!existingEmbedding) {
+        throw new ConvexError("Published skill version is missing its embedding.");
+      }
+      return {
+        skillId: skill._id,
+        versionId: version._id,
+        embeddingId: existingEmbedding._id,
+        publicationStatus: "published" as const,
+      };
+    }
+    if (version.publicationStatus !== "pending") {
+      throw new ConvexError(`Skill version is ${version.publicationStatus}, not pending.`);
+    }
+
+    const publishArgs = asSkillPendingPublishArgs(args.publishArgs);
+    await assertOperationalSkillRetryFinalization(ctx, skill, version, publishArgs, args);
+    if (isPendingSkillFinalizationBlocked(skill)) {
+      throw new ConvexError("Pending skill publication is held.");
+    }
+    const user = await ctx.db.get(publishArgs.userId);
+    if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
+
+    const now = Date.now();
+    const prevLatestVersion = skill.latestVersionSummary?.version;
+    const isNewLatest =
+      !prevLatestVersion ||
+      !semver.valid(prevLatestVersion) ||
+      semver.gt(version.version, prevLatestVersion);
+    const nextTags: Record<string, Id<"skillVersions">> = { ...skill.tags };
+    if (isNewLatest) {
+      nextTags.latest = version._id;
+    }
+    for (const tag of normalizeSkillTags(publishArgs.tags) ?? []) {
+      if (tag.toLowerCase() === "latest") continue;
+      nextTags[tag] = version._id;
+    }
+
+    const latestBefore = skill.latestVersionId;
+    const derivedSummary =
+      publishArgs.summary ??
+      getFrontmatterValue(publishArgs.parsed.frontmatter, "description") ??
+      skill.summary;
+    const nextSummary = isNewLatest ? derivedSummary : skill.summary;
+    const nextDisplayName = isNewLatest ? publishArgs.displayName : skill.displayName;
+    const initialModeration = buildInitialSkillModeration(user, publishArgs.qualityAssessment, now);
+
+    const derivedFlags = deriveModerationFlags({
+      skill: {
+        slug: skill.slug,
+        displayName: nextDisplayName,
+        summary: nextSummary ?? undefined,
+      },
+      parsed: publishArgs.parsed,
+      files: publishArgs.files,
+    });
+    const moderationSnapshot = buildModerationSnapshot({ sourceVersionId: version._id });
+    const nextFlags = Array.from(
+      new Set([...(derivedFlags ?? []), ...(moderationSnapshot.legacyFlags ?? [])]),
+    );
+    const versionForModeration = {
+      ...version,
+      llmAnalysis: publishArgs.llmAnalysis ?? version.llmAnalysis,
+    };
+    const scannerModerationPatch =
+      versionForModeration.llmAnalysis && initialModeration.status === "active"
+        ? buildScannerModerationPatchFromVersion({
+            owner: null,
+            version: versionForModeration,
+            now,
+          })
+        : {};
+
+    const basePatch: SkillModerationPatch = {
+      displayName: nextDisplayName,
+      summary: nextSummary ?? undefined,
+      icon: isNewLatest
+        ? (publishArgs.icon ??
+          (isHostedSkillPresentationIconPath(skill.icon) ? undefined : skill.icon))
+        : skill.icon,
+      ownerPublisherId: skill.ownerPublisherId ?? publishArgs.ownerPublisherId,
+      latestVersionId: isNewLatest ? version._id : skill.latestVersionId,
+      latestVersionSummary: isNewLatest
+        ? {
+            version: version.version,
+            createdAt: version.createdAt,
+            changelog: publishArgs.changelog,
+            changelogSource: publishArgs.changelogSource,
+            description: getFrontmatterValue(publishArgs.parsed.frontmatter, "description")?.trim(),
+            clawdis: publishArgs.parsed.clawdis,
+          }
+        : skill.latestVersionSummary,
+      tags: nextTags,
+      categories: isNewLatest ? publishArgs.categories : skill.categories,
+      topics: isNewLatest ? publishArgs.topics : skill.topics,
+      ...(isNewLatest
+        ? {
+            inferredCategories: undefined,
+            inferredTopics: undefined,
+            inferredFromVersionId: undefined,
+            inferredCategoryConfidence: undefined,
+            inferredTopicConfidence: undefined,
+            inferredClassifierVersion: undefined,
+            inferredTopicClassifierVersion: undefined,
+            inferredInputHash: undefined,
+            inferredTopicInputHash: undefined,
+            inferredAt: undefined,
+          }
+        : {}),
+      stats: { ...skill.stats, versions: skill.stats.versions + 1 },
+      updatedAt: now,
+    };
+    // An older staged version still publishes, but it must not replace the
+    // live card's moderation, hold, or icon.
+    const patch: SkillModerationPatch = isNewLatest
+      ? {
+          ...basePatch,
+          softDeletedAt: undefined,
+          moderationStatus: initialModeration.status,
+          moderationReason: initialModeration.reason,
+          moderationNotes: initialModeration.notes,
+          moderationVerdict: moderationSnapshot.verdict,
+          moderationReasonCodes: moderationSnapshot.reasonCodes.length
+            ? moderationSnapshot.reasonCodes
+            : undefined,
+          moderationEvidence: moderationSnapshot.evidence.length
+            ? moderationSnapshot.evidence
+            : undefined,
+          moderationSummary: moderationSnapshot.summary,
+          moderationEngineVersion: moderationSnapshot.engineVersion,
+          moderationEvaluatedAt: moderationSnapshot.evaluatedAt,
+          moderationSourceVersionId: version._id,
+          quality: initialModeration.quality ?? skill.quality,
+          moderationFlags: nextFlags.length ? nextFlags : undefined,
+          isSuspicious: computeIsSuspicious({
+            moderationFlags: nextFlags.length ? nextFlags : undefined,
+            moderationReason: initialModeration.reason,
+          }),
+          unpublishedSlugReservedUntil: undefined,
+          unpublishedSlugReleasedAt: undefined,
+          unpublishedOriginalSlug: undefined,
+          ...scannerModerationPatch,
+        }
+      : basePatch;
+    const nextSkill = { ...skill, ...patch };
+
+    await ctx.db.patch(version._id, {
+      publicationStatus: "published",
+      changelog: publishArgs.changelog,
+      changelogSource: publishArgs.changelogSource,
+      llmAnalysis: publishArgs.llmAnalysis ?? version.llmAnalysis,
+    });
+    await ctx.db.patch(skill._id, patch);
+    await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+    await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
+    await syncSkillSearchDigestForSkillDoc(ctx, nextSkill);
+
+    const badgeMap = await getSkillBadgeMap(ctx, skill._id);
+    const isApproved = Boolean(badgeMap.redactionApproved);
+    const embeddingId = existingEmbedding
+      ? existingEmbedding._id
+      : await ctx.db.insert("skillEmbeddings", {
+          skillId: skill._id,
+          versionId: version._id,
+          ownerId: publishArgs.userId,
+          embedding: publishArgs.embedding,
+          isLatest: isNewLatest,
+          isApproved,
+          visibility: embeddingVisibilityFor(isNewLatest, isApproved),
+          updatedAt: now,
+        });
+    if (!existingEmbedding) {
+      await ctx.db.insert("embeddingSkillMap", {
+        embeddingId,
+        skillId: skill._id,
+      });
+    }
+
+    if (isNewLatest && latestBefore) {
+      const previousEmbedding = await ctx.db
+        .query("skillEmbeddings")
+        .withIndex("by_version", (q) => q.eq("versionId", latestBefore))
+        .unique();
+      if (previousEmbedding) {
+        await ctx.db.patch(previousEmbedding._id, {
+          isLatest: false,
+          visibility: embeddingVisibilityFor(false, previousEmbedding.isApproved),
+          updatedAt: now,
+        });
+      }
+    }
+
+    return {
+      skillId: skill._id,
+      versionId: version._id,
+      embeddingId,
+      publicationStatus: "published" as const,
+    };
+  },
+});
+
 async function isOwnerInitiatedSkillHideForActor(
   ctx: MutationCtx,
   skill: Pick<Doc<"skills">, "ownerUserId" | "ownerPublisherId" | "hiddenBy">,
@@ -10883,253 +11441,341 @@ async function isOwnerInitiatedSkillHideForActor(
   }
 }
 
+async function isOwnerInitiatedSkillHideForAdminTransfer(
+  ctx: MutationCtx,
+  skill: Pick<
+    Doc<"skills">,
+    "_id" | "ownerUserId" | "ownerPublisherId" | "hiddenBy" | "softDeletedAt" | "forkOf"
+  >,
+) {
+  if (!skill.hiddenBy || skill.softDeletedAt === undefined) return false;
+  const softDeletedAt = skill.softDeletedAt;
+  const hiddenBy = await ctx.db.get(skill.hiddenBy);
+  if (!hiddenBy || hiddenBy.deletedAt || hiddenBy.deactivatedAt) return false;
+
+  const hideAuditLogs = await ctx.db
+    .query("auditLogs")
+    .withIndex("by_target_createdAt", (q) =>
+      q.eq("targetType", "skill").eq("targetId", skill._id).eq("createdAt", softDeletedAt),
+    )
+    .take(10);
+  const hasOrdinaryOwnerDeleteAudit = hideAuditLogs.some((log) => {
+    const metadata =
+      typeof log.metadata === "object" && log.metadata !== null
+        ? (log.metadata as Record<string, unknown>)
+        : null;
+    return (
+      log.action === "skill.delete" &&
+      log.actorUserId === skill.hiddenBy &&
+      metadata?.actorRole === "user" &&
+      metadata.softDeletedAt === softDeletedAt
+    );
+  });
+  if (!hasOrdinaryOwnerDeleteAudit) return false;
+
+  const duplicate = skill.forkOf?.kind === "duplicate" ? skill.forkOf : null;
+  if (duplicate) {
+    const relationshipAuditLogs = await ctx.db
+      .query("auditLogs")
+      .withIndex("by_target_createdAt", (q) =>
+        q.eq("targetType", "skill").eq("targetId", skill._id).eq("createdAt", duplicate.at),
+      )
+      .take(10);
+    const hasMergeProvenance = relationshipAuditLogs.some((log) => {
+      const metadata =
+        typeof log.metadata === "object" && log.metadata !== null
+          ? (log.metadata as Record<string, unknown>)
+          : null;
+      return log.action === "skill.merge" && metadata?.targetSkillId === duplicate.skillId;
+    });
+    if (hasMergeProvenance) return false;
+  }
+
+  try {
+    await assertCanManageOwnedResource(ctx, {
+      actor: hiddenBy,
+      ownerUserId: skill.ownerUserId,
+      ownerPublisherId: skill.ownerPublisherId,
+      allowedPublisherRoles: ["admin"],
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof ConvexError || error instanceof Error) return false;
+    throw error;
+  }
+}
+
 export const setSkillSoftDeletedInternal = internalMutation({
   args: {
     userId: v.id("users"),
     slug: v.string(),
     deleted: v.boolean(),
     reason: v.optional(v.string()),
+    ownerHandle: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const user = await ctx.db.get(args.userId);
-    if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
-
-    const slug = args.slug.trim().toLowerCase();
-    if (!slug) throw new Error("Slug required");
-
-    const skill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .unique();
-    if (!skill) throw new Error("Skill not found");
-
-    const isModeratorOrAdmin = user.role === "admin" || user.role === "moderator";
-    let isOwner = skill.ownerUserId === args.userId;
-
-    if (!isOwner) {
-      try {
-        await assertCanManageOwnedResource(ctx, {
-          actor: user,
-          ownerUserId: skill.ownerUserId,
-          ownerPublisherId: skill.ownerPublisherId,
-          allowedPublisherRoles: ["admin"],
-        });
-        isOwner = true;
-      } catch {
-        if (!isModeratorOrAdmin) {
-          // Preserve legacy behavior: delegate to assertModerator to produce the
-          // standard "Forbidden" error for non-owners without elevated roles.
-          assertModerator(user);
-        }
-      }
-    }
-
-    // Owner-delete provenance guard: an owner must NOT be able to "re-delete"
-    // a skill that is currently in a non-owner-initiated hidden state. Such
-    // a re-delete would rewrite `hiddenBy` to the owner (and clear
-    // `moderationReason` via the data-hygiene reset below), erasing the
-    // moderator/system provenance of the current hide and letting a
-    // subsequent owner-undelete succeed — a privilege-escalation path where
-    // the owner reverses moderator actions in two calls (delete, then
-    // undelete).
-    //
-    // We only guard against hides whose current source is NOT the owner:
-    //   - skill.hiddenBy === owner: the current hide was owner-initiated
-    //     (e.g. a prior `clawhub delete`); re-delete is effectively a
-    //     no-op and must remain idempotent.
-    //   - skill.hiddenBy is some moderator/admin/system actor, OR is
-    //     undefined while the row is hidden (e.g. `auto.reports` does not
-    //     write hiddenBy): the hide is not owner-initiated, so block the
-    //     owner from re-delete. Moderators/admins keep full access via the
-    //     existing `isModeratorOrAdmin` branch.
-    //
-    // Staleness note: if a moderator previously restored the row
-    // (`setSoftDeleted(deleted=false)`), `hiddenBy` is cleared and
-    // `moderationStatus === "active"`, so this guard does NOT fire on
-    // active rows — the existing data-hygiene reset continues to handle
-    // stale `moderationReason` on active rows.
-    if (args.deleted && isOwner && !isModeratorOrAdmin) {
-      const isCurrentlyHidden = Boolean(skill.softDeletedAt) || skill.moderationStatus === "hidden";
-      const isOwnerInitiatedHide = await isOwnerInitiatedSkillHideForActor(ctx, skill, args.userId);
-      if (isCurrentlyHidden && !isOwnerInitiatedHide) {
-        // Prefix with "Forbidden:" so HTTP boundary mappers
-        // (softDeleteErrorToResponse) deterministically return 403 instead of
-        // falling through to 500.
-        throw new ConvexError(
-          "Forbidden: This skill is currently hidden by moderation and cannot be re-deleted by the owner. Please contact a moderator.",
-        );
-      }
-    }
-
-    // gate: when an owner (without moderator/admin privileges) attempts to
-    // undelete a skill, only allow it if the current hidden state was produced
-    // by the owner themselves (i.e. via `clawhub delete`). Any other hidden
-    // state originates from moderation, scanning, merges, bans, or security
-    // redaction — only moderators/admins may lift those.
-    //
-    // Authorization is based on the *source of the current hide* (`hiddenBy`),
-    // plus a small deny list of `moderationReason` values that are truly
-    // bound to a non-owner current hide and therefore cannot be stale from
-    // historical moderation metadata.
-    //
-    //   - `hiddenBy === args.userId` is the necessary baseline. A moderator
-    //     hiding via `setSoftDeleted` records `hiddenBy = mod._id`, so the
-    //     owner simply fails this check. A security redaction / auto-ban
-    //     likewise records an admin/system actor, so those naturally fail.
-    //   - The deny list below is intentionally narrow: each entry is a
-    //     reason that is *only* set atomically with the current hide it
-    //     describes, so it cannot be leftover historical metadata:
-    //       * "owner.merged": merge mutation writes moderationReason,
-    //         softDeletedAt, and hiddenBy as a single atomic patch; there
-    //         is no flow that later restores the row while leaving this
-    //         reason stale.
-    //       * "user.banned": only written by the ban batch with
-    //         hiddenBy = admin; unban clears softDeletedAt and rewrites
-    //         moderationReason to "restored.unban", so a banned row never
-    //         survives into an active state with this reason.
-    //       * "security.redaction": paired with hiddenBy = security-admin;
-    //         there is no owner-reachable path that lifts redaction while
-    //         leaving this reason in place.
-    //     Notably EXCLUDED:
-    //       * "auto.reports" / "manual.report" — set by auto-hide or the
-    //         moderator report-triage flow, but `setSoftDeleted(deleted=
-    //         false)` (moderator restore) does NOT clear moderationReason.
-    //         That means a row can be `moderationStatus="active"` with a
-    //         stale `"auto.reports"` reason; if the owner later does a
-    //         normal self-delete, `hiddenBy` becomes the owner and the
-    //         current hide is owner-initiated, but the stale reason would
-    //         still block self-undelete. These are therefore enforced
-    //         solely via `hiddenBy !== owner` (auto.reports does not write
-    //         hiddenBy; manual.report writes hiddenBy = mod._id).
-    //       * "pending.scan.stale" / "pending.scan" / "scanner.*.*" — these
-    //         describe the skill's moderation state, not the cause of the
-    //         current hide, and must never block owner self-restore.
-    //   - Benign scanner / pipeline reasons such as `pending.scan`,
-    //     `scanner.aggregate.clean`, or `scanner.<scanner>.clean` describe
-    //     the skill's moderation state, not the cause of the current hide,
-    //     so they must NOT block owner self-restore.
-    //   - If `hiddenBy` is somehow missing (legacy rows, manual override
-    //     pathways that cleared it), fail closed and route the caller to a
-    //     moderator.
-    if (!args.deleted && isOwner && !isModeratorOrAdmin) {
-      // Defense-in-depth: regardless of `hiddenBy`/`moderationReason`
-      // provenance, an owner must NEVER be able to restore a skill that any
-      // scanner has marked malicious. This closes a class of bugs where a
-      // stale owner-initiated hide is left in place while a later scanner
-      // escalation upgrades the verdict to malicious without rewriting
-      // provenance fields (e.g. the VT-only escalation path intentionally
-      // does not overwrite `moderationReason` to preserve the LLM verdict).
-      const moderationFlags = (skill.moderationFlags as string[] | undefined) ?? [];
-      const isMaliciousBlocked =
-        moderationFlags.includes("blocked.malware") || skill.moderationVerdict === "malicious";
-      if (isMaliciousBlocked) {
-        throw new ConvexError(
-          "Forbidden: This skill was blocked by automated malware detection and cannot be restored by the owner. Please contact a moderator.",
-        );
-      }
-
-      // Reasons that are atomically bound to a non-owner current hide and
-      // therefore cannot survive as stale historical metadata on an
-      // owner-initiated hide. See the block comment above for why each is
-      // included, and why report-related reasons are intentionally NOT.
-      const OWNER_UNDELETE_DENIED_REASONS = new Set<string>([
-        "owner.merged",
-        "user.banned",
-        "security.redaction",
-      ]);
-      const reason = skill.moderationReason as string | undefined;
-      const ownerInitiatedHide =
-        (await isOwnerInitiatedSkillHideForActor(ctx, skill, args.userId)) &&
-        (reason === undefined || !OWNER_UNDELETE_DENIED_REASONS.has(reason));
-      if (!ownerInitiatedHide) {
-        // Prefix with "Forbidden:" so HTTP boundary mappers
-        // (softDeleteErrorToResponse) deterministically return 403 instead of
-        // falling through to 500. The suffix is preserved for clients that
-        // surface a human-readable reason.
-        throw new ConvexError(
-          "Forbidden: This skill was hidden by moderation and cannot be restored by the owner. Please contact a moderator.",
-        );
-      }
-    }
-
-    const now = Date.now();
-    const note = args.reason ? trimManualOverrideNote(args.reason) : undefined;
-    const slugReservedUntil =
-      args.deleted && isOwner ? now + UNPUBLISHED_SLUG_RESERVATION_MS : undefined;
-    const patch: Partial<Doc<"skills">> = {
-      softDeletedAt: args.deleted ? now : undefined,
-      moderationStatus: args.deleted ? "hidden" : "active",
-      hiddenAt: args.deleted ? now : undefined,
-      hiddenBy: args.deleted ? args.userId : undefined,
-      unpublishedSlugReservedUntil: slugReservedUntil,
-      unpublishedSlugReleasedAt: undefined,
-      unpublishedOriginalSlug: undefined,
-      lastReviewedAt: now,
-      updatedAt: now,
-    };
-    if (note) patch.moderationNotes = note;
-    if (!args.deleted && isModeratorOrAdmin && note) {
-      const manualOverride = buildManualOverrideRecord({
-        note,
-        reviewerUserId: user._id,
-        updatedAt: now,
-      });
-      Object.assign(
-        patch,
-        applyManualOverrideToSkillPatch({
-          basePatch: {
-            ...patch,
-            moderationReasonCodes: undefined,
-            moderationEvidence: undefined,
-            moderationSummary: undefined,
-            moderationEngineVersion: undefined,
-            moderationEvaluatedAt: undefined,
-            moderationSourceVersionId: undefined,
-          },
-          override: manualOverride,
-          now,
-        }),
-        {
-          manualOverride,
-          moderationNotes: note,
-        },
-      );
-    }
-    // Data hygiene: when the owner self-deletes (not a moderator/admin acting
-    // via this internal entry point), reset any stale `moderationReason`
-    // that may have survived from prior moderation metadata (e.g. an
-    // `auto.reports` or `manual.report` reason that a moderator restore
-    // never cleared). This keeps the row's provenance fields consistent
-    // with the current hide (owner-initiated) and prevents a future
-    // owner-undelete from tripping on historical reasons.
-    if (args.deleted && isOwner && !isModeratorOrAdmin) {
-      patch.moderationReason = undefined;
-    }
-    const nextSkill = { ...skill, ...patch };
-    await ctx.db.patch(skill._id, patch);
-    await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
-    await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
-
-    await setSkillEmbeddingsSoftDeleted(ctx, skill._id, args.deleted, now);
-
-    await ctx.db.insert("auditLogs", {
-      actorUserId: args.userId,
-      action: args.deleted ? "skill.delete" : "skill.undelete",
-      targetType: "skill",
-      targetId: skill._id,
-      metadata: {
-        slug,
-        softDeletedAt: args.deleted ? now : null,
-        actorRole: user.role ?? "user",
-        ...(slugReservedUntil ? { slugReservedUntil } : {}),
-        ...(note ? { reason: note } : {}),
-      },
-      createdAt: now,
-    });
-
-    return slugReservedUntil ? { ok: true as const, slugReservedUntil } : { ok: true as const };
+    return setSkillSoftDeletedByActor(ctx, args);
   },
 });
+
+async function setSkillSoftDeletedByActor(
+  ctx: MutationCtx,
+  args: {
+    userId: Id<"users">;
+    slug?: string;
+    skillId?: Id<"skills">;
+    deleted: boolean;
+    reason?: string;
+    ownerHandle?: string;
+  },
+) {
+  const user = await ctx.db.get(args.userId);
+  if (!user || user.deletedAt || user.deactivatedAt) throw new Error("User not found");
+
+  const requestedSlug = args.slug?.trim().toLowerCase();
+  if (!args.skillId && !requestedSlug) throw new Error("Slug required");
+
+  const resolved = args.skillId
+    ? { skill: await ctx.db.get(args.skillId), ambiguous: false }
+    : await resolveSkillBySlugOrAliasForOwner(ctx, requestedSlug!, args.ownerHandle, {
+        includeSoftDeleted: true,
+      });
+  if (resolved.ambiguous) {
+    throw new ConvexError("Slug is used by multiple publishers. Use an owner-qualified skill URL.");
+  }
+  const skill = resolved.skill;
+  if (!skill) throw new Error("Skill not found");
+  const slug = skill.slug;
+
+  const isModeratorOrAdmin = user.role === "admin" || user.role === "moderator";
+  let isOwner = false;
+  // A historical publisher user ID does not confer current organization access.
+  try {
+    await assertCanManageOwnedResource(ctx, {
+      actor: user,
+      ownerUserId: skill.ownerUserId,
+      ownerPublisherId: skill.ownerPublisherId,
+      allowedPublisherRoles: ["admin"],
+    });
+    isOwner = true;
+  } catch {
+    if (!isModeratorOrAdmin) {
+      // Preserve the standard authorization error for non-owners.
+      assertModerator(user);
+    }
+  }
+  if (args.deleted && skill.moderationStatus === "removed") {
+    throw new ConvexError("Forbidden: Removed skills cannot be deleted.");
+  }
+
+  // Owner-delete provenance guard: an owner must NOT be able to "re-delete"
+  // a skill that is currently in a non-owner-initiated hidden state. Such
+  // a re-delete would rewrite `hiddenBy` to the owner (and clear
+  // `moderationReason` via the data-hygiene reset below), erasing the
+  // moderator/system provenance of the current hide and letting a
+  // subsequent owner-undelete succeed — a privilege-escalation path where
+  // the owner reverses moderator actions in two calls (delete, then
+  // undelete).
+  //
+  // We only guard against hides whose current source is NOT the owner:
+  //   - skill.hiddenBy === owner: the current hide was owner-initiated
+  //     (e.g. a prior `clawhub delete`); re-delete is effectively a
+  //     no-op and must remain idempotent.
+  //   - skill.hiddenBy is some moderator/admin/system actor, OR is
+  //     undefined while the row is hidden (e.g. `auto.reports` does not
+  //     write hiddenBy): the hide is not owner-initiated, so block the
+  //     owner from re-delete. Moderators/admins keep full access via the
+  //     existing `isModeratorOrAdmin` branch.
+  //
+  // Staleness note: if a moderator previously restored the row
+  // (`setSoftDeleted(deleted=false)`), `hiddenBy` is cleared and
+  // `moderationStatus === "active"`, so this guard does NOT fire on
+  // active rows — the existing data-hygiene reset continues to handle
+  // stale `moderationReason` on active rows.
+  if (args.deleted && isOwner && !isModeratorOrAdmin) {
+    const isCurrentlyHidden = Boolean(skill.softDeletedAt) || skill.moderationStatus === "hidden";
+    const isOwnerInitiatedHide = await isOwnerInitiatedSkillHideForActor(ctx, skill, args.userId);
+    if (isCurrentlyHidden && !isOwnerInitiatedHide) {
+      // Prefix with "Forbidden:" so HTTP boundary mappers
+      // (softDeleteErrorToResponse) deterministically return 403 instead of
+      // falling through to 500.
+      throw new ConvexError(
+        "Forbidden: This skill is currently hidden by moderation and cannot be re-deleted by the owner. Please contact a moderator.",
+      );
+    }
+  }
+
+  // gate: when an owner (without moderator/admin privileges) attempts to
+  // undelete a skill, only allow it if the current hidden state was produced
+  // by the owner themselves (i.e. via `clawhub delete`). Any other hidden
+  // state originates from moderation, scanning, merges, bans, or security
+  // redaction — only moderators/admins may lift those.
+  //
+  // Authorization is based on the *source of the current hide* (`hiddenBy`),
+  // plus a small deny list of `moderationReason` values that are truly
+  // bound to a non-owner current hide and therefore cannot be stale from
+  // historical moderation metadata.
+  //
+  //   - `hiddenBy === args.userId` is the necessary baseline. A moderator
+  //     hiding via `setSoftDeleted` records `hiddenBy = mod._id`, so the
+  //     owner simply fails this check. A security redaction / auto-ban
+  //     likewise records an admin/system actor, so those naturally fail.
+  //   - The deny list below is intentionally narrow: each entry is a
+  //     reason that is *only* set atomically with the current hide it
+  //     describes, so it cannot be leftover historical metadata:
+  //       * "owner.merged": merge mutation writes moderationReason,
+  //         softDeletedAt, and hiddenBy as a single atomic patch; there
+  //         is no flow that later restores the row while leaving this
+  //         reason stale.
+  //       * "user.banned": only written by the ban batch with
+  //         hiddenBy = admin; unban clears softDeletedAt and rewrites
+  //         moderationReason to "restored.unban", so a banned row never
+  //         survives into an active state with this reason.
+  //       * "security.redaction": paired with hiddenBy = security-admin;
+  //         there is no owner-reachable path that lifts redaction while
+  //         leaving this reason in place.
+  //     Notably EXCLUDED:
+  //       * "auto.reports" / "manual.report" — set by auto-hide or the
+  //         moderator report-triage flow, but `setSoftDeleted(deleted=
+  //         false)` (moderator restore) does NOT clear moderationReason.
+  //         That means a row can be `moderationStatus="active"` with a
+  //         stale `"auto.reports"` reason; if the owner later does a
+  //         normal self-delete, `hiddenBy` becomes the owner and the
+  //         current hide is owner-initiated, but the stale reason would
+  //         still block self-undelete. These are therefore enforced
+  //         solely via `hiddenBy !== owner` (auto.reports does not write
+  //         hiddenBy; manual.report writes hiddenBy = mod._id).
+  //       * "pending.scan.stale" / "pending.scan" / "scanner.*.*" — these
+  //         describe the skill's moderation state, not the cause of the
+  //         current hide, and must never block owner self-restore.
+  //   - Benign scanner / pipeline reasons such as `pending.scan`,
+  //     `scanner.aggregate.clean`, or `scanner.<scanner>.clean` describe
+  //     the skill's moderation state, not the cause of the current hide,
+  //     so they must NOT block owner self-restore.
+  //   - If `hiddenBy` is somehow missing (legacy rows or incomplete
+  //     provenance), fail closed and route the caller to a
+  //     moderator.
+  const moderationFlags = (skill.moderationFlags as string[] | undefined) ?? [];
+  const isMalwareBlocked =
+    moderationFlags.includes("blocked.malware") || skill.moderationVerdict === "malicious";
+  if (!args.deleted && isOwner && !isModeratorOrAdmin) {
+    // Defense-in-depth: regardless of `hiddenBy`/`moderationReason`
+    // provenance, an owner must NEVER be able to restore a skill that any
+    // scanner has marked malicious. This closes a class of bugs where a
+    // stale owner-initiated hide is left in place while a later scanner
+    // escalation upgrades the verdict to malicious without rewriting
+    // provenance fields.
+    if (isMalwareBlocked) {
+      throw new ConvexError(
+        "Forbidden: This skill was blocked by automated malware detection and cannot be restored by the owner. Please contact a moderator.",
+      );
+    }
+
+    // Reasons that are atomically bound to a non-owner current hide and
+    // therefore cannot survive as stale historical metadata on an
+    // owner-initiated hide. See the block comment above for why each is
+    // included, and why report-related reasons are intentionally NOT.
+    const OWNER_UNDELETE_DENIED_REASONS = new Set<string>([
+      "owner.merged",
+      "user.banned",
+      "security.redaction",
+    ]);
+    const reason = skill.moderationReason as string | undefined;
+    const ownerInitiatedHide =
+      (await isOwnerInitiatedSkillHideForActor(ctx, skill, args.userId)) &&
+      (reason === undefined || !OWNER_UNDELETE_DENIED_REASONS.has(reason));
+    if (!ownerInitiatedHide) {
+      // Prefix with "Forbidden:" so HTTP boundary mappers
+      // (softDeleteErrorToResponse) deterministically return 403 instead of
+      // falling through to 500. The suffix is preserved for clients that
+      // surface a human-readable reason.
+      throw new ConvexError(
+        "Forbidden: This skill was hidden by moderation and cannot be restored by the owner. Please contact a moderator.",
+      );
+    }
+  }
+
+  let restoreVersion: Doc<"skillVersions"> | null = null;
+  let restoreOwner: Doc<"users"> | null = null;
+  if (!args.deleted) {
+    [restoreVersion, restoreOwner] = await Promise.all([
+      skill.latestVersionId ? ctx.db.get(skill.latestVersionId) : null,
+      skill.ownerUserId ? ctx.db.get(skill.ownerUserId) : null,
+    ]);
+    const hasSecurityLock =
+      isMalwareBlocked || isSkillSuspicious(skill) || isSkillReviewFlagged(skill);
+    if (!restoreVersion && (skill.latestVersionId || hasSecurityLock)) {
+      throw new ConvexError(
+        "Forbidden: This skill's scanner state cannot be reconstructed, so it cannot be restored.",
+      );
+    }
+  }
+
+  const now = Date.now();
+  const note = args.reason ? trimModerationNote(args.reason) : undefined;
+  const slugReservedUntil =
+    args.deleted && isOwner ? now + UNPUBLISHED_SLUG_RESERVATION_MS : undefined;
+  const patch: Partial<Doc<"skills">> = {
+    softDeletedAt: args.deleted ? now : undefined,
+    moderationStatus: args.deleted || isMalwareBlocked ? "hidden" : "active",
+    hiddenAt: args.deleted || isMalwareBlocked ? now : undefined,
+    hiddenBy: args.deleted ? args.userId : undefined,
+    unpublishedSlugReservedUntil: slugReservedUntil,
+    unpublishedSlugReleasedAt: undefined,
+    unpublishedOriginalSlug: undefined,
+    lastReviewedAt: now,
+    updatedAt: now,
+  };
+  if (note) patch.moderationNotes = note;
+  if (!args.deleted && restoreVersion) {
+    Object.assign(
+      patch,
+      buildScannerModerationPatchFromVersion({
+        owner: restoreOwner,
+        version: restoreVersion,
+        now,
+      }),
+      { softDeletedAt: undefined, updatedAt: now },
+    );
+    if (note) patch.moderationNotes = note;
+  }
+  // Data hygiene: when an owner/org manager deletes, reset any stale
+  // `moderationReason` that may have survived from prior moderation metadata.
+  // This keeps the row's provenance fields consistent with the current hide
+  // (owner-initiated) and prevents future restore/reservation checks from
+  // tripping on historical reasons.
+  if (args.deleted && isOwner) {
+    patch.moderationReason = undefined;
+  }
+  const nextSkill = { ...skill, ...patch };
+  await ctx.db.patch(skill._id, patch);
+  await adjustGlobalPublicCountForSkillChange(ctx, skill, nextSkill);
+  await adjustUserSkillStatsForSkillChange(ctx, skill, nextSkill);
+
+  await setSkillEmbeddingsSoftDeleted(
+    ctx,
+    skill._id,
+    Boolean(nextSkill.softDeletedAt || nextSkill.moderationStatus === "hidden"),
+    now,
+  );
+
+  await ctx.db.insert("auditLogs", {
+    actorUserId: args.userId,
+    action: args.deleted ? "skill.delete" : "skill.undelete",
+    targetType: "skill",
+    targetId: skill._id,
+    metadata: {
+      slug,
+      softDeletedAt: args.deleted ? now : null,
+      actorRole: user.role ?? "user",
+      ...(slugReservedUntil ? { slugReservedUntil } : {}),
+      ...(note ? { reason: note } : {}),
+    },
+    createdAt: now,
+  });
+
+  return slugReservedUntil ? { ok: true as const, slugReservedUntil } : { ok: true as const };
+}
 
 export const hideSkillForSecurityRedactionInternal = internalMutation({
   args: {
@@ -11144,15 +11790,12 @@ export const hideSkillForSecurityRedactionInternal = internalMutation({
     const slug = args.slug.trim().toLowerCase();
     if (!slug) throw new Error("Slug required");
 
-    const skill = await ctx.db
-      .query("skills")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .unique();
+    const skill = await resolveUnambiguousSkillForLegacySlug(ctx, slug);
     if (!skill) throw new Error("Skill not found");
     if (skill.softDeletedAt) return { ok: true as const, changed: false as const };
 
     const now = Date.now();
-    const note = trimManualOverrideNote(args.reason);
+    const note = trimModerationNote(args.reason);
     if (!note) throw new Error("Reason required");
 
     const patch: Partial<Doc<"skills">> = {
@@ -11213,7 +11856,6 @@ async function findCanonicalSkillForFingerprint(
 
   return null;
 }
-
 export const listByDateRange = internalQuery({
   args: {
     startDate: v.number(),
@@ -11265,7 +11907,10 @@ export const listByDateRange = internalQuery({
     }
 
     return {
-      page: result.page.filter(isExportableSkillDigest),
+      page: result.page.filter(isExportableSkillDigest).map((digest) => ({
+        ...digest,
+        stats: readSkillStats(digest),
+      })),
       nextCursor,
       hasMore: result.hasMore,
     };
@@ -11275,76 +11920,26 @@ export const listByDateRange = internalQuery({
 function isExportableSkillDigest(
   skill: Pick<
     Doc<"skillSearchDigest">,
-    "latestVersionId" | "softDeletedAt" | "moderationStatus" | "moderationFlags"
+    | "latestVersionId"
+    | "installKind"
+    | "githubCurrentStatus"
+    | "githubScanStatus"
+    | "softDeletedAt"
+    | "moderationStatus"
+    | "moderationFlags"
   >,
 ) {
-  return Boolean(skill.latestVersionId) && isPublicSkillDoc(skill);
+  if (!isPublicSkillDoc(skill)) return false;
+  if (skill.latestVersionId) return true;
+  return (
+    skill.installKind === "github" &&
+    skill.githubCurrentStatus === "present" &&
+    (skill.githubScanStatus === "clean" || skill.githubScanStatus === "suspicious")
+  );
 }
-
-/**
- * Maintenance mutation: mirror `skillVersions.apiKeyRequired` into
- * `skills.latestVersionSummary.apiKeyRequired` for every skill that's
- * out of sync. Idempotent — safe to re-run. Rebuilds a missing summary
- * from the latest version doc when needed.
- *
- * CLI: `bunx convex run skills:backfillLatestVersionSummaryApiKeyRequiredInternal`
- */
-export const backfillLatestVersionSummaryApiKeyRequiredInternal = internalMutation({
-  args: {
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const limit = Math.max(1, Math.min(args.limit ?? 500, 2000));
-    const skills = await ctx.db.query("skills").take(limit);
-    let scanned = 0;
-    let updated = 0;
-    let rebuiltSummary = 0;
-    let skippedNoLatest = 0;
-    let skippedAlreadyMatches = 0;
-    for (const skill of skills) {
-      scanned += 1;
-      if (!skill.latestVersionId) {
-        skippedNoLatest += 1;
-        continue;
-      }
-      const version = await ctx.db.get(skill.latestVersionId);
-      if (!version) {
-        skippedNoLatest += 1;
-        continue;
-      }
-      if (!skill.latestVersionSummary) {
-        // Rebuild missing summary from the latest version doc.
-        await ctx.db.patch(skill._id, {
-          latestVersionSummary: {
-            version: version.version,
-            createdAt: version.createdAt,
-            changelog: version.changelog,
-            changelogSource: version.changelogSource,
-            clawdis: version.parsed?.clawdis,
-            apiKeyRequired: version.apiKeyRequired,
-          },
-        });
-        rebuiltSummary += 1;
-        continue;
-      }
-      if (skill.latestVersionSummary.apiKeyRequired === version.apiKeyRequired) {
-        skippedAlreadyMatches += 1;
-        continue;
-      }
-      await ctx.db.patch(skill._id, {
-        latestVersionSummary: {
-          ...skill.latestVersionSummary,
-          apiKeyRequired: version.apiKeyRequired,
-        },
-      });
-      updated += 1;
-    }
-    return { scanned, updated, rebuiltSummary, skippedNoLatest, skippedAlreadyMatches };
-  },
-});
 
 export const __test = {
   normalizePublicListSort,
-  resolveRecommendedPublicListSort,
+  resolveRecommendedPublicListQuery,
   resolvePublicListDir,
 };

@@ -1,4 +1,4 @@
-import { createFileRoute, notFound } from "@tanstack/react-router";
+import { createFileRoute, notFound, redirect } from "@tanstack/react-router";
 import {
   loadPluginDetail,
   PluginDetailPage,
@@ -6,7 +6,11 @@ import {
   pluginDetailHead,
   type PluginDetailLoaderData,
 } from "../$name";
-import { packageNameFromScopedRoute } from "../../../lib/pluginRoutes";
+import {
+  buildPluginDetailHref,
+  buildLegacyPluginRedirectHref,
+  packageNameFromScopedRoute,
+} from "../../../lib/pluginRoutes";
 
 function packageNameFromParams(params: { scope: string; name: string }) {
   const packageName = packageNameFromScopedRoute(params.scope, params.name);
@@ -15,8 +19,14 @@ function packageNameFromParams(params: { scope: string; name: string }) {
 }
 
 export const Route = createFileRoute("/plugins/$scope/$name")({
-  beforeLoad: ({ params }) => {
-    packageNameFromParams(params);
+  beforeLoad: ({ location, params }) => {
+    const packageName = packageNameFromParams(params);
+    const href = buildLegacyPluginRedirectHref(buildPluginDetailHref(packageName), location, 3);
+
+    throw redirect({
+      href,
+      statusCode: 308,
+    });
   },
   loader: async ({ params }) => loadPluginDetail(packageNameFromParams(params)),
   head: ({ params, loaderData }) => pluginDetailHead(packageNameFromParams(params), loaderData),

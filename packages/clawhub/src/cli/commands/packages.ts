@@ -1,20 +1,25 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import crossSpawn from "cross-spawn";
-import ignore from "ignore";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import mime from "mime";
 import semver from "semver";
 import { parseClawPack } from "../../clawpack.js";
+import { buildGitHubFolderContentHash, hashFileInventory } from "../../fileInventory.js";
 import {
   apiRequest,
   apiRequestForm,
   fetchBinary,
   fetchText,
+  getHttpErrorStatus,
+  isRetryableHttpError,
   registryUrl,
   uploadBinary,
 } from "../../http.js";
+import { LEGACY_AUTHOR_REMEDIATION_SUMMARIES } from "../../packageInspectorRemediation.js";
+import { forEachPublishFile } from "../../publishFiles.js";
 import {
   ApiCliUploadUrlResponseSchema,
   ApiRoutes,
@@ -24,8 +29,15 @@ import {
   ApiV1PackageArtifactResponseSchema,
   ApiV1PackageListResponseSchema,
   ApiV1PackageModerationStatusResponseSchema,
+  ApiV1PackagePublishAttemptResponseSchema,
+  type ApiV1PackagePublishAttemptResponse,
+  ApiV1PackagePublishRecoveryResponseSchema,
   ApiV1PackagePublishResponseSchema,
+  type ApiV1PackagePublishResponse,
   ApiV1PackageReadinessResponseSchema,
+  ApiV1PackageVersionPublicationResponseSchema,
+  type ApiV1PackageVersionPublicationResponse,
+  parseArk,
   ApiV1PackageReportResponseSchema,
   ApiV1PackageResponseSchema,
   ApiV1PackageSearchResponseSchema,
@@ -39,32 +51,49 @@ import {
   MAX_PACKAGE_CLAWPACK_BYTES,
   MAX_PACKAGE_MULTIPART_BYTES,
   normalizeOpenClawExternalPluginCompatibility,
+  PLUGIN_BUNDLE_MANIFESTS,
+  selectPluginManifest,
+  bundlePluginRuntimeId,
   type PackageArtifactSummary,
-  type PackageCapabilitySummary,
   type PackageCompatibility,
   type PackageFamily,
   type PackageTrustedPublisher,
   type PackageVerificationSummary,
+  decodeUtf8Text,
   validateOpenClawExternalCodePluginPackageContents,
   validateOpenClawExternalCodePluginPackageJson,
 } from "../../schema/index.js";
 import { getOptionalAuthToken, requireAuthToken } from "../authToken.js";
+import { pathExists } from "../fs.js";
+import { resolveGitHubPublishSource } from "../githubSource.js";
+import { withLoaderErrorHandling } from "../loader.js";
+import { writeJsonIfRequested } from "../output.js";
 import { getRegistry } from "../registry.js";
-import { titleCase } from "../slug.js";
+import { displayNameFromArchive, titleCase } from "../slug.js";
 import type { GlobalOpts } from "../types.js";
-import { createSpinner, fail, formatError, isInteractive, promptConfirm } from "../ui.js";
 import {
+  createCrabLoader,
+  fail,
+  formatError,
+  isInteractive,
+  promptConfirm,
+  styleText,
+} from "../ui.js";
+import {
+  createGitHubRetryBudget,
   fetchGitHubSource,
-  normalizeGitHubRepo,
   resolveLocalGitInfo,
   resolveSourceInput,
 } from "./github.js";
 
-const DOT_DIR = ".clawhub";
-const LEGACY_DOT_DIR = ".clawdhub";
-const DOT_IGNORE = ".clawhubignore";
-const LEGACY_DOT_IGNORE = ".clawdhubignore";
 const PACKAGE_PUBLISH_RETRY_COUNT = 5;
+const PACKAGE_PUBLISH_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_PACKAGE_PUBLISH_WAIT_TIMEOUT_SECONDS = 30 * 60;
+// ClawHub unpacks and stores a ClawPack inside one HTTP action before it
+// answers the publish request, so large packages need far more than the
+// default upload timeout; 5 minutes matches the front-end function budget.
+const PACKAGE_PUBLISH_REQUEST_TIMEOUT_MS = 5 * 60_000;
+const AUTHOR_REMEDIATION_DOCS_BASE = "https://docs.openclaw.ai/clawhub/plugin-validation-fixes";
 
 type PackageInspectOptions = {
   version?: string;
@@ -79,26 +108,14 @@ type PackageInspectOptions = {
 type PackageExploreOptions = {
   family?: PackageFamily;
   official?: boolean;
-  executesCode?: boolean;
-  target?: string;
-  os?: string;
-  arch?: string;
-  libc?: string;
-  requiresBrowser?: boolean;
-  requiresDesktop?: boolean;
-  requiresNativeDeps?: boolean;
-  requiresExternalService?: boolean;
-  externalService?: string;
-  binary?: string;
-  osPermission?: string;
-  artifactKind?: "legacy-zip" | "npm-pack";
-  npmMirror?: boolean;
   limit?: number;
   json?: boolean;
 };
 
+type PublishablePackageFamily = "code-plugin" | "bundle-plugin" | "template";
+
 type PackagePublishOptions = {
-  family?: "code-plugin" | "bundle-plugin";
+  family?: PublishablePackageFamily;
   name?: string;
   displayName?: string;
   owner?: string;
@@ -106,6 +123,8 @@ type PackagePublishOptions = {
   changelog?: string;
   manualOverrideReason?: string;
   tags?: string;
+  categories?: string;
+  topics?: string;
   bundleFormat?: string;
   hostTargets?: string;
   sourceRepo?: string;
@@ -113,11 +132,29 @@ type PackagePublishOptions = {
   sourceRef?: string;
   sourcePath?: string;
   dryRun?: boolean;
+  wait?: boolean;
+  waitTimeout?: number;
   json?: boolean;
+};
+
+type PackagePublishRuntime = {
+  now?: () => number;
+  revalidateTrustedTooling?: () => Promise<void> | void;
+  sleep?: (milliseconds: number) => Promise<void>;
 };
 
 type PackagePackOptions = {
   packDestination?: string;
+  json?: boolean;
+};
+
+type PackageValidateOptions = {
+  out?: string;
+  openclaw?: string;
+  openclawVersion?: string;
+  runtime?: boolean;
+  allowExecute?: boolean;
+  mockSdk?: boolean;
   json?: boolean;
 };
 
@@ -159,9 +196,21 @@ type PackageTrustedPublisherGetOptions = {
   json?: boolean;
 };
 
+type PackageTrustedPublisherSetOptions = {
+  repository?: string;
+  workflowFilename?: string;
+  environment?: string;
+  json?: boolean;
+};
+
+type PackageTrustedPublisherDeleteOptions = {
+  json?: boolean;
+};
+
 type PackageDeleteOptions = {
   yes?: boolean;
   json?: boolean;
+  version?: string;
 };
 
 type PackageUndeleteOptions = PackageDeleteOptions;
@@ -192,11 +241,14 @@ type PackagePublishPayload = {
   name: string;
   displayName: string;
   ownerHandle?: string;
-  family: "code-plugin" | "bundle-plugin";
+  family: PublishablePackageFamily;
   version: string;
   changelog: string;
+  expectedArtifactSha256?: string;
   manualOverrideReason?: string;
   tags: string[];
+  categories?: string[];
+  topics?: string[];
   source?: NonNullable<PackagePublishSource>;
   bundle?: {
     format?: string;
@@ -206,7 +258,6 @@ type PackagePublishPayload = {
 
 type PackagePublishPlan = {
   folder: string;
-  cleanup?: () => Promise<void>;
   filesOnDisk: PackageFile[];
   clawpackOnDisk?: PackageFile;
   packageJson?: unknown;
@@ -217,13 +268,26 @@ type PackagePublishPlan = {
     source: string;
     name: string;
     displayName: string;
-    family: "code-plugin" | "bundle-plugin";
+    family: PublishablePackageFamily;
     version: string;
     commit?: string;
     files: number;
     totalBytes: number;
+    artifactSha256?: string;
   };
 };
+
+function assertTemplatePublishArtifactDigest(
+  plan: PackagePublishPlan,
+  result: { artifactSha256?: string },
+) {
+  if (plan.payload.family !== "template") return;
+  if (result.artifactSha256 !== plan.payload.expectedArtifactSha256) {
+    fail(
+      `ClawHub artifact SHA-256 mismatch: expected ${plan.payload.expectedArtifactSha256}, got ${result.artifactSha256 ?? "missing"}`,
+    );
+  }
+}
 
 type PackedClawPack = {
   path: string;
@@ -231,22 +295,6 @@ type PackedClawPack = {
   parsed: ReturnType<typeof parseClawPack>;
   identity: ArtifactIdentity;
 };
-
-function appendPackageExploreFilters(url: URL, options: PackageExploreOptions) {
-  if (options.target) url.searchParams.set("target", options.target);
-  if (options.os) url.searchParams.set("os", options.os);
-  if (options.arch) url.searchParams.set("arch", options.arch);
-  if (options.libc) url.searchParams.set("libc", options.libc);
-  if (options.requiresBrowser) url.searchParams.set("requiresBrowser", "true");
-  if (options.requiresDesktop) url.searchParams.set("requiresDesktop", "true");
-  if (options.requiresNativeDeps) url.searchParams.set("requiresNativeDeps", "true");
-  if (options.requiresExternalService) url.searchParams.set("requiresExternalService", "true");
-  if (options.externalService) url.searchParams.set("externalService", options.externalService);
-  if (options.binary) url.searchParams.set("binary", options.binary);
-  if (options.osPermission) url.searchParams.set("osPermission", options.osPermission);
-  if (options.artifactKind) url.searchParams.set("artifactKind", options.artifactKind);
-  if (options.npmMirror) url.searchParams.set("npmMirror", "true");
-}
 
 type PrintableFile = {
   path: string;
@@ -271,10 +319,10 @@ export async function cmdExplorePackages(
   options: PackageExploreOptions = {},
 ) {
   const trimmedQuery = query.trim();
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner(trimmedQuery ? "Searching packages" : "Listing packages");
-  try {
+  const token = await getOptionalAuthToken(registry);
+  const spinner = createCrabLoader(trimmedQuery ? "Searching packages" : "Listing packages");
+  return await withLoaderErrorHandling(spinner, async () => {
     const limit = clampLimit(options.limit ?? 25, 100);
     if (trimmedQuery) {
       const url = registryUrl(`${ApiRoutes.packages}/search`, registry);
@@ -282,10 +330,6 @@ export async function cmdExplorePackages(
       url.searchParams.set("limit", String(limit));
       if (options.family) url.searchParams.set("family", options.family);
       if (options.official) url.searchParams.set("isOfficial", "true");
-      if (typeof options.executesCode === "boolean") {
-        url.searchParams.set("executesCode", String(options.executesCode));
-      }
-      appendPackageExploreFilters(url, options);
       const result = await apiRequest(
         registry,
         { method: "GET", url: url.toString(), token },
@@ -314,12 +358,10 @@ export async function cmdExplorePackages(
           : ApiRoutes.packages;
     const url = registryUrl(route, registry);
     url.searchParams.set("limit", String(limit));
-    if (options.family === "skill") url.searchParams.set("family", "skill");
-    if (options.official) url.searchParams.set("isOfficial", "true");
-    if (typeof options.executesCode === "boolean") {
-      url.searchParams.set("executesCode", String(options.executesCode));
+    if (options.family === "skill" || options.family === "template") {
+      url.searchParams.set("family", options.family);
     }
-    appendPackageExploreFilters(url, options);
+    if (options.official) url.searchParams.set("isOfficial", "true");
     const result = await apiRequest(
       registry,
       { method: "GET", url: url.toString(), token },
@@ -337,10 +379,7 @@ export async function cmdExplorePackages(
     for (const item of result.items) {
       console.log(formatPackageLine(item));
     }
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdInspectPackage(
@@ -351,10 +390,10 @@ export async function cmdInspectPackage(
   const trimmed = normalizePackageNameOrFail(packageName);
   if (options.version && options.tag) fail("Use either --version or --tag");
 
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner("Fetching package");
-  try {
+  const token = await getOptionalAuthToken(registry);
+  const spinner = createCrabLoader("Fetching package");
+  return await withLoaderErrorHandling(spinner, async () => {
     const detail = await apiRequestPackageDetail(registry, trimmed, token);
     if (!detail.package) {
       spinner.fail("Package not found");
@@ -392,6 +431,7 @@ export async function cmdInspectPackage(
         registry,
       );
       url.searchParams.set("path", options.file);
+      url.searchParams.set("preview", "1");
       if (options.version) {
         url.searchParams.set("version", options.version);
       } else if (options.tag) {
@@ -428,12 +468,10 @@ export async function cmdInspectPackage(
       printCompatibility(
         versionResult.version.compatibility ?? detail.package.compatibility ?? null,
       );
-      printCapabilities(versionResult.version.capabilities ?? detail.package.capabilities ?? null);
       printVerification(versionResult.version.verification ?? detail.package.verification ?? null);
       printArtifact(versionResult.version.artifact ?? detail.package.artifact ?? null);
     } else if (shouldPrintMeta) {
       printCompatibility(detail.package.compatibility ?? null);
-      printCapabilities(detail.package.capabilities ?? null);
       printVerification(detail.package.verification ?? null);
       printArtifact(detail.package.artifact ?? null);
     }
@@ -466,10 +504,7 @@ export async function cmdInspectPackage(
       process.stdout.write(fileContent);
       if (!fileContent.endsWith("\n")) process.stdout.write("\n");
     }
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdGetPackageTrustedPublisher(
@@ -478,25 +513,83 @@ export async function cmdGetPackageTrustedPublisher(
   options: PackageTrustedPublisherGetOptions = {},
 ) {
   const trimmed = normalizePackageNameOrFail(packageName);
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner("Fetching trusted publisher");
-  try {
+  const token = await getOptionalAuthToken(registry);
+  const spinner = createCrabLoader("Fetching trusted publisher");
+  return await withLoaderErrorHandling(spinner, async () => {
     const result = await apiRequestPackageTrustedPublisher(registry, trimmed, token);
     spinner.stop();
-    if (options.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      return;
-    }
+    if (writeJsonIfRequested(options.json, result)) return;
     if (!result.trustedPublisher) {
       console.log("No trusted publisher configured.");
       return;
     }
     printTrustedPublisher(result.trustedPublisher);
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
+}
+
+export async function cmdSetPackageTrustedPublisher(
+  opts: GlobalOpts,
+  packageName: string,
+  options: PackageTrustedPublisherSetOptions,
+) {
+  const trimmed = normalizePackageNameOrFail(packageName);
+  const repository = options.repository?.trim();
+  const workflowFilename = options.workflowFilename?.trim();
+  const environment = options.environment?.trim() || undefined;
+  if (!repository) fail("--repository required");
+  if (!workflowFilename) fail("--workflow-filename required");
+
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await requireAuthToken(registry);
+  const spinner = createCrabLoader("Saving trusted publisher");
+  return await withLoaderErrorHandling(spinner, async () => {
+    const result = await apiRequest(
+      registry,
+      {
+        method: "POST",
+        path: `${ApiRoutes.packages}/${encodeURIComponent(trimmed)}/trusted-publisher`,
+        token,
+        body: {
+          repository,
+          workflowFilename,
+          ...(environment ? { environment } : {}),
+        },
+      },
+      ApiV1PackageTrustedPublisherResponseSchema,
+    );
+    spinner.stop();
+    if (writeJsonIfRequested(options.json, result)) return;
+    console.log(`Trusted publisher saved for ${trimmed}.`);
+    if (result.trustedPublisher) {
+      printTrustedPublisher(result.trustedPublisher);
+    }
+  });
+}
+
+export async function cmdDeletePackageTrustedPublisher(
+  opts: GlobalOpts,
+  packageName: string,
+  options: PackageTrustedPublisherDeleteOptions = {},
+) {
+  const trimmed = normalizePackageNameOrFail(packageName);
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await requireAuthToken(registry);
+  const spinner = createCrabLoader("Deleting trusted publisher");
+  return await withLoaderErrorHandling(spinner, async () => {
+    const result = await apiRequest(
+      registry,
+      {
+        method: "DELETE",
+        path: `${ApiRoutes.packages}/${encodeURIComponent(trimmed)}/trusted-publisher`,
+        token,
+      },
+      ApiV1DeleteResponseSchema,
+    );
+    spinner.stop();
+    if (writeJsonIfRequested(options.json, result)) return;
+    console.log(`Trusted publisher deleted for ${trimmed}.`);
+  });
 }
 
 export async function cmdPackPackage(
@@ -533,8 +626,10 @@ export async function cmdPackPackage(
   const packDestination = resolve(opts.workdir, options.packDestination ?? ".");
   await mkdir(packDestination, { recursive: true });
 
-  const spinner = options.json ? null : createSpinner(`Packing ${packageName}@${packageVersion}`);
-  try {
+  const spinner = options.json
+    ? null
+    : createCrabLoader(`Packing ${packageName}@${packageVersion}`);
+  return await withLoaderErrorHandling(spinner, async () => {
     const packed = await createClawPackFromFolder({
       sourcePath,
       packDestination,
@@ -569,20 +664,197 @@ export async function cmdPackPackage(
       console.log(`SHA-256: ${packed.identity.sha256}`);
       console.log(`npm integrity: ${packed.identity.npmIntegrity}`);
     }
-  } catch (error) {
-    spinner?.fail(formatError(error));
-    throw error;
+  });
+}
+
+export async function cmdValidatePackage(
+  opts: GlobalOpts,
+  sourceArg: string,
+  options: PackageValidateOptions = {},
+) {
+  if (!sourceArg?.trim()) fail("Path required");
+  const resolvedSource = await resolveSourceInput(sourceArg, {
+    workdir: opts.workdir,
+    localWorkdirs: [process.cwd(), opts.workdir],
+  });
+  if (resolvedSource.kind !== "local") fail("Path must be a package folder");
+  const sourcePath = resolvedSource.path;
+  const sourceStat = await stat(sourcePath).catch(() => null);
+  if (!sourceStat?.isDirectory()) fail("Path must be a package folder");
+  if (options.openclaw?.trim() && options.openclawVersion?.trim()) {
+    fail("Choose either --openclaw or --openclaw-version");
+  }
+
+  if (process.versions.bun) {
+    fail(
+      "Plugin validation requires Node.js 22.13+ (22.x) or 24+. Run the installed clawhub CLI with Node.js, or use node packages/clawhub/bin/clawdhub.js package validate from a built checkout.",
+    );
+  }
+  const { ci, pluginRoot, reports } = await import("@openclaw/plugin-inspector");
+
+  const outDir = options.out?.trim() || "reports";
+  const openclawPath = options.openclaw?.trim() ? resolve(opts.workdir, options.openclaw) : false;
+  const openclawVersion = options.openclawVersion?.trim() || (openclawPath ? undefined : "latest");
+  const generatedConfig = await createPluginInspectorConfigIfNeeded(sourcePath);
+  let report: Awaited<ReturnType<typeof pluginRoot.runCheck>>["report"];
+  let paths: Awaited<ReturnType<typeof pluginRoot.runCheck>>["paths"];
+  try {
+    const runCheckOptions = {
+      allowExecution: options.allowExecute === true,
+      authorFacing: true,
+      capture: options.runtime === true,
+      configPath: generatedConfig?.path,
+      mockSdk: options.mockSdk !== false,
+      openclawPath,
+      ...(openclawVersion ? { openclawVersion } : {}),
+      outDir,
+      pluginRoot: sourcePath,
+    } as Parameters<typeof pluginRoot.runCheck>[0] & { authorFacing: true };
+    const result = await pluginRoot.runCheck(runCheckOptions);
+    paths = result.paths;
+    report = filterAuthorFacingInspectorReport(result.report);
+    await mkdir(dirname(paths.jsonPath), { recursive: true });
+    await writeFile(paths.jsonPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  } finally {
+    if (generatedConfig) {
+      await rm(generatedConfig.dir, { recursive: true, force: true });
+    }
+  }
+
+  await ci.writeOutputs(report, {
+    cwd: dirname(paths.jsonPath),
+    outDir: ".",
+  });
+
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify(reports.sanitizeArtifact(report), null, 2)}\n`);
+  } else {
+    console.log(renderPackageValidateTextSummary(report, paths));
+  }
+
+  if (reportStatus(report) !== "pass") {
+    const breakageCount = reportBreakageCount(report);
+    throw new Error(
+      `Plugin Inspector found ${breakageCount} hard error${breakageCount === 1 ? "" : "s"}`,
+    );
   }
 }
 
-async function createClawPackFromFolder(options: {
-  sourcePath: string;
-  packDestination: string;
-  cwd: string;
-}): Promise<PackedClawPack> {
-  const result = crossSpawn.sync(
-    "npm",
+async function createPluginInspectorConfigIfNeeded(sourcePath: string) {
+  if (
+    (await pathExists(join(sourcePath, "plugin-inspector.config.json"))) ||
+    (await pathExists(join(sourcePath, ".plugin-inspector.json")))
+  ) {
+    return null;
+  }
+
+  const packageJson = await readJsonFile(join(sourcePath, "package.json"));
+  const pluginManifest = await readJsonFile(join(sourcePath, "openclaw.plugin.json"));
+  if (!packageJson && !pluginManifest) {
+    return null;
+  }
+  if (hasPackagePluginInspectorConfig(packageJson)) {
+    return null;
+  }
+
+  const rawName =
+    packageJsonString(packageJson, "name") ??
+    packageJsonString(pluginManifest, "id") ??
+    basename(sourcePath);
+  const configDir = await mkdtemp(join(tmpdir(), "clawhub-plugin-inspector-config-"));
+  const configPath = join(configDir, "plugin-inspector.config.json");
+  await writeFile(
+    configPath,
+    `${JSON.stringify(
+      {
+        version: 1,
+        plugin: {
+          id: pluginInspectorFixtureId(rawName),
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  return { dir: configDir, path: configPath };
+}
+
+function hasPackagePluginInspectorConfig(packageJson: Record<string, unknown> | null) {
+  if (!packageJson) return false;
+  return (
+    isPlainRecord(packageJson.pluginInspector) || isPlainRecord(packageJson["plugin-inspector"])
+  );
+}
+
+function pluginInspectorFixtureId(rawName: string) {
+  return (
+    rawName
+      .split("/")
+      .pop()
+      ?.toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "published-plugin"
+  );
+}
+
+const MISSING_NPM_MESSAGE =
+  "npm was not found on PATH. Folder publishing packs the package with `npm pack`; install Node.js (which includes npm) and try again, or publish a prebuilt .tgz instead.";
+
+// Every PATH entry as an absolute directory. A relative, drive-relative, or
+// empty entry is resolved once, against the directory npm will run in, which is
+// where a by-name spawn looks it up.
+function pathDirectories(baseDir: string) {
+  const raw = process.env.PATH ?? process.env.Path ?? "";
+  return raw.split(delimiter).map((entry) => resolve(baseDir, entry.trim()));
+}
+
+function sameDirectory(left: string, right: string) {
+  if (process.platform === "win32") return left.toLowerCase() === right.toLowerCase();
+  return left === right;
+}
+
+async function isRegularFile(path: string) {
+  const info = await stat(path).catch(() => null);
+  return Boolean(info?.isFile());
+}
+
+type NpmLaunch = { command: string; args: string[] };
+
+// cmd.exe searches the working directory before PATH and expands %NAME%
+// inside quoted arguments. On Windows, spawn the installed launcher with
+// literal argv. Other platforms keep spawn("npm") so lookup uses the child
+// cwd and skips a non-executable file earlier on PATH.
+//
+// The Windows launcher is always an absolute path. A relative one would be
+// checked from this process's directory and then run from the child's, so the
+// file that passed the check need not be the file that runs.
+async function resolveInstalledNpm(workingDir: string): Promise<NpmLaunch | null> {
+  if (process.platform !== "win32") return { command: "npm", args: [] };
+  const baseDir = resolve(workingDir);
+  for (const dir of pathDirectories(baseDir)) {
+    if (sameDirectory(dir, baseDir)) continue;
+    const cli = join(dir, "node_modules", "npm", "bin", "npm-cli.js");
+    if (await isRegularFile(cli)) {
+      const nodeExe = join(dir, "node.exe");
+      return {
+        command: (await isRegularFile(nodeExe)) ? nodeExe : process.execPath,
+        args: [cli],
+      };
+    }
+    const npmExe = join(dir, "npm.exe");
+    if (await isRegularFile(npmExe)) return { command: npmExe, args: [] };
+  }
+  return null;
+}
+
+function spawnNpmPack(
+  launch: NpmLaunch,
+  options: { sourcePath: string; packDestination: string; cwd: string },
+) {
+  return spawnSync(
+    launch.command,
     [
+      ...launch.args,
       "pack",
       options.sourcePath,
       "--json",
@@ -593,21 +865,59 @@ async function createClawPackFromFolder(options: {
     {
       cwd: options.cwd,
       encoding: "utf8",
+      shell: false,
     },
   );
+}
+
+async function assertWorkingDirectory(cwd: string) {
+  const cwdStat = await stat(cwd).catch((error: unknown) => {
+    throw new Error(`Cannot access working directory "${cwd}": ${formatError(error)}`, {
+      cause: error,
+    });
+  });
+  if (!cwdStat.isDirectory()) {
+    throw new Error(`Working directory is not a directory: ${cwd}`);
+  }
+}
+
+async function createClawPackFromFolder(options: {
+  sourcePath: string;
+  packDestination: string;
+  cwd: string;
+}): Promise<PackedClawPack> {
+  const launch = await resolveInstalledNpm(options.cwd);
+  if (!launch) {
+    await assertWorkingDirectory(options.cwd);
+    throw new Error(MISSING_NPM_MESSAGE);
+  }
+  const result = spawnNpmPack(launch, options);
+  const spawnCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (spawnCode === "ENOENT") {
+    // Node also returns ENOENT when cwd is missing, even if npm is installed.
+    await assertWorkingDirectory(options.cwd);
+    throw new Error(MISSING_NPM_MESSAGE, { cause: result.error });
+  }
   if (result.error) throw result.error;
   if (result.status !== 0) {
     fail((result.stderr || result.stdout || "npm pack failed").trim());
   }
 
-  let npmOutput: Array<{ filename?: string }> = [];
+  let npmOutput: unknown;
   try {
-    npmOutput = JSON.parse(result.stdout) as Array<{ filename?: string }>;
+    npmOutput = JSON.parse(result.stdout) as unknown;
   } catch {
     fail("npm pack did not return JSON output");
   }
-  const filename = npmOutput[0]?.filename;
-  if (!filename) fail("npm pack did not return a tarball filename");
+  const npmEntry = Array.isArray(npmOutput)
+    ? npmOutput[0]
+    : isPlainRecord(npmOutput)
+      ? Object.values(npmOutput)[0]
+      : undefined;
+  const filename = isPlainRecord(npmEntry) ? npmEntry["filename"] : undefined;
+  if (typeof filename !== "string" || !filename) {
+    fail("npm pack did not return a tarball filename");
+  }
 
   const packPath = resolve(options.packDestination, filename);
   const bytes = new Uint8Array(await readFile(packPath));
@@ -628,12 +938,27 @@ export async function cmdPublishPackage(
   opts: GlobalOpts,
   sourceArg: string,
   options: PackagePublishOptions = {},
+  runtime: PackagePublishRuntime = {},
 ) {
   if (!sourceArg?.trim()) fail("Path required");
+  const waitTimeoutSeconds = options.wait
+    ? resolvePackagePublishWaitTimeout(options)
+    : DEFAULT_PACKAGE_PUBLISH_WAIT_TIMEOUT_SECONDS;
 
-  let plan: PackagePublishPlan | undefined;
+  const cleanups: Array<() => Promise<void>> = [];
   try {
-    plan = await preparePackagePublishPlan(opts, sourceArg, options);
+    const plan = await preparePackagePublishPlan(opts, sourceArg, options, (cleanup) => {
+      cleanups.unshift(cleanup);
+    });
+
+    if (options.categories !== undefined && plan.payload.family !== "template") {
+      console.warn(
+        "Warning: --categories is deprecated and ignored for plugin publishes, including an empty value. " +
+          "Declare exactly one category in openclaw.plugin.json. " +
+          "Omit categories from the manifest to let ClawHub classify the plugin automatically. " +
+          "--topics is unchanged.",
+      );
+    }
 
     if (options.dryRun) {
       if (options.json) {
@@ -667,15 +992,24 @@ export async function cmdPublishPackage(
     const registry = await getRegistry(opts, { cache: true });
     const spinner = options.json
       ? null
-      : createSpinner(`Preparing ${plan.payload.name}@${plan.payload.version}`);
+      : createCrabLoader(`Preparing ${plan.payload.name}@${plan.payload.version}`);
     try {
-      const publishToken = await resolvePackagePublishToken({
+      const revalidateTrustedTooling =
+        runtime.revalidateTrustedTooling ?? revalidateTrustedToolingIdentityAtMutationBoundary;
+      const trustedToolingBoundary =
+        runtime.revalidateTrustedTooling !== undefined ||
+        Boolean(process.env.TRUSTED_TOOLING_IDENTITY_JSON?.trim());
+      const inventoryDigest = buildGitHubFolderContentHash(hashFileInventory(plan.filesOnDisk));
+      let resolvedPublishToken = await resolvePackagePublishToken({
         registry,
         packageName: plan.payload.name,
         version: plan.payload.version,
+        scope: "upload",
+        inventoryDigest,
         manualOverrideReason: plan.payload.manualOverrideReason,
         spinner,
       });
+      let publishToken = resolvedPublishToken.token;
       const form = new FormData();
       const payloadJson = JSON.stringify(plan.payload);
       form.set("payload", payloadJson);
@@ -687,6 +1021,8 @@ export async function cmdPublishPackage(
             publishToken,
             plan.clawpackOnDisk,
             spinner,
+            revalidateTrustedTooling,
+            trustedToolingBoundary,
           );
           form.set("clawpack", staged.storageId);
           form.set("clawpackUploadTicket", staged.uploadTicket);
@@ -712,6 +1048,19 @@ export async function cmdPublishPackage(
       }
 
       if (spinner) spinner.text = `Publishing ${plan.payload.name}@${plan.payload.version}`;
+      await revalidateTrustedTooling();
+      if (resolvedPublishToken.kind === "github-actions") {
+        resolvedPublishToken = await resolvePackagePublishToken({
+          registry,
+          packageName: plan.payload.name,
+          version: plan.payload.version,
+          scope: "publish",
+          inventoryDigest,
+          manualOverrideReason: plan.payload.manualOverrideReason,
+          spinner,
+        });
+        publishToken = resolvedPublishToken.token;
+      }
       const result = await apiRequestForm(
         registry,
         {
@@ -719,27 +1068,417 @@ export async function cmdPublishPackage(
           path: ApiRoutes.packages,
           token: publishToken,
           form,
-          retryCount: PACKAGE_PUBLISH_RETRY_COUNT,
+          retryCount: trustedToolingBoundary ? 0 : PACKAGE_PUBLISH_RETRY_COUNT,
+          timeoutMs: PACKAGE_PUBLISH_REQUEST_TIMEOUT_MS,
         },
         ApiV1PackagePublishResponseSchema,
       );
+      assertTemplatePublishArtifactDigest(plan, result);
 
+      let finalResult: ApiV1PackagePublishResponse | ApiV1PackagePublishAttemptResponse = result;
+      if (options.wait && result.publicationStatus !== "published") {
+        const packageName = plan.payload.name;
+        const version = plan.payload.version;
+        const manualOverrideReason = plan.payload.manualOverrideReason;
+        if (!result.attemptId) {
+          fail(
+            `ClawHub did not confirm publication of ${packageName}@${version} or return a publish attempt ID.`,
+          );
+        }
+        finalResult = await waitForPackagePublication({
+          registry,
+          attemptId: result.attemptId,
+          packageName,
+          version,
+          publishToken,
+          waitTimeoutSeconds,
+          spinner,
+          runtime,
+          refreshPublishToken: async () => {
+            publishToken = (
+              await resolvePackagePublishToken({
+                registry,
+                packageName,
+                version,
+                scope: "publish",
+                inventoryDigest,
+                manualOverrideReason,
+                spinner,
+              })
+            ).token;
+            return publishToken;
+          },
+        });
+        assertTemplatePublishArtifactDigest(plan, finalResult);
+      }
+
+      const publicationStatus = finalResult.publicationStatus;
+      const outputStatus =
+        publicationStatus === "pending"
+          ? "pending-publication"
+          : publicationStatus === "published"
+            ? "published"
+            : "submitted";
       if (options.json) {
         process.stdout.write(
-          `${JSON.stringify({ ...plan.output, releaseId: result.releaseId }, null, 2)}\n`,
+          `${JSON.stringify(
+            {
+              ...plan.output,
+              status: outputStatus,
+              releaseId: finalResult.releaseId,
+              artifactSha256: finalResult.artifactSha256,
+              publicationStatus,
+              attemptId: finalResult.attemptId,
+              inspectorFindings: result.inspectorFindings,
+            },
+            null,
+            2,
+          )}\n`,
         );
       } else {
-        spinner?.succeed(
-          `OK. Published ${plan.payload.name}@${plan.payload.version} (${result.releaseId})`,
-        );
+        if (publicationStatus === "pending") {
+          spinner?.succeed(
+            `Update submitted for ${plan.payload.name}@${plan.payload.version}; pending security scans before it becomes public.`,
+          );
+        } else if (publicationStatus === "published") {
+          spinner?.succeed(
+            `OK. Published ${plan.payload.name}@${plan.payload.version} (${finalResult.releaseId})`,
+          );
+        } else {
+          spinner?.succeed(
+            `Update submitted for ${plan.payload.name}@${plan.payload.version}; publication status was not reported.`,
+          );
+        }
+        printPackageInspectorFindings(result);
       }
     } catch (error) {
       spinner?.fail(formatError(error));
       throw error;
     }
   } finally {
-    await plan?.cleanup?.();
+    for (const cleanup of cleanups) await cleanup();
   }
+}
+
+export async function cmdRecoverPackage(
+  opts: GlobalOpts,
+  attemptIdArg: string,
+  options: Pick<PackagePublishOptions, "manualOverrideReason" | "wait" | "waitTimeout" | "json">,
+  runtime: PackagePublishRuntime = {},
+) {
+  const attemptId = attemptIdArg.trim();
+  if (!attemptId) fail("Publish attempt ID required");
+  const manualOverrideReason = options.manualOverrideReason?.trim();
+  if (!manualOverrideReason || manualOverrideReason.length > 500) {
+    fail("--manual-override-reason must contain 1 through 500 characters");
+  }
+  const waitTimeoutSeconds = resolvePackagePublishWaitTimeout(options);
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await requireAuthToken(registry);
+  const spinner = options.json ? null : createCrabLoader("Recovering staged publication");
+  return await withLoaderErrorHandling(spinner, async () => {
+    const result = await apiRequest(
+      registry,
+      {
+        method: "POST",
+        path: `${ApiRoutes.publishAttempts}/${encodeURIComponent(attemptId)}/recover`,
+        token,
+        body: { manualOverrideReason },
+        retryCount: 0,
+      },
+      ApiV1PackagePublishRecoveryResponseSchema,
+    );
+    if (["blocked", "failed", "expired"].includes(result.publicationStatus)) {
+      fail(
+        `Recovery ${result.publicationStatus} for ${result.name}@${result.version}. Attempt ${result.attemptId}.`,
+      );
+    }
+    const finalResult =
+      options.wait && result.publicationStatus !== "published"
+        ? await waitForPackagePublication({
+            registry,
+            attemptId: result.attemptId,
+            packageName: result.name,
+            version: result.version,
+            publishToken: token,
+            waitTimeoutSeconds,
+            spinner,
+            runtime,
+          })
+        : result;
+    if (options.json) {
+      process.stdout.write(`${JSON.stringify({ ...result, ...finalResult }, null, 2)}\n`);
+    } else if (finalResult.publicationStatus === "published") {
+      spinner?.succeed(`Published ${result.name}@${result.version} (${result.releaseId})`);
+    } else {
+      spinner?.succeed(
+        `Recovery submitted for ${result.name}@${result.version}; pending security checks. Attempt ${result.attemptId}.`,
+      );
+    }
+  });
+}
+
+function revalidateTrustedToolingIdentityAtMutationBoundary() {
+  if (!process.env.TRUSTED_TOOLING_IDENTITY_JSON?.trim()) return;
+
+  const verifierPath = fileURLToPath(
+    new URL("../../../../../.github/scripts/verify-trusted-tooling-identity.cjs", import.meta.url),
+  );
+  const result = spawnSync(process.execPath, [verifierPath], {
+    encoding: "utf8",
+    env: process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.status === 0) return;
+
+  const detail = (result.stderr || result.stdout || "verification process failed").trim();
+  fail(`Trusted tooling authorization changed before package mutation: ${detail}`);
+}
+
+function resolvePackagePublishWaitTimeout(options: PackagePublishOptions) {
+  const waitTimeoutSeconds = options.waitTimeout ?? DEFAULT_PACKAGE_PUBLISH_WAIT_TIMEOUT_SECONDS;
+  if (!Number.isInteger(waitTimeoutSeconds) || waitTimeoutSeconds <= 0) {
+    fail("--wait-timeout must be a positive integer number of seconds");
+  }
+  return waitTimeoutSeconds;
+}
+
+async function waitForPackagePublication(params: {
+  registry: string;
+  attemptId: string;
+  packageName: string;
+  version: string;
+  publishToken: string;
+  waitTimeoutSeconds: number;
+  spinner: ReturnType<typeof createCrabLoader> | null;
+  runtime: PackagePublishRuntime;
+  refreshPublishToken?: () => Promise<string>;
+}) {
+  const now = params.runtime.now ?? Date.now;
+  const sleep =
+    params.runtime.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolvePromise) => setTimeout(resolvePromise, milliseconds)));
+  const deadline = now() + params.waitTimeoutSeconds * 1_000;
+  let publishToken = params.publishToken;
+  let refreshedAfterUnauthorized = false;
+
+  while (now() < deadline) {
+    if (params.spinner) {
+      params.spinner.text = `Waiting for security checks on ${params.packageName}@${params.version}`;
+    }
+
+    let status: ApiV1PackagePublishAttemptResponse;
+    try {
+      status = await fetchPackagePublishAttempt(params.registry, params.attemptId, publishToken);
+    } catch (error) {
+      if (
+        getHttpErrorStatus(error) === 401 &&
+        params.refreshPublishToken &&
+        hasGitHubActionsOidcEnv() &&
+        !refreshedAfterUnauthorized
+      ) {
+        publishToken = await params.refreshPublishToken();
+        refreshedAfterUnauthorized = true;
+        continue;
+      }
+      if (!isRetryableHttpError(error)) throw error;
+      const remainingMs = deadline - now();
+      if (remainingMs <= 0) break;
+      if (params.spinner) {
+        params.spinner.text = `Retrying publication status for ${params.packageName}@${params.version}`;
+      }
+      await sleep(Math.min(PACKAGE_PUBLISH_POLL_INTERVAL_MS, remainingMs));
+      continue;
+    }
+    refreshedAfterUnauthorized = false;
+
+    if (status.publicationStatus === "published") return status;
+    if (
+      status.publicationStatus === "blocked" ||
+      status.publicationStatus === "failed" ||
+      status.publicationStatus === "expired"
+    ) {
+      const detail = status.error?.trim() ? `: ${status.error.trim()}` : "";
+      fail(
+        `ClawHub publication ${status.publicationStatus} for ${params.packageName}@${params.version}${detail}`,
+      );
+    }
+
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) break;
+    await sleep(Math.min(PACKAGE_PUBLISH_POLL_INTERVAL_MS, remainingMs));
+  }
+
+  return fail(
+    `Timed out after ${params.waitTimeoutSeconds}s waiting for ClawHub to publish ${params.packageName}@${params.version}. Attempt ${params.attemptId} is still pending.`,
+  );
+}
+
+async function fetchPackagePublishAttempt(
+  registry: string,
+  attemptId: string,
+  publishToken: string,
+) {
+  return await apiRequest(
+    registry,
+    {
+      method: "GET",
+      path: `${ApiRoutes.publishAttempts}/${encodeURIComponent(attemptId)}`,
+      token: publishToken,
+      retryCount: 0,
+    },
+    ApiV1PackagePublishAttemptResponseSchema,
+  );
+}
+
+function printPackageInspectorFindings(result: ApiV1PackagePublishResponse) {
+  const findings = result.inspectorFindings ?? [];
+  if (findings.length === 0) return;
+  const errorCount = findings.filter((finding) => finding.findingKind === "error").length;
+  const warningCount = findings.length - errorCount;
+  const parts = [
+    warningCount > 0 ? `${warningCount} warning${warningCount === 1 ? "" : "s"}` : null,
+    errorCount > 0 ? `${errorCount} error${errorCount === 1 ? "" : "s"}` : null,
+  ].filter((part): part is string => Boolean(part));
+  console.log(`Plugin Inspector findings: ${parts.join(", ")}`);
+  for (const finding of findings.slice(0, 10)) {
+    const label = finding.issueClass ? `${finding.code} (${finding.issueClass})` : finding.code;
+    console.log(`- ${finding.findingKind.toUpperCase()} ${label}: ${finding.message}`);
+    if (finding.authorRemediation?.summary) {
+      console.log(`  Fix: ${finding.authorRemediation.summary}`);
+      if (finding.authorRemediation.docsUrl) {
+        console.log(`  Docs: ${finding.authorRemediation.docsUrl}`);
+      }
+    }
+  }
+  if (findings.length > 10) {
+    console.log(`- ...and ${findings.length - 10} more findings`);
+  }
+}
+
+function renderPackageValidateTextSummary(report: unknown, paths: Record<string, unknown>) {
+  const status = reportStatus(report)?.toUpperCase() ?? "UNKNOWN";
+  const breakageCount = reportBreakageCount(report);
+  const findings = collectInspectorFindings(report);
+  const warningCount = findings.filter((finding) => !isInspectorBreakage(finding)).length;
+  const lines = [
+    `Plugin Inspector: ${status}`,
+    `Breakages: ${breakageCount}`,
+    `Warnings: ${warningCount}`,
+    `Findings: ${findings.length === 0 ? "none" : findings.length}`,
+  ];
+
+  if (findings.length > 0) {
+    lines.push("", "Findings:");
+    for (const finding of findings) {
+      lines.push(formatValidateFinding(finding));
+      const remediation = readAuthorRemediation(finding);
+      if (remediation?.summary) {
+        lines.push(`  Fix: ${remediation.summary}`);
+      }
+      if (remediation?.docsUrl) {
+        lines.push(`  Docs: ${remediation.docsUrl}`);
+      }
+      const evidenceLines = formatFindingEvidence(finding);
+      if (evidenceLines.length > 0) {
+        lines.push("  Evidence:", ...evidenceLines.map((line) => `  - ${line}`));
+      }
+    }
+  }
+
+  const reportPaths = formatReportPaths(paths);
+  if (reportPaths) {
+    lines.push("", `Reports written: ${reportPaths}`);
+  }
+
+  return lines.join("\n");
+}
+
+function collectInspectorFindings(report: unknown): Record<string, unknown>[] {
+  if (!isPlainRecord(report)) return [];
+  const keys = ["issues", "breakages", "warnings", "suggestions"] as const;
+  const findings: Record<string, unknown>[] = [];
+  for (const key of keys) {
+    const value = report[key];
+    if (!Array.isArray(value)) continue;
+    for (const finding of value) {
+      if (isPlainRecord(finding)) findings.push(finding);
+    }
+  }
+  return findings;
+}
+
+function formatValidateFinding(finding: Record<string, unknown>) {
+  const level = isInspectorBreakage(finding) ? "ERROR" : "WARNING";
+  const code =
+    typeof finding.code === "string" && finding.code.trim() ? finding.code.trim() : "unknown";
+  const issueClass =
+    typeof finding.issueClass === "string" && finding.issueClass.trim()
+      ? ` (${finding.issueClass.trim()})`
+      : "";
+  const severity =
+    typeof finding.severity === "string" && finding.severity.trim()
+      ? ` ${finding.severity.trim()}`
+      : "";
+  const message =
+    typeof finding.message === "string" && finding.message.trim()
+      ? finding.message.trim()
+      : typeof finding.title === "string" && finding.title.trim()
+        ? finding.title.trim()
+        : "see generated report";
+  return `- ${level} ${code}${issueClass}${severity}: ${message}`;
+}
+
+function readAuthorRemediation(finding: Record<string, unknown>) {
+  if (!isPlainRecord(finding.authorRemediation)) return null;
+  const summary =
+    typeof finding.authorRemediation.summary === "string"
+      ? finding.authorRemediation.summary.trim()
+      : "";
+  const docsUrl =
+    typeof finding.authorRemediation.docsUrl === "string"
+      ? finding.authorRemediation.docsUrl.trim()
+      : "";
+  return {
+    summary: summary || null,
+    docsUrl: docsUrl || null,
+  };
+}
+
+function formatFindingEvidence(finding: Record<string, unknown>) {
+  const evidence = finding.evidence;
+  if (!Array.isArray(evidence)) return [];
+  return evidence.map(formatEvidenceValue).filter((line): line is string => Boolean(line));
+}
+
+function formatEvidenceValue(value: unknown) {
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (isPlainRecord(value)) {
+    return Object.entries(value)
+      .map(([key, entry]) => {
+        if (typeof entry === "string" || typeof entry === "number" || typeof entry === "boolean") {
+          return `${key}: ${entry}`;
+        }
+        return null;
+      })
+      .filter((entry): entry is string => Boolean(entry))
+      .join(", ");
+  }
+  return null;
+}
+
+function formatReportPaths(paths: Record<string, unknown>) {
+  const labels: Array<[string, unknown]> = [
+    ["json", paths.jsonPath],
+    ["markdown", paths.markdownPath],
+    ["issues", paths.issuesPath],
+  ];
+  const rendered = labels
+    .filter(([, filePath]) => typeof filePath === "string" && filePath.trim().length > 0)
+    .map(([label, filePath]) => `${label}=${String(filePath)}`);
+  return rendered.length > 0 ? rendered.join(", ") : null;
 }
 
 export async function cmdDownloadPackage(
@@ -750,10 +1489,10 @@ export async function cmdDownloadPackage(
   const trimmed = normalizePackageNameOrFail(packageName);
   if (options.version && options.tag) fail("Use either --version or --tag");
 
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = options.json ? null : createSpinner("Resolving package artifact");
-  try {
+  const token = await getOptionalAuthToken(registry);
+  const spinner = options.json ? null : createCrabLoader("Resolving package artifact");
+  return await withLoaderErrorHandling(spinner, async () => {
     const targetVersion = await resolvePackageVersion(registry, trimmed, {
       token,
       version: options.version,
@@ -785,10 +1524,7 @@ export async function cmdDownloadPackage(
       npmIntegrity: artifactResult.artifact.kind === "npm-pack" ? identity.npmIntegrity : undefined,
       npmShasum: artifactResult.artifact.kind === "npm-pack" ? identity.npmShasum : undefined,
     };
-    if (options.json) {
-      process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-      return;
-    }
+    if (writeJsonIfRequested(options.json, output)) return;
     console.log(`Downloaded ${artifactResult.package.name}@${targetVersion} -> ${outputPath}`);
     console.log(`Artifact: ${artifactResult.artifact.kind}`);
     console.log(`SHA-256: ${identity.sha256}`);
@@ -796,10 +1532,7 @@ export async function cmdDownloadPackage(
       console.log(`npm integrity: ${identity.npmIntegrity}`);
       console.log(`npm shasum: ${identity.npmShasum}`);
     }
-  } catch (error) {
-    spinner?.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdVerifyPackage(
@@ -813,16 +1546,16 @@ export async function cmdVerifyPackage(
     fail("--package is required with --version or --tag");
   }
 
-  const spinner = options.json ? null : createSpinner("Reading artifact");
-  try {
+  const spinner = options.json ? null : createCrabLoader("Reading artifact");
+  return await withLoaderErrorHandling(spinner, async () => {
     const bytes = new Uint8Array(await readFile(targetFile));
     const identity = computeArtifactIdentity(bytes);
     let artifactResult: PackageArtifactResponse | null = null;
 
     if (options.packageName?.trim()) {
       const packageName = normalizePackageNameOrFail(options.packageName);
-      const token = await getOptionalAuthToken();
       const registry = await getRegistry(opts, { cache: true });
+      const token = await getOptionalAuthToken(registry);
       spinnerText(spinner, `Resolving ${packageName}`);
       const targetVersion = await resolvePackageVersion(registry, packageName, {
         token,
@@ -860,10 +1593,7 @@ export async function cmdVerifyPackage(
       },
       verified: Boolean(expectedSha256 || expectedNpmIntegrity || expectedNpmShasum),
     };
-    if (options.json) {
-      process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-      return;
-    }
+    if (writeJsonIfRequested(options.json, output)) return;
     console.log(`Path: ${targetFile}`);
     console.log(`SHA-256: ${identity.sha256}`);
     console.log(`npm integrity: ${identity.npmIntegrity}`);
@@ -873,10 +1603,7 @@ export async function cmdVerifyPackage(
     } else {
       console.log("Computed artifact digests. Pass --package or expected digests to verify.");
     }
-  } catch (error) {
-    spinner?.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdDeletePackage(
@@ -887,35 +1614,48 @@ export async function cmdDeletePackage(
 ) {
   const name = nameArg.trim();
   if (!name) fail("Package name required");
+  const version = normalizeDeleteVersion(options.version);
 
   if (!options.yes) {
     if (!isInteractive() || inputAllowed === false) fail("Pass --yes (no input)");
-    const ok = await promptConfirm(`Delete ${name}? (soft delete package and all releases)`);
+    const ok = await promptConfirm(
+      version
+        ? `Delete ${name} version ${version}? (withdraws public access; the exact retained artifact can be restored, but the version number remains reserved; publish a replacement first if deleting the current latest version)`
+        : `Delete ${name}? (soft delete package and all releases)`,
+    );
     if (!ok) return undefined;
   }
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner(`Deleting ${name}`);
-  try {
+  const token = await requireAuthToken(registry);
+  const target = version ? `${name} version ${version}` : name;
+  const spinner = createCrabLoader(`Deleting ${target}`);
+  return await withLoaderErrorHandling(spinner, async () => {
     const result = await apiRequest(
       registry,
       {
         method: "DELETE",
-        path: `${ApiRoutes.packages}/${encodeURIComponent(name)}`,
+        path: `${ApiRoutes.packages}/${encodeURIComponent(name)}${
+          version ? `/versions/${encodeURIComponent(version)}` : ""
+        }`,
         token,
+        ...(version ? { body: { version }, retryCount: 0 } : {}),
       },
       ApiV1DeleteResponseSchema,
     );
-    spinner.succeed(`OK. Deleted ${name}`);
+    spinner.succeed(`OK. Deleted ${target}`);
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
     }
     return result;
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
+}
+
+function normalizeDeleteVersion(value: string | undefined) {
+  if (value === undefined) return undefined;
+  const version = value.trim();
+  if (!version) fail("--version cannot be empty");
+  return version;
 }
 
 export async function cmdUndeletePackage(
@@ -926,35 +1666,41 @@ export async function cmdUndeletePackage(
 ) {
   const name = nameArg.trim();
   if (!name) fail("Package name required");
+  const version = normalizeDeleteVersion(options.version);
 
   if (!options.yes) {
     if (!isInteractive() || inputAllowed === false) fail("Pass --yes (no input)");
-    const ok = await promptConfirm(`Restore ${name}? (restore package and releases)`);
+    const ok = await promptConfirm(
+      version
+        ? `Restore ${name} version ${version}? (restores the exact retained artifact; does not make it latest or restore tags or dist-tags)`
+        : `Restore ${name}? (restore package and releases)`,
+    );
     if (!ok) return undefined;
   }
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner(`Restoring ${name}`);
-  try {
+  const token = await requireAuthToken(registry);
+  const target = version ? `${name} version ${version}` : name;
+  const spinner = createCrabLoader(`Restoring ${target}`);
+  return await withLoaderErrorHandling(spinner, async () => {
     const result = await apiRequest(
       registry,
       {
         method: "POST",
-        path: `${ApiRoutes.packages}/${encodeURIComponent(name)}/undelete`,
+        path: version
+          ? `${ApiRoutes.packages}/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/restore`
+          : `${ApiRoutes.packages}/${encodeURIComponent(name)}/undelete`,
         token,
+        ...(version ? { retryCount: 0 } : {}),
       },
       ApiV1DeleteResponseSchema,
     );
-    spinner.succeed(`OK. Restored ${name}`);
+    spinner.succeed(`OK. Restored ${target}`);
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
     }
     return result;
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdTransferPackage(
@@ -967,10 +1713,10 @@ export async function cmdTransferPackage(
   if (!toOwner) fail("--to required");
   const reason = options.reason?.trim();
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner(`Transferring ${name} to @${toOwner}`);
-  try {
+  const token = await requireAuthToken(registry);
+  const spinner = createCrabLoader(`Transferring ${name} to @${toOwner}`);
+  return await withLoaderErrorHandling(spinner, async () => {
     const result = await apiRequest(
       registry,
       {
@@ -989,10 +1735,7 @@ export async function cmdTransferPackage(
       console.log(JSON.stringify(result, null, 2));
     }
     return result;
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdReportPackage(
@@ -1005,10 +1748,10 @@ export async function cmdReportPackage(
   const version = options.version?.trim();
   if (!reason) fail("--reason required");
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = options.json ? null : createSpinner(`Reporting ${trimmed}`);
-  try {
+  const token = await requireAuthToken(registry);
+  const spinner = options.json ? null : createCrabLoader(`Reporting ${trimmed}`);
+  return await withLoaderErrorHandling(spinner, async () => {
     const result = await apiRequest(
       registry,
       {
@@ -1023,20 +1766,14 @@ export async function cmdReportPackage(
       ApiV1PackageReportResponseSchema,
     );
     spinner?.stop();
-    if (options.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-      return;
-    }
+    if (writeJsonIfRequested(options.json, result)) return;
     if (result.alreadyReported) {
       console.log(`Already reported ${trimmed}.`);
       return;
     }
     const versionSuffix = version ? `@${version}` : "";
     console.log(`OK. Reported ${trimmed}${versionSuffix} for moderator review.`);
-  } catch (error) {
-    spinner?.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdPackageModerationStatus(
@@ -1045,8 +1782,8 @@ export async function cmdPackageModerationStatus(
   options: PackageModerationStatusOptions = {},
 ) {
   const trimmed = normalizePackageNameOrFail(packageName);
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
+  const token = await requireAuthToken(registry);
   const result = await apiRequest(
     registry,
     {
@@ -1057,10 +1794,7 @@ export async function cmdPackageModerationStatus(
     ApiV1PackageModerationStatusResponseSchema,
   );
 
-  if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
+  if (writeJsonIfRequested(options.json, result)) return;
 
   console.log(`${result.package.name} moderation`);
   console.log(`  package scan: ${result.package.scanStatus ?? "unknown"}`);
@@ -1082,14 +1816,390 @@ export async function cmdPackageModerationStatus(
   }
 }
 
+type PackageAuditFinding = {
+  id?: string;
+  severity: string;
+  message: string;
+  title?: string;
+  description?: string;
+  remediation?: string;
+  file?: string;
+  startLine?: number;
+};
+
+type PackageAuditScannerReport = {
+  scanner: "aig" | "skillspector" | "llm" | "endor";
+  stored: boolean;
+  status?: string;
+  issueCount?: number;
+  shownCount?: number;
+  summary?: string;
+  verdict?: string;
+  guidance?: string;
+  findings?: PackageAuditFinding[];
+};
+
+type PackageAuditReport = {
+  name: string;
+  version: string;
+  family: string;
+  reports: PackageAuditScannerReport[];
+};
+
+export async function cmdPackageAudit(
+  opts: GlobalOpts,
+  packageName: string,
+  options: { version?: string; json?: boolean } = {},
+) {
+  const trimmed = normalizePackageNameOrFail(packageName);
+  const version = options.version?.trim();
+  if (!version) {
+    fail(
+      "Pass --version. Audit findings are for one exact version, not the public latest version.",
+    );
+  }
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await getOptionalAuthToken(registry);
+  const detail = await apiRequestPackageVersion(registry, trimmed, version, token);
+  if (!detail.package || !detail.version) fail("Version not found");
+  const report = buildPackageAuditReport(detail.package, detail.version);
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
+  printPackageAudit(report);
+}
+
+function buildPackageAuditReport(
+  pkg: { name: string; family: string },
+  version: NonNullable<PackageVersionResponse["version"]>,
+): PackageAuditReport {
+  return {
+    name: pkg.name,
+    version: version.version,
+    family: pkg.family,
+    reports: [
+      aigAuditReport(version.aigAnalysis),
+      skillSpectorAuditReport(version.skillSpectorAnalysis),
+      llmAuditReport(version.llmAnalysis),
+      ...(pkg.family === "code-plugin" ? [endorAuditReport(version.endorAnalysis)] : []),
+    ],
+  };
+}
+
+function endorAuditReport(
+  analysis: NonNullable<PackageVersionResponse["version"]>["endorAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "endor", stored: false };
+  if (analysis.status !== "completed") {
+    return { scanner: "endor", stored: true, status: analysis.status, summary: analysis.reason };
+  }
+  return {
+    scanner: "endor",
+    stored: true,
+    status: analysis.status,
+    issueCount: analysis.reachableFunctionCount,
+    shownCount: analysis.findings.length,
+    findings: analysis.findings.map(({ severity, summary }) => ({ severity, message: summary })),
+  };
+}
+
+function aigAuditReport(
+  analysis: Parameters<typeof buildPackageAuditReport>[1]["aigAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "aig", stored: false };
+  return {
+    scanner: "aig",
+    stored: true,
+    status: analysis.status,
+    issueCount: analysis.issueCount,
+    shownCount: analysis.findings.length,
+    ...(analysis.summary ? { summary: analysis.summary } : {}),
+    findings: analysis.findings.map((finding) => {
+      const title = presentText(finding.title);
+      const description = presentText(finding.description);
+      const remediation = presentText(finding.remediation);
+      return {
+        id: finding.ruleId,
+        severity: finding.level,
+        ...(title ? { title } : {}),
+        message: finding.message,
+        ...(description ? { description } : {}),
+        ...(remediation ? { remediation } : {}),
+        ...(finding.file ? { file: finding.file } : {}),
+        ...(finding.startLine ? { startLine: finding.startLine } : {}),
+      };
+    }),
+  };
+}
+
+function skillSpectorAuditReport(
+  analysis: Parameters<typeof buildPackageAuditReport>[1]["skillSpectorAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "skillspector", stored: false };
+  return {
+    scanner: "skillspector",
+    stored: true,
+    status: analysis.status,
+    issueCount: analysis.issueCount,
+    shownCount: analysis.issues.length,
+    ...(analysis.summary ? { summary: analysis.summary } : {}),
+    findings: analysis.issues.map((issue) => ({
+      id: issue.issueId,
+      severity: issue.severity,
+      message: issue.explanation,
+      ...(issue.file ? { file: issue.file } : {}),
+      ...(issue.startLine ? { startLine: issue.startLine } : {}),
+    })),
+  };
+}
+
+function llmAuditReport(
+  analysis: Parameters<typeof buildPackageAuditReport>[1]["llmAnalysis"],
+): PackageAuditScannerReport {
+  if (!analysis) return { scanner: "llm", stored: false };
+  const findings = llmFindingLines(analysis);
+  const guidance = presentText(analysis.guidance);
+  const summary = presentText(analysis.summary);
+  return {
+    scanner: "llm",
+    stored: true,
+    status: analysis.status,
+    ...(analysis.verdict ? { verdict: analysis.verdict } : {}),
+    ...(summary ? { summary } : {}),
+    ...(guidance ? { guidance } : {}),
+    ...(findings.length > 0 ? { findings } : {}),
+  };
+}
+
+function llmFindingLines(
+  analysis: NonNullable<Parameters<typeof buildPackageAuditReport>[1]["llmAnalysis"]>,
+) {
+  const findings: PackageAuditFinding[] = [];
+  const explanation = presentText(analysis.findings);
+  if (explanation) {
+    findings.push({ id: "findings", severity: "report", message: explanation });
+  }
+  for (const dimension of analysis.dimensions ?? []) {
+    const detail = presentText(dimension.detail);
+    if (!detail) continue;
+    const label = presentText(dimension.label);
+    findings.push({
+      id: dimension.name,
+      severity: dimension.rating,
+      ...(label ? { title: label } : {}),
+      message: detail,
+    });
+  }
+  for (const concern of analysis.agenticRiskFindings ?? []) {
+    const line = llmConcernLine(concern);
+    if (line) findings.push(line);
+  }
+  return findings;
+}
+
+function llmConcernLine(concern: unknown): PackageAuditFinding | undefined {
+  if (!concern || typeof concern !== "object") return undefined;
+  const record = concern as Record<string, unknown>;
+  const evidence =
+    record.evidence && typeof record.evidence === "object"
+      ? (record.evidence as Record<string, unknown>)
+      : undefined;
+  const category = presentText(stringField(record, "categoryId"));
+  const title = presentText(stringField(record, "categoryLabel"));
+  const severity = presentText(stringField(record, "severity")) ?? "report";
+  const impact = presentText(stringField(record, "userImpact"));
+  const explanation = evidence ? presentText(stringField(evidence, "explanation")) : undefined;
+  const recommendation = presentText(stringField(record, "recommendation"));
+  const file = evidence ? presentText(stringField(evidence, "path")) : undefined;
+  const message = impact ?? explanation ?? recommendation;
+  if (!message) return undefined;
+  return {
+    id: category ?? title ?? "concern",
+    severity,
+    ...(title ? { title } : {}),
+    message,
+    ...(explanation && explanation !== message ? { description: explanation } : {}),
+    ...(recommendation ? { remediation: recommendation } : {}),
+    ...(file ? { file } : {}),
+  };
+}
+
+function stringField(record: Record<string, unknown>, key: string) {
+  const value = record[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function presentText(value: string | undefined) {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function printPackageAudit(report: PackageAuditReport) {
+  console.log(`${report.name}@${report.version}`);
+  console.log(`Family: ${report.family}`);
+  console.log(
+    "Stored scanner reports for this exact version. A missing report is not a clean scan.",
+  );
+  for (const scannerReport of report.reports) {
+    console.log(scannerLabel(scannerReport.scanner));
+    if (!scannerReport.stored) {
+      console.log("  not stored");
+      continue;
+    }
+    console.log(`  status: ${scannerReport.status}`);
+    if (scannerReport.verdict) console.log(`  verdict: ${scannerReport.verdict}`);
+    if (scannerReport.summary) console.log(`  summary: ${scannerReport.summary}`);
+    if (scannerReport.guidance) console.log(`  guidance: ${scannerReport.guidance}`);
+    if (scannerReport.issueCount !== undefined && scannerReport.shownCount !== undefined) {
+      console.log(
+        scannerReport.shownCount === scannerReport.issueCount
+          ? `  findings: ${scannerReport.issueCount}`
+          : `  findings: ${scannerReport.shownCount} of ${scannerReport.issueCount}`,
+      );
+    }
+    for (const finding of scannerReport.findings ?? []) {
+      const location = finding.file
+        ? ` ${finding.file}${finding.startLine ? `:${finding.startLine}` : ""}`
+        : "";
+      console.log(`  ${finding.severity}${finding.id ? ` ${finding.id}` : ""}${location}`);
+      if (finding.title) console.log(`    title: ${finding.title}`);
+      console.log(`    ${finding.message}`);
+      if (finding.description) console.log(`    description: ${finding.description}`);
+      if (finding.remediation) console.log(`    remediation: ${finding.remediation}`);
+    }
+  }
+}
+
+function scannerLabel(scanner: PackageAuditScannerReport["scanner"]) {
+  if (scanner === "aig") return "A.I.G";
+  if (scanner === "skillspector") return "SkillSpector";
+  if (scanner === "endor") return "Endor dependency reachability";
+  return "LLM judge";
+}
+
+export async function cmdPackagePublication(
+  opts: GlobalOpts,
+  packageName: string,
+  options: { version?: string; json?: boolean } = {},
+) {
+  const trimmed = normalizePackageNameOrFail(packageName);
+  const version = options.version?.trim();
+  if (!version) {
+    fail(
+      "Pass --version. Publication state is for one exact version, not the public latest version.",
+    );
+  }
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await getOptionalAuthToken(registry);
+  const result = await loadPackagePublication(registry, trimmed, version, token);
+
+  if (writeJsonIfRequested(options.json, result)) return;
+
+  console.log(`${result.name}@${result.version}`);
+  printPackagePublication(result);
+}
+
+// A registry that predates this route answers 404, or returns the version
+// document with no `state`. Confirm that through the version endpoint.
+// A body that already has `state` is a publication response and stays strict.
+async function loadPackagePublication(
+  registry: string,
+  packageName: string,
+  version: string,
+  token: string | undefined,
+): Promise<ApiV1PackageVersionPublicationResponse> {
+  const path = `${ApiRoutes.packages}/${encodeURIComponent(packageName)}/versions/${encodeURIComponent(version)}/publication`;
+  let raw: unknown;
+  try {
+    raw = await apiRequest(registry, { method: "GET", path, token });
+  } catch (error) {
+    if (getHttpErrorStatus(error) !== 404) throw error;
+    return await publicationFromLegacyVersion(registry, packageName, version, token);
+  }
+  if (isLegacyVersionDocument(raw)) {
+    return await publicationFromLegacyVersion(registry, packageName, version, token);
+  }
+  return parseArk(ApiV1PackageVersionPublicationResponseSchema, raw, "API response");
+}
+
+function isLegacyVersionDocument(value: unknown) {
+  return Boolean(
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !("state" in value) &&
+    ("version" in value || "package" in value),
+  );
+}
+
+async function publicationFromLegacyVersion(
+  registry: string,
+  packageName: string,
+  version: string,
+  token: string | undefined,
+): Promise<ApiV1PackageVersionPublicationResponse> {
+  const detail = await apiRequestPackageVersion(registry, packageName, version, token);
+  if (!detail.package || !detail.version) fail("Version not found");
+  return {
+    name: detail.package.name,
+    version: detail.version.version,
+    state: "published",
+  };
+}
+
+function printPackagePublication(result: ApiV1PackageVersionPublicationResponse) {
+  if (result.state === "published") {
+    console.log("Published.");
+    console.log("This version is in the public version list.");
+    return;
+  }
+  if (result.state === "absent") {
+    console.log("Not accepted.");
+    console.log(
+      "This version was not accepted. A pending release is also missing from the public version list, so check the exact version you submitted.",
+    );
+    return;
+  }
+  if (result.state === "pending") {
+    console.log(
+      result.stage === "checks"
+        ? "Pending publication checks."
+        : result.stage === "finalization"
+          ? "Pending final publication."
+          : "Pending publication.",
+    );
+    console.log("This version is not public yet. The upload is still recorded.");
+    if (result.stage !== "staging") {
+      console.log(`Attempt: ${result.attemptId}`);
+    }
+    return;
+  }
+  if (result.state !== "failed") return;
+  console.log("Publication failed.");
+  if (!result.recoverable) {
+    console.log("This attempt cannot be recovered.");
+  } else {
+    console.log("An authorized publisher may be able to recover this attempt.");
+    if (result.attemptId) {
+      console.log(
+        `clawhub package recover ${result.attemptId} --manual-override-reason "<reason>"`,
+      );
+    }
+  }
+  if (result.attemptId && !result.recoverable) {
+    console.log(`Attempt: ${result.attemptId}`);
+  }
+}
+
 export async function cmdPackageReadiness(
   opts: GlobalOpts,
   packageName: string,
   options: PackageReadinessOptions = {},
 ) {
   const trimmed = normalizePackageNameOrFail(packageName);
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
+  const token = await getOptionalAuthToken(registry);
   const result = await apiRequest(
     registry,
     {
@@ -1100,10 +2210,7 @@ export async function cmdPackageReadiness(
     ApiV1PackageReadinessResponseSchema,
   );
 
-  if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
+  if (writeJsonIfRequested(options.json, result)) return;
 
   console.log(`${result.package.name} readiness: ${result.ready ? "ready" : "blocked"}`);
   for (const check of result.checks) {
@@ -1120,8 +2227,8 @@ export async function cmdPackageMigrationStatus(
   options: PackageMigrationStatusOptions = {},
 ) {
   const trimmed = normalizePackageNameOrFail(packageName);
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
+  const token = await getOptionalAuthToken(registry);
   const result = await apiRequest(
     registry,
     {
@@ -1132,10 +2239,7 @@ export async function cmdPackageMigrationStatus(
     ApiV1PackageReadinessResponseSchema,
   );
 
-  if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
+  if (writeJsonIfRequested(options.json, result)) return;
 
   const version = result.package.latestVersion ?? "no release";
   console.log(`${result.package.name} migration: ${result.ready ? "ready" : "blocked"}`);
@@ -1243,7 +2347,93 @@ function normalizePackageNameOrFail(raw: string) {
   return trimmed;
 }
 
-function spinnerText(spinner: ReturnType<typeof createSpinner> | null, text: string) {
+function reportStatus(report: unknown): string | null {
+  return isPlainRecord(report) && typeof report.status === "string" ? report.status : null;
+}
+
+function reportBreakageCount(report: unknown): number {
+  if (!isPlainRecord(report) || !isPlainRecord(report.summary)) return 0;
+  const value = report.summary.breakageCount;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function filterAuthorFacingInspectorReport<T>(report: T): T {
+  if (!isPlainRecord(report)) return report;
+  const findingKeys = ["issues", "breakages", "warnings", "suggestions"] as const;
+  if (!findingKeys.some((key) => Array.isArray(report[key]))) return report;
+
+  const next: Record<string, unknown> = { ...report };
+  const rawIssues = Array.isArray(report.issues) ? report.issues : null;
+  if (rawIssues) {
+    next.issues = rawIssues
+      .map(normalizeAuthorFacingInspectorFinding)
+      .filter((finding): finding is Record<string, unknown> => Boolean(finding));
+    delete next.breakages;
+    delete next.warnings;
+    delete next.suggestions;
+  } else {
+    for (const key of findingKeys) {
+      if (Array.isArray(report[key])) {
+        next[key] = report[key]
+          .map(normalizeAuthorFacingInspectorFinding)
+          .filter((finding): finding is Record<string, unknown> => Boolean(finding));
+      }
+    }
+  }
+
+  const authorFindings = findingKeys.flatMap((key) => {
+    const value = next[key];
+    return Array.isArray(value) ? value : [];
+  });
+  const breakageCount = authorFindings.filter(isInspectorBreakage).length;
+  const warningCount = authorFindings.length - breakageCount;
+  next.status = breakageCount > 0 ? "fail" : "pass";
+  next.summary = {
+    breakageCount,
+    warningCount,
+    deprecationWarningCount: authorFindings.filter(
+      (finding) => isPlainRecord(finding) && finding.issueClass === "deprecation-warning",
+    ).length,
+    issueCount: authorFindings.length,
+  };
+  return next as T;
+}
+
+function hasAuthorRemediation(value: unknown) {
+  return (
+    isPlainRecord(value) &&
+    isPlainRecord(value.authorRemediation) &&
+    typeof value.authorRemediation.summary === "string" &&
+    value.authorRemediation.summary.trim().length > 0
+  );
+}
+
+function normalizeAuthorFacingInspectorFinding(value: unknown) {
+  if (!isPlainRecord(value)) return null;
+  if (hasAuthorRemediation(value)) return value;
+  const code = typeof value.code === "string" ? value.code : "";
+  const summary =
+    LEGACY_AUTHOR_REMEDIATION_SUMMARIES[code as keyof typeof LEGACY_AUTHOR_REMEDIATION_SUMMARIES];
+  if (!summary) return null;
+  return {
+    ...value,
+    authorRemediation: {
+      summary,
+      docsUrl: `${AUTHOR_REMEDIATION_DOCS_BASE}#${code}`,
+    },
+  };
+}
+
+function isInspectorBreakage(value: unknown) {
+  if (!isPlainRecord(value)) return false;
+  return value.level === "breakage" || value.level === "error" || value.severity === "P0";
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function spinnerText(spinner: ReturnType<typeof createCrabLoader> | null, text: string) {
   if (spinner) spinner.text = text;
 }
 
@@ -1268,8 +2458,11 @@ function formatPackageLine(item: {
     item.verificationTier ?? null,
   ].filter(Boolean);
   const version = item.latestVersion ? ` v${item.latestVersion}` : "";
-  const summary = item.summary ? `  ${item.summary}` : "";
-  return `${item.name}${version}  ${item.displayName}  [${flags.join(", ")}]${summary}`;
+  const summary = item.summary ? `  ${styleText(truncate(item.summary, 96), "muted")}` : "";
+  return `${styleText(`${item.name}${version}`, "brand")}  ${item.displayName}  ${styleText(
+    `[${flags.join(", ")}]`,
+    "muted",
+  )}${summary}`;
 }
 
 function computeArtifactIdentity(bytes: Uint8Array): ArtifactIdentity {
@@ -1418,27 +2611,6 @@ function formatCompatibilityEntries(compatibility: PackageCompatibility) {
   ].filter(Boolean);
 }
 
-function printCapabilities(capabilities: PackageCapabilitySummary | null | undefined) {
-  if (!capabilities) return;
-  console.log(`Executes code: ${capabilities.executesCode ? "yes" : "no"}`);
-  if (capabilities.pluginKind) console.log(`Plugin kind: ${capabilities.pluginKind}`);
-  if (capabilities.bundleFormat) console.log(`Bundle format: ${capabilities.bundleFormat}`);
-  if (capabilities.hostTargets?.length) {
-    console.log(`Host targets: ${capabilities.hostTargets.join(", ")}`);
-  }
-  if (capabilities.channels?.length) console.log(`Channels: ${capabilities.channels.join(", ")}`);
-  if (capabilities.providers?.length) {
-    console.log(`Providers: ${capabilities.providers.join(", ")}`);
-  }
-  if (capabilities.toolNames?.length) console.log(`Tools: ${capabilities.toolNames.join(", ")}`);
-  if (capabilities.commandNames?.length) {
-    console.log(`Commands: ${capabilities.commandNames.join(", ")}`);
-  }
-  if (capabilities.serviceNames?.length) {
-    console.log(`Services: ${capabilities.serviceNames.join(", ")}`);
-  }
-}
-
 function printVerification(verification: PackageVerificationSummary | null | undefined) {
   if (!verification) return;
   console.log(`Verification: ${verification.tier} / ${verification.scope}`);
@@ -1514,6 +2686,8 @@ function familyLabel(family: PackageFamily) {
       return "Code Plugin";
     case "bundle-plugin":
       return "Bundle Plugin";
+    case "template":
+      return "Template";
     default:
       return "Skill";
   }
@@ -1611,59 +2785,81 @@ async function uploadClawPackToStorage(
   registry: string,
   publishToken: string,
   file: PackageFile,
-  spinner: ReturnType<typeof createSpinner> | null,
+  spinner: ReturnType<typeof createCrabLoader> | null,
+  revalidateTrustedTooling: () => Promise<void> | void,
+  trustedToolingBoundary: boolean,
 ) {
   if (spinner) spinner.text = `Uploading ${file.relPath}`;
+  await revalidateTrustedTooling();
   const { uploadUrl, uploadTicket } = await apiRequest(
     registry,
     {
       method: "POST",
       path: LegacyApiRoutes.cliUploadUrl,
       token: publishToken,
+      ...(trustedToolingBoundary ? { retryCount: 0 } : {}),
     },
     ApiCliUploadUrlResponseSchema,
   );
+  await revalidateTrustedTooling();
   const result = await uploadBinary(
     {
       url: uploadUrl,
       bytes: file.bytes,
       contentType: file.contentType ?? "application/octet-stream",
-      retryCount: PACKAGE_PUBLISH_RETRY_COUNT,
+      retryCount: trustedToolingBoundary ? 0 : PACKAGE_PUBLISH_RETRY_COUNT,
     },
     ApiUploadFileResponseSchema,
   );
   return { storageId: result.storageId, uploadTicket };
 }
 
-const REAL_BUNDLE_MANIFESTS = [
-  { path: ".codex-plugin/plugin.json", format: "codex" },
-  { path: ".claude-plugin/plugin.json", format: "claude" },
-  { path: ".cursor-plugin/plugin.json", format: "cursor" },
-] as const;
+function hasRealBundleManifest(fileSet: Set<string>) {
+  return PLUGIN_BUNDLE_MANIFESTS.some((marker) => fileSet.has(marker.path));
+}
 
-function hasRealBundleMarker(fileSet: Set<string>) {
-  return (
-    REAL_BUNDLE_MANIFESTS.some((marker) => fileSet.has(marker.path)) ||
-    Array.from(fileSet).some(
-      (path) =>
-        path.startsWith("skills/") ||
-        path.startsWith("commands/") ||
-        path.startsWith("agents/") ||
-        path === "hooks/hooks.json" ||
-        path === ".mcp.json" ||
-        path === ".lsp.json" ||
-        path === "settings.json",
-    )
+function hasLooseBundleMarker(fileSet: Set<string>) {
+  return Array.from(fileSet).some(
+    (path) =>
+      path.startsWith("skills/") ||
+      path.startsWith("commands/") ||
+      path.startsWith("agents/") ||
+      path === "hooks/hooks.json" ||
+      path === ".mcp.json" ||
+      path === ".lsp.json" ||
+      path === "settings.json",
   );
 }
 
 function detectPackageFamily(
   fileSet: Set<string>,
-  explicit?: "code-plugin" | "bundle-plugin",
-): "code-plugin" | "bundle-plugin" {
+  packageJson: unknown,
+  explicit?: PublishablePackageFamily,
+): PublishablePackageFamily {
   if (explicit) return explicit;
-  if (hasRealBundleMarker(fileSet)) return "bundle-plugin";
+  const packageRecord =
+    packageJson && typeof packageJson === "object" && !Array.isArray(packageJson)
+      ? (packageJson as Record<string, unknown>)
+      : undefined;
+  const openclaw =
+    packageRecord?.openclaw &&
+    typeof packageRecord.openclaw === "object" &&
+    !Array.isArray(packageRecord.openclaw)
+      ? (packageRecord.openclaw as Record<string, unknown>)
+      : undefined;
+  if (typeof openclaw?.template === "string") {
+    return "template";
+  }
+  if (
+    fileSet.has("openclaw.plugin.json") &&
+    Array.isArray(openclaw?.extensions) &&
+    openclaw.extensions.length > 0
+  ) {
+    return "code-plugin";
+  }
+  if (hasRealBundleManifest(fileSet)) return "bundle-plugin";
   if (fileSet.has("openclaw.plugin.json")) return "code-plugin";
+  if (hasLooseBundleMarker(fileSet)) return "bundle-plugin";
   return fail("Could not detect package family. Use --family.");
 }
 
@@ -1671,8 +2867,10 @@ async function readBundleManifestInfo(
   filesOnDisk: PackageFile[],
   folder: string,
   parsedClawpack: ReturnType<typeof parseClawPack> | undefined,
+  selectedPath: string | undefined,
 ) {
-  for (const marker of REAL_BUNDLE_MANIFESTS) {
+  for (const marker of PLUGIN_BUNDLE_MANIFESTS) {
+    if (marker.path !== selectedPath) continue;
     const manifest =
       readJsonEntry(filesOnDisk, marker.path) ??
       (parsedClawpack ? null : await readJsonFile(join(folder, marker.path)));
@@ -1709,33 +2907,27 @@ async function preparePackagePublishPlan(
   opts: GlobalOpts,
   sourceArg: string,
   options: PackagePublishOptions,
+  registerCleanup: (cleanup: () => Promise<void>) => void,
 ): Promise<PackagePublishPlan> {
+  const githubRetryBudget = createGitHubRetryBudget();
   const resolvedSource = await resolveSourceInput(sourceArg, {
     workdir: opts.workdir,
     localWorkdirs: [process.cwd(), opts.workdir],
+    retryBudget: githubRetryBudget,
   });
   const sourceForFetch = applyGitHubSourcePath(resolvedSource, options.sourcePath);
   let folder = sourceForFetch.kind === "local" ? sourceForFetch.path : "";
-  let cleanup: (() => Promise<void>) | undefined;
   let inferredSource: InferredPublishSource | undefined;
   let clawpackOnDisk: PackageFile | undefined;
   let parsedClawpack: ReturnType<typeof parseClawPack> | undefined;
-  const addCleanup = (next: () => Promise<void>) => {
-    const previous = cleanup;
-    cleanup = async () => {
-      await next();
-      await previous?.();
-    };
-  };
-
   if (sourceForFetch.kind === "github") {
     const fetchSpinner = options.json
       ? null
-      : createSpinner(`Fetching ${sourceForFetch.owner}/${sourceForFetch.repo}`);
+      : createCrabLoader(`Fetching ${sourceForFetch.owner}/${sourceForFetch.repo}`);
     try {
-      const fetched = await fetchGitHubSource(sourceForFetch);
+      const fetched = await fetchGitHubSource(sourceForFetch, githubRetryBudget);
+      registerCleanup(fetched.cleanup);
       folder = fetched.dir;
-      cleanup = fetched.cleanup;
       inferredSource = fetched.source;
       fetchSpinner?.stop();
     } catch (error) {
@@ -1788,9 +2980,23 @@ async function preparePackagePublishPlan(
   const pluginManifest =
     readJsonEntry(filesOnDisk, "openclaw.plugin.json") ??
     (parsedClawpack ? null : await readJsonFile(join(folder, "openclaw.plugin.json")));
-  const bundleManifestInfo = await readBundleManifestInfo(filesOnDisk, folder, parsedClawpack);
+  const family = detectPackageFamily(fileSet, packageJson, options.family);
+  const selectedManifest =
+    family === "template"
+      ? undefined
+      : selectPluginManifest({
+          family,
+          paths: filesOnDisk.map((file) => file.relPath),
+          bundleFormat: options.bundleFormat?.trim() || undefined,
+        });
+  const bundleManifestInfo = await readBundleManifestInfo(
+    filesOnDisk,
+    folder,
+    parsedClawpack,
+    family === "bundle-plugin" ? selectedManifest?.path : undefined,
+  );
   const bundleManifest = bundleManifestInfo.manifest;
-  const family = detectPackageFamily(fileSet, options.family);
+  if (family === "bundle-plugin") bundlePluginRuntimeId(bundleManifest ?? undefined);
   const name =
     options.name?.trim() ||
     parsedClawpack?.packageName ||
@@ -1798,13 +3004,12 @@ async function preparePackagePublishPlan(
     packageJsonString(pluginManifest, "id") ||
     packageJsonString(bundleManifest, "id") ||
     basename(folder).trim().toLowerCase();
-  const displayName =
+  const declaredDisplayName =
     options.displayName?.trim() ||
     packageJsonString(pluginManifest, "name") ||
     packageJsonString(packageJson, "displayName") ||
-    packageJsonString(bundleManifest, "name") ||
-    readReadmeH1FromPackageFiles(filesOnDisk) ||
-    titleCase(basename(folder));
+    packageJsonString(bundleManifest, "name");
+  let templateAgentName: string | undefined;
   const ownerHandle = options.owner?.trim().replace(/^@+/, "");
   const version =
     options.version?.trim() ||
@@ -1815,11 +3020,14 @@ async function preparePackagePublishPlan(
   const source = buildSource(options, inferredSource);
 
   if (!name) fail("--name required");
-  if (!displayName) fail("--display-name required");
   if (!version) fail("--version required");
-  if (!fileSet.has("openclaw.plugin.json")) fail("openclaw.plugin.json required");
-  if (family === "code-plugin" && !semver.valid(version)) {
-    fail("--version must be valid semver for code plugins");
+  if (family === "code-plugin" && !fileSet.has("openclaw.plugin.json")) {
+    fail("openclaw.plugin.json required");
+  }
+  if ((family === "code-plugin" || family === "template") && !semver.valid(version)) {
+    fail(
+      `--version must be valid semver for ${family === "template" ? "Templates" : "code plugins"}`,
+    );
   }
   if (family === "code-plugin") {
     if (!fileSet.has("package.json")) fail("package.json required");
@@ -1830,31 +3038,54 @@ async function preparePackagePublishPlan(
     }
   }
 
+  if (family === "template") {
+    const { validateTemplatePackageContents } = await import("../../schema/templatePackage.js");
+    const validation = validateTemplatePackageContents({
+      packageName: name,
+      version,
+      packageJson,
+      files: filesOnDisk.map((file) => ({
+        path: file.relPath,
+        size: file.bytes.byteLength,
+        text: decodeUtf8Text(file.bytes) ?? undefined,
+      })),
+    });
+    if (!validation.ok) {
+      fail(validation.issues.map((issue) => `${issue.path}: ${issue.message}`).join(" "));
+    }
+    templateAgentName = validation.value.manifest.agent.name?.trim() || undefined;
+    if (!clawpackOnDisk) {
+      fail("Template publication requires an already-built package tarball (.tgz)");
+    }
+  }
+
+  const displayName =
+    declaredDisplayName ||
+    templateAgentName ||
+    (family === "template" ? undefined : readReadmeH1FromPackageFiles(filesOnDisk)) ||
+    (parsedClawpack
+      ? displayNameFromArchive(basename(folder), parsedClawpack.packageVersion)
+      : titleCase(basename(folder)));
+  if (!displayName) fail("--display-name required");
+
   if (family === "code-plugin" && !clawpackOnDisk) {
     const packDestination = await mkdtemp(join(tmpdir(), "clawhub-clawpack-"));
-    let packed: PackedClawPack;
-    try {
-      packed = await createClawPackFromFolder({
-        sourcePath: folder,
-        packDestination,
-        cwd: opts.workdir,
-      });
-      if (packed.parsed.packageName !== name) {
-        fail(`ClawPack package name mismatch: expected ${name}, got ${packed.parsed.packageName}`);
-      }
-      if (packed.parsed.packageVersion !== version) {
-        fail(
-          `ClawPack package version mismatch: expected ${version}, got ${packed.parsed.packageVersion}`,
-        );
-      }
-    } catch (error) {
-      await rm(packDestination, { recursive: true, force: true });
-      throw error;
-    }
-    addCleanup(async () => {
+    registerCleanup(async () => {
       await rm(packDestination, { recursive: true, force: true });
     });
-    parsedClawpack = packed.parsed;
+    const packed = await createClawPackFromFolder({
+      sourcePath: folder,
+      packDestination,
+      cwd: opts.workdir,
+    });
+    if (packed.parsed.packageName !== name) {
+      fail(`ClawPack package name mismatch: expected ${name}, got ${packed.parsed.packageName}`);
+    }
+    if (packed.parsed.packageVersion !== version) {
+      fail(
+        `ClawPack package version mismatch: expected ${version}, got ${packed.parsed.packageVersion}`,
+      );
+    }
     clawpackOnDisk = packed.file;
     filesOnDisk = packed.parsed.entries.map((entry) => ({
       relPath: entry.path,
@@ -1865,6 +3096,8 @@ async function preparePackagePublishPlan(
   const totalBytes = clawpackOnDisk
     ? clawpackOnDisk.bytes.byteLength
     : filesOnDisk.reduce((sum, file) => sum + file.bytes.byteLength, 0);
+  const categories = parseCsv(options.categories);
+  const topics = parseCsv(options.topics);
   const payload: PackagePublishPayload = {
     name,
     displayName,
@@ -1872,10 +3105,15 @@ async function preparePackagePublishPlan(
     family,
     version,
     changelog,
+    ...(family === "template" && clawpackOnDisk
+      ? { expectedArtifactSha256: digestHex(clawpackOnDisk.bytes, "sha256") }
+      : {}),
     ...(options.manualOverrideReason?.trim()
       ? { manualOverrideReason: options.manualOverrideReason.trim() }
       : {}),
     tags,
+    ...(options.categories !== undefined ? { categories } : {}),
+    ...(options.topics !== undefined ? { topics } : {}),
     ...(source ? { source } : {}),
     ...(family === "bundle-plugin"
       ? {
@@ -1886,23 +3124,17 @@ async function preparePackagePublishPlan(
         }
       : {}),
   };
-  try {
-    if (clawpackOnDisk) {
-      if (clawpackOnDisk.bytes.byteLength > MAX_PACKAGE_CLAWPACK_BYTES) {
-        fail(getClawPackSizeError(clawpackOnDisk.relPath));
-      }
-    } else {
-      assertPackageMultipartSize(JSON.stringify(payload), "files", filesOnDisk);
+  if (clawpackOnDisk) {
+    if (clawpackOnDisk.bytes.byteLength > MAX_PACKAGE_CLAWPACK_BYTES) {
+      fail(getClawPackSizeError(clawpackOnDisk.relPath));
     }
-  } catch (error) {
-    await cleanup?.();
-    throw error;
+  } else {
+    assertPackageMultipartSize(JSON.stringify(payload), "files", filesOnDisk);
   }
   const sourceLabel = describePublishSource(sourceForFetch, source, folder);
 
   return {
     folder,
-    cleanup,
     filesOnDisk,
     clawpackOnDisk,
     packageJson,
@@ -1921,6 +3153,9 @@ async function preparePackagePublishPlan(
       ...(source?.commit ? { commit: source.commit } : {}),
       files: filesOnDisk.length,
       totalBytes,
+      ...(family === "template" && clawpackOnDisk
+        ? { artifactSha256: digestHex(clawpackOnDisk.bytes, "sha256") }
+        : {}),
     },
   };
 }
@@ -1992,6 +3227,8 @@ async function mintPackagePublishToken(
   packageName: string,
   version: string,
   githubOidcToken: string,
+  scope: "upload" | "publish",
+  inventoryDigest: string,
 ) {
   const response = await apiRequest(
     registry,
@@ -2002,6 +3239,11 @@ async function mintPackagePublishToken(
         packageName,
         version,
         githubOidcToken,
+        scope,
+        inventoryDigest,
+        ...(process.env.TRUSTED_TOOLING_IDENTITY_JSON?.trim()
+          ? { trustedToolingIdentityJson: process.env.TRUSTED_TOOLING_IDENTITY_JSON.trim() }
+          : {}),
       },
     },
     ApiV1PublishTokenMintResponseSchema,
@@ -2013,15 +3255,17 @@ async function resolvePackagePublishToken(params: {
   registry: string;
   packageName: string;
   version: string;
+  scope: "upload" | "publish";
+  inventoryDigest: string;
   manualOverrideReason?: string;
-  spinner: ReturnType<typeof createSpinner> | null;
+  spinner: ReturnType<typeof createCrabLoader> | null;
 }) {
   if (params.manualOverrideReason?.trim()) {
-    return await requireAuthToken();
+    return { kind: "user" as const, token: await requireAuthToken(params.registry) };
   }
 
   if (!hasGitHubActionsOidcEnv()) {
-    return await requireAuthToken();
+    return { kind: "user" as const, token: await requireAuthToken(params.registry) };
   }
 
   if (params.spinner) {
@@ -2032,12 +3276,17 @@ async function resolvePackagePublishToken(params: {
     if (params.spinner) {
       params.spinner.text = "Minting short-lived ClawHub publish token";
     }
-    return await mintPackagePublishToken(
-      params.registry,
-      params.packageName,
-      params.version,
-      githubOidcToken,
-    );
+    return {
+      kind: "github-actions" as const,
+      token: await mintPackagePublishToken(
+        params.registry,
+        params.packageName,
+        params.version,
+        githubOidcToken,
+        params.scope,
+        params.inventoryDigest,
+      ),
+    };
   } catch (error) {
     const status =
       typeof error === "object" && error !== null && "status" in error
@@ -2049,7 +3298,10 @@ async function resolvePackagePublishToken(params: {
     if (params.spinner) {
       params.spinner.text = "Trusted publishing unavailable, falling back to ClawHub token";
     }
-    return await requireAuthToken();
+    // Do not let a missing fallback token hide the trusted-publishing failure.
+    const token = await getOptionalAuthToken(params.registry);
+    if (!token) throw error;
+    return { kind: "user" as const, token };
   }
 }
 
@@ -2061,20 +3313,17 @@ function buildSource(options: PackagePublishOptions, inferred?: InferredPublishS
   const rawPath = explicitPath !== undefined ? explicitPath : inferred?.path?.trim();
   if (!rawRepo && !rawCommit && !rawRef && !rawPath) return undefined;
   if (!rawRepo || !rawCommit) fail("--source-repo and --source-commit must be set together");
-  const repo = normalizeGitHubRepo(rawRepo);
-  if (!repo) fail("--source-repo must be a GitHub repo or URL");
+  const source = resolveGitHubPublishSource(rawRepo, rawCommit, rawRef);
+  if (!source) fail("--source-repo must be a GitHub repo or URL");
   const explicitRepo = options.sourceRepo?.trim();
   const url = explicitRepo
     ? explicitRepo.startsWith("http")
       ? explicitRepo
-      : `https://github.com/${repo}`
-    : inferred?.url || `https://github.com/${repo}`;
+      : source.url
+    : inferred?.url || source.url;
   return {
-    kind: "github" as const,
+    ...source,
     url,
-    repo,
-    ref: rawRef || rawCommit,
-    commit: rawCommit,
     path: rawPath || ".",
     importedAt: Date.now(),
   };
@@ -2140,50 +3389,17 @@ function formatByteCount(value: number) {
 
 async function listPackageFiles(root: string) {
   const files: PackageFile[] = [];
-  const absRoot = resolve(root);
-  const ig = ignore();
-  ig.add([".git/", "node_modules/", `${DOT_DIR}/`, `${LEGACY_DOT_DIR}/`]);
-  await addIgnoreFile(ig, join(absRoot, DOT_IGNORE));
-  await addIgnoreFile(ig, join(absRoot, LEGACY_DOT_IGNORE));
-  await walk(absRoot, async (absPath) => {
-    const relPath = normalizePath(relative(absRoot, absPath));
-    if (!relPath || ig.ignores(relPath)) return;
-    const bytes = new Uint8Array(await readFile(absPath));
-    files.push({
-      relPath,
-      bytes,
-      contentType: mime.getType(relPath) ?? "application/octet-stream",
-    });
-  });
+  await forEachPublishFile(
+    root,
+    { includeDotfiles: true, respectGitignore: false },
+    async (absPath, relPath) => {
+      const bytes = new Uint8Array(await readFile(absPath));
+      files.push({
+        relPath,
+        bytes,
+        contentType: mime.getType(relPath) ?? "application/octet-stream",
+      });
+    },
+  );
   return files;
-}
-
-function normalizePath(path: string) {
-  return path
-    .split(sep)
-    .join("/")
-    .replace(/^\.\/+/, "");
-}
-
-async function walk(dir: string, onFile: (path: string) => Promise<void>) {
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") continue;
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await walk(full, onFile);
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    await onFile(full);
-  }
-}
-
-async function addIgnoreFile(ig: ReturnType<typeof ignore>, path: string) {
-  try {
-    const raw = await readFile(path, "utf8");
-    ig.add(raw.split(/\r?\n/));
-  } catch {
-    // optional
-  }
 }

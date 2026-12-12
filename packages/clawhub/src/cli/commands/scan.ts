@@ -1,17 +1,18 @@
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { apiRequest, apiRequestForm, fetchBinary } from "../../http.js";
+import { apiRequest, fetchBinary } from "../../http.js";
 import {
   ApiRoutes,
   ApiV1SkillScanStatusResponseSchema,
   ApiV1SkillScanSubmitResponseSchema,
   type ApiV1SkillScanStatusResponse,
 } from "../../schema/index.js";
-import { listTextFiles } from "../../skills.js";
 import { requireAuthToken } from "../authToken.js";
+import { withLoaderErrorHandling } from "../loader.js";
 import { getRegistry } from "../registry.js";
+import { parsePublishedSkillRef } from "../skillReference.js";
 import type { GlobalOpts } from "../types.js";
-import { createSpinner, fail, formatError } from "../ui.js";
+import { createCrabLoader, fail } from "../ui.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const MAX_POLL_ATTEMPTS = 900;
@@ -24,19 +25,24 @@ type ScanOptions = {
   json?: boolean;
 };
 
+type ScanDownloadOptions = {
+  kind?: "skill" | "plugin";
+  version?: string;
+  output?: string;
+};
+
 type ReportRecord = Record<string, unknown>;
 
 export async function cmdScan(opts: GlobalOpts, pathArg: string | undefined, options: ScanOptions) {
   validateScanOptions(pathArg, options);
+  if (pathArg?.trim()) rejectLocalScan();
 
-  const token = await requireAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner("Submitting scan");
+  const token = await requireAuthToken(registry);
+  const spinner = createCrabLoader("Submitting scan");
 
-  try {
-    const submitted = pathArg
-      ? await submitLocalScan(opts, registry, token, pathArg)
-      : await submitPublishedScan(registry, token, options);
+  return await withLoaderErrorHandling(spinner, async () => {
+    const submitted = await submitPublishedScan(registry, token, options);
 
     spinner.text = formatScanProgress("queued", submitted.scanId, submitted.queue);
     const status = await pollScan(registry, token, submitted.scanId, spinner);
@@ -62,10 +68,37 @@ export async function cmdScan(opts: GlobalOpts, pathArg: string | undefined, opt
       await writeFile(resolve(opts.workdir, options.output), bytes);
       if (!options.json) console.log(`Report ZIP: ${resolve(opts.workdir, options.output)}`);
     }
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
+}
+
+export async function cmdScanDownload(
+  opts: GlobalOpts,
+  nameArg: string,
+  options: ScanDownloadOptions,
+) {
+  const name = nameArg.trim();
+  if (!name) fail("Skill or plugin name required");
+  const version = options.version?.trim();
+  if (!version) fail("--version required");
+  const kind = options.kind ?? "skill";
+  if (kind !== "skill" && kind !== "plugin") fail('--kind must be "skill" or "plugin"');
+  const requested = kind === "skill" ? parsePublishedSkillRef(name) : { slug: name };
+
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await requireAuthToken(registry);
+  const output = resolve(
+    opts.workdir,
+    options.output ?? `clawhub-scan-${safeOutputName(name)}-${safeOutputName(version)}.zip`,
+  );
+  const query = new URLSearchParams({ version, kind });
+  if (requested.ownerHandle) query.set("ownerHandle", requested.ownerHandle);
+  const bytes = await fetchBinary(registry, {
+    path: `${ApiRoutes.skillScans}/download/${encodeURIComponent(requested.slug)}?${query.toString()}`,
+    token,
+  });
+  await mkdir(dirname(output), { recursive: true });
+  await writeFile(output, bytes);
+  console.log(`Report ZIP: ${output}`);
 }
 
 function validateScanOptions(pathArg: string | undefined, options: ScanOptions) {
@@ -76,39 +109,16 @@ function validateScanOptions(pathArg: string | undefined, options: ScanOptions) 
   if (hasPath && options.update) fail("--update is only valid with --slug");
 }
 
-async function submitLocalScan(opts: GlobalOpts, registry: string, token: string, pathArg: string) {
-  const folder = resolve(opts.workdir, pathArg);
-  const folderStat = await stat(folder).catch(() => null);
-  if (!folderStat?.isDirectory()) fail("Path must be a folder");
-
-  const files = await listTextFiles(folder);
-  if (
-    !files.some((file) => {
-      const lower = file.relPath.toLowerCase();
-      return lower === "skill.md";
-    })
-  ) {
-    fail("SKILL.md required");
-  }
-  if (files.length === 0) fail("No files found");
-
-  const form = new FormData();
-  form.set("payload", JSON.stringify({ source: { kind: "upload" }, update: false }));
-  for (const file of files) {
-    const blob = new Blob([Buffer.from(file.bytes)], { type: file.contentType ?? "text/plain" });
-    form.append("files", blob, file.relPath);
-  }
-
-  return await apiRequestForm(
-    registry,
-    { method: "POST", path: ApiRoutes.skillScans, token, form },
-    ApiV1SkillScanSubmitResponseSchema,
+function rejectLocalScan(): never {
+  fail(
+    "Local folder scans are no longer supported. Upload a new version, then run `clawhub scan download <slug> --version <version>` to retrieve stored scan results.",
   );
 }
 
 async function submitPublishedScan(registry: string, token: string, options: ScanOptions) {
-  const slug = options.slug?.trim();
-  if (!slug) fail("--slug required");
+  const skillRef = options.slug?.trim();
+  if (!skillRef) fail("--slug required");
+  const requested = parsePublishedSkillRef(skillRef);
   const version = options.version?.trim();
   return await apiRequest(
     registry,
@@ -119,7 +129,8 @@ async function submitPublishedScan(registry: string, token: string, options: Sca
       body: {
         source: {
           kind: "published",
-          slug,
+          slug: requested.slug,
+          ...(requested.ownerHandle ? { ownerHandle: requested.ownerHandle } : {}),
           ...(version ? { version } : {}),
         },
         update: options.update === true,
@@ -133,7 +144,7 @@ async function pollScan(
   registry: string,
   token: string,
   scanId: string,
-  spinner: ReturnType<typeof createSpinner>,
+  spinner: ReturnType<typeof createCrabLoader>,
 ) {
   for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt += 1) {
     const status = await apiRequest(
@@ -193,8 +204,6 @@ function printScanReport(status: ApiV1SkillScanStatusResponse) {
   const report = asRecord(status.report) ?? {};
   const clawscan = asRecord(report.clawscan) ?? {};
   const skillspector = asRecord(report.skillspector) ?? {};
-  const staticAnalysis = asRecord(report.staticAnalysis) ?? {};
-  const virustotal = asRecord(report.virustotal);
 
   console.log("");
   console.log("ClawHub Scan Report");
@@ -225,25 +234,6 @@ function printScanReport(status: ApiV1SkillScanStatusResponse) {
   printOptional("Severity", stringValue(skillspector.severity));
   printOptional("Issue count", numberValue(skillspector.issueCount));
   printIssueList(skillspector.issues);
-
-  console.log("");
-  console.log("Static Analysis");
-  printOptional("Status", upperValue(staticAnalysis.status));
-  printOptional("Reason codes", arrayValue(staticAnalysis.reasonCodes));
-  printOptional("Summary", stringValue(staticAnalysis.summary));
-  printIssueList(staticAnalysis.findings);
-
-  console.log("");
-  console.log("VirusTotal");
-  if (!virustotal) {
-    console.log("Status: not available");
-  } else {
-    printOptional("Status", stringValue(virustotal.status));
-    printOptional("Malicious", numberValue(virustotal.malicious));
-    printOptional("Suspicious", numberValue(virustotal.suspicious));
-    printOptional("Harmless", numberValue(virustotal.harmless));
-    printOptional("Undetected", numberValue(virustotal.undetected));
-  }
 }
 
 function printOptional(label: string, value: string | undefined) {
@@ -310,14 +300,16 @@ function numberValue(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : undefined;
 }
 
-function arrayValue(value: unknown) {
-  return Array.isArray(value) && value.length > 0
-    ? value.map((item) => String(item)).join(", ")
-    : undefined;
-}
-
 function dateValue(value: unknown) {
   return typeof value === "number" && Number.isFinite(value)
     ? new Date(value).toISOString()
     : undefined;
+}
+
+function safeOutputName(value: string) {
+  return value
+    .replace(/^@/, "")
+    .replaceAll("/", "-")
+    .replaceAll(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 }

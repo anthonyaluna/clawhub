@@ -1,14 +1,24 @@
-import type { Doc } from "../../convex/_generated/dataModel";
+import type { PublicPublisher, PublicSkill } from "../../convex/lib/public";
 
-export type PublicUser = Pick<
-  Doc<"users">,
-  "_id" | "_creationTime" | "handle" | "name" | "displayName" | "image" | "bio"
->;
+export type { PublicPublisher, PublicSkill, PublicUser } from "../../convex/lib/public";
 
-export type PublicPublisher = Pick<
-  Doc<"publishers">,
-  "_id" | "_creationTime" | "kind" | "handle" | "displayName" | "image" | "bio" | "linkedUserId"
-> & { official?: boolean };
+export type SkillListItemData = {
+  _id: string;
+  slug: string;
+  displayName: string;
+  summary?: string | null;
+  icon?: string;
+  ownerUserId?: string;
+  ownerPublisherId?: string | null;
+  categories?: string[] | null;
+  inferredCategories?: string[] | null;
+  latestVersionId?: string | null;
+  inferredFromVersionId?: string | null;
+  topics?: string[];
+  badges?: PublicSkill["badges"] | null;
+  stats: Pick<PublicSkill["stats"], "downloads" | "stars">;
+  updatedAt: number;
+};
 
 type PublicPublisherStats = {
   skills: number;
@@ -18,14 +28,24 @@ type PublicPublisherStats = {
   stars: number;
 };
 
+export type PublicPublisherSummary = PublicPublisher & {
+  stats: PublicPublisherStats;
+};
+
 export type PublicPublisherPublishedItem = {
   kind: "skill" | "plugin";
   displayName: string;
-  downloads: number;
+  summary?: string | null;
+  slug?: string | null;
+  categories?: string[];
+  inferredCategories?: string[];
+  latestVersionId?: string | null;
+  inferredFromVersionId?: string | null;
+  installs?: number;
+  downloads?: number;
 };
 
-export type PublicPublisherListItem = PublicPublisher & {
-  stats: PublicPublisherStats;
+export type PublicPublisherListItem = PublicPublisherSummary & {
   publishedItems: PublicPublisherPublishedItem[];
   starredCount?: number;
   affiliations?: Array<{
@@ -34,20 +54,37 @@ export type PublicPublisherListItem = PublicPublisher & {
   }>;
 };
 
+export type PublicPublisherProfileItem = Omit<
+  PublicPublisherListItem,
+  "publishedItems" | "stats"
+> & {
+  stats: PublicPublisherStats & {
+    /** Both counts are absent while a backend that predates the Templates tab is still serving. */
+    plugins?: number;
+    templates?: number;
+  };
+};
+
 export type PublicPublisherCatalogItem = {
   _id: string;
-  kind: "skill" | "plugin";
+  kind: "skill" | "plugin" | "template";
+  slug?: string | null;
   displayName: string;
   summary: string | null;
-  /**
-   * Skill custom-icon protocol string (e.g. `lucide:Plug`) mirrored from
-   * `skills.icon`. Always `null` for `kind: "plugin"` items in Phase 1.
-   */
+  topics?: string[];
+  categories?: string[];
+  inferredCategories?: string[];
+  latestVersionId?: string | null;
+  inferredFromVersionId?: string | null;
+  /** Hosted bundled icon path; older records may retain legacy icon values. */
   icon: string | null;
   href: string;
-  downloads: number;
+  installs?: number;
+  downloads?: number;
   stars: number;
   isOfficial: boolean;
+  ownerOfficial?: boolean;
+  channel?: "official" | "community" | "private";
   updatedAt: number;
   sourceBacked?: boolean;
   sourceRepo?: string | null;
@@ -69,48 +106,6 @@ export type PublicPublisherCatalogDisplay = {
   sections: PublicPublisherCatalogSection[];
 };
 
-export type PublicSkill = Pick<
-  Doc<"skills">,
-  | "_id"
-  | "_creationTime"
-  | "slug"
-  | "displayName"
-  | "summary"
-  | "icon"
-  | "ownerUserId"
-  | "ownerPublisherId"
-  | "canonicalSkillId"
-  | "forkOf"
-  | "latestVersionId"
-  | "installKind"
-  | "githubPath"
-  | "githubCurrentCommit"
-  | "githubCurrentStatus"
-  | "githubScanStatus"
-  | "githubHasSkillCard"
-  | "tags"
-  | "capabilityTags"
-  | "badges"
-  | "stats"
-  | "isSuspicious"
-  | "createdAt"
-  | "updatedAt"
-> & {
-  githubSourceRepo?: string;
-};
-
-export type PublicSoul = Pick<
-  Doc<"souls">,
-  | "_id"
-  | "_creationTime"
-  | "slug"
-  | "displayName"
-  | "summary"
-  | "ownerUserId"
-  | "ownerPublisherId"
-  | "latestVersionId"
-  | "tags"
-  | "stats"
-  | "createdAt"
-  | "updatedAt"
->;
+export function readPublicDownloadCount(value: { downloads?: number; installs?: number }) {
+  return value.downloads ?? value.installs ?? 0;
+}

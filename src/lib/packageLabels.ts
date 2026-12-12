@@ -6,12 +6,9 @@ export function familyLabel(family: PackageFamily) {
       return "Code Plugin";
     case "bundle-plugin":
       return "Bundle Plugin";
+    case "template":
+      return "Template";
     default:
       return "Skill";
   }
-}
-
-export function packageCapabilityLabel(family: PackageFamily, executesCode?: boolean | null) {
-  if (family === "skill") return "Skill";
-  return executesCode ? "Executes code" : "Bundle only";
 }
