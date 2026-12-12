@@ -719,7 +719,12 @@ async function main() {
       "--testNamePattern",
       "rejects unauthenticated protected write endpoints before mutation",
     ],
-    { ...e2eEnv, CLAWHUB_REGISTRY: convexSiteUrl, CLAWHUB_E2E_ALLOW_MUTATIONS: "0" },
+    {
+      ...e2eEnv,
+      CLAWHUB_REGISTRY: convexSiteUrl,
+      CLAWHUB_E2E_ALLOW_MUTATIONS: "0",
+      CLAWHUB_LOCAL_AUTH_DISPOSABLE: "1",
+    },
   );
 
   console.log("Building ClawHub for local-auth Playwright e2e.");
