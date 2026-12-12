@@ -1,20 +1,46 @@
 /* @vitest-environment node */
 
 import { getAuthUserId } from "@convex-dev/auth/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { type FunctionReference, getFunctionName } from "convex/server";
+import { convexToJson, jsonToConvex, type Value } from "convex/values";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { indexedUnique, orderedTake } from "../src/__tests__/helpers/convexQuery";
+import { sha256Hex } from "./lib/hash";
+import { verifyOpenClawPublishAuthorization } from "./lib/openClawPublishAuthorization";
 import { MAX_PUBLISH_FILE_BYTES } from "./lib/publishLimits";
+import {
+  computeRecommendationScore,
+  RECOMMENDATION_SCORE_VERSION,
+} from "./lib/recommendationScore";
+import { buildPackageInventoryDigest } from "./lib/skills/skillMarkdown";
+import { buildDeterministicPackageZip } from "./lib/skillZip";
 import {
   backfillLatestPackageScanStatusInternal,
   backfillPackageReleaseScansInternal,
-  backfillPackageArtifactKindsInternal,
+  normalizeOfficialPublisherPackagesInternal,
   getPackageReleaseScanBackfillBatchInternal,
   getByName,
   list,
+  publishRelease,
   publishPackageForTrustedPublisherInternal,
   publishPackageForUserInternal,
+  generateChangelogPreview,
+  assertCanGenerateChangelogPreviewInternal,
   listPackageReportsInternal,
   getPackageModerationStatusForUserInternal,
   getManageContext,
+  canDeleteVersions,
+  getPackageInspectorValidationSummaryPublic,
+  listPackageInspectorWarningsForManager,
+  listPackageInspectorFindingsPublic,
+  insertPackageInspectorWarningsInternal,
+  ingestPackageInspectorScanResultsInternal,
+  claimPackageInspectorScanBatchInternal,
+  acknowledgePackageInspectorScanBatchInternal,
+  previewPackageInspectorScanBatchInternal,
+  getPackageInspectorEmailContextInternal,
+  markPackageInspectorFindingsEmailedInternal,
   reportPackageForUserInternal,
   triagePackageReportForUserInternal,
   submitPackageAppealForUserInternal,
@@ -23,14 +49,25 @@ import {
   resolvePackageAppealForUserInternal,
   upsertOfficialPluginMigrationForUserInternal,
   getVersionByName,
+  getVersionByNameForViewerInternal,
   getVersionSecurityByNameForViewerInternal,
+  getPublicReleaseSelectionsInternal,
   insertReleaseInternal,
+  cleanupReassignedPackageReleaseTagsInternal,
+  publishPendingReleaseInternal,
+  finalizePackagePublishAttemptInternal,
+  findPackagePublishResultInternal,
   listPackageModerationQueueInternal,
+  listPluginExportPageInternal,
+  listPluginValidationReportPageInternal,
   reservePackageNameInternal,
   listPublicPage,
+  listPublicNewPluginsPage,
   listPageForViewerInternal,
   listVersions,
-  updateReleaseStaticScanInternal,
+  listVersionsForViewerInternal,
+  listVersionsForManager,
+  updateReleaseLlmAnalysisInternal,
   applyAccountDeletionToOwnedPackagesBatchInternal,
   applyPublisherDeletionToOwnedPackagesBatchInternal,
   applyBanToOwnedPackagesBatchInternal,
@@ -44,626 +81,1078 @@ import {
   searchForViewerInternal,
   searchPublic,
 } from "./packages";
+import { preview as previewPluginCategoryRefresh } from "./pluginCategoryRefresh";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
+  authTables: {},
 }));
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
+vi.mock("./lib/openClawPublishAuthorization", () => ({
+  verifyOpenClawPublishAuthorization: vi.fn(),
+}));
+
+type TestPackageInspectorAuthorRemediation = {
+  summary: string;
+  docsUrl?: string;
 };
 
-const getByNameHandler = (
-  getByName as unknown as WrappedHandler<
-    { name: string },
-    {
-      package: { name: string; latestVersion: string | null };
-      latestRelease: { version: string } | null;
-    } | null
-  >
-)._handler;
-const listHandler = (
-  list as unknown as WrappedHandler<
-    {
-      ownerUserId?: string;
-      ownerPublisherId?: string;
-      limit?: number;
-    },
-    Array<{
-      name: string;
-      pendingReview?: boolean;
-      scanStatus?: string;
-      latestRelease: {
-        vtStatus: string | null;
-        staticScanStatus: string | null;
-      } | null;
-    }>
-  >
-)._handler;
-const applyPublisherDeletionToOwnedPackagesBatchInternalHandler = (
-  applyPublisherDeletionToOwnedPackagesBatchInternal as unknown as WrappedHandler<
-    {
-      ownerPublisherId: string;
-      actorUserId: string;
-      deletedAt: number;
-      cursor?: string;
-    },
-    {
-      deletedCount: number;
-      revokedTokenCount: number;
-      scheduled: boolean;
-      stale?: true;
-    }
-  >
-)._handler;
-const getVersionByNameHandler = (
-  getVersionByName as unknown as WrappedHandler<
-    { name: string; version: string },
-    { package: { name: string; scanStatus?: string }; version: { version: string } } | null
-  >
-)._handler;
-const getVersionSecurityByNameForViewerInternalHandler = (
-  getVersionSecurityByNameForViewerInternal as unknown as WrappedHandler<
-    { name: string; version: string; viewerUserId?: string },
-    { package: { name: string }; version: { version: string } } | null
-  >
-)._handler;
-const listPublicPageHandler = (
-  listPublicPage as unknown as WrappedHandler<
-    {
-      family?: "skill" | "code-plugin" | "bundle-plugin";
-      channel?: "official" | "community" | "private";
-      isOfficial?: boolean;
-      executesCode?: boolean;
-      capabilityTag?: string;
-      category?: string;
-      sort?: "updated" | "downloads";
-      paginationOpts: { cursor: string | null; numItems: number };
-    },
-    { page: Array<{ name: string }>; isDone: boolean; continueCursor: string }
-  >
-)._handler;
-const listPageForViewerInternalHandler = (
-  listPageForViewerInternal as unknown as WrappedHandler<
-    {
-      family?: "skill" | "code-plugin" | "bundle-plugin";
-      channel?: "official" | "community" | "private";
-      isOfficial?: boolean;
-      executesCode?: boolean;
-      capabilityTag?: string;
-      category?: string;
-      sort?: "updated" | "downloads";
-      viewerUserId?: string;
-      paginationOpts: { cursor: string | null; numItems: number };
-    },
-    { page: Array<{ name: string }>; isDone: boolean; continueCursor: string }
-  >
-)._handler;
-const listVersionsHandler = (
-  listVersions as unknown as WrappedHandler<
-    {
-      name: string;
-      paginationOpts: { cursor: string | null; numItems: number };
-    },
-    {
-      page: Array<{ version: string }>;
-      isDone: boolean;
-      continueCursor: string;
-    }
-  >
-)._handler;
+const getByNameHandler = getTestHandler<
+  { name: string },
+  {
+    package: { name: string; latestVersion: string | null };
+    latestRelease: { version: string } | null;
+  } | null
+>(getByName);
+const listHandler = getTestHandler<
+  {
+    ownerUserId?: string;
+    ownerPublisherId?: string;
+    limit?: number;
+  },
+  Array<{
+    name: string;
+    pendingReview?: boolean;
+    scanStatus?: string;
+    latestRelease: {} | null;
+  }>
+>(list);
+const applyPublisherDeletionToOwnedPackagesBatchInternalHandler = getTestHandler<
+  {
+    ownerPublisherId: string;
+    actorUserId: string;
+    deletedAt: number;
+    cursor?: string;
+  },
+  {
+    deletedCount: number;
+    revokedTokenCount: number;
+    scheduled: boolean;
+    stale?: true;
+  }
+>(applyPublisherDeletionToOwnedPackagesBatchInternal);
+const getVersionByNameHandler = getTestHandler<
+  { name: string; version: string },
+  { package: { name: string; scanStatus?: string }; version: { version: string } } | null
+>(getVersionByName);
+const getVersionByNameForViewerInternalHandler = getTestHandler<
+  { name: string; version: string; viewerUserId?: string },
+  { package: { name: string }; version: { version: string; clawpackStorageId?: string } } | null
+>(getVersionByNameForViewerInternal);
+const getPublicReleaseSelectionsInternalHandler = getTestHandler<
+  { selections: Array<{ packageId: string; releaseId: string }> },
+  Array<Record<string, unknown> | null>
+>(getPublicReleaseSelectionsInternal);
+const getVersionSecurityByNameForViewerInternalHandler = getTestHandler<
+  { name: string; version: string; viewerUserId?: string },
+  { package: { name: string }; version: { version: string } } | null
+>(getVersionSecurityByNameForViewerInternal);
+const listPublicPageHandler = getTestHandler<
+  {
+    family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
+    channel?: "official" | "community" | "private";
+    isOfficial?: boolean;
+    executesCode?: boolean;
+    capabilityTag?: string;
+    category?: string;
+    topic?: string;
+    officialFirst?: boolean;
+    highlightedOnly?: boolean;
+    excludedScanStatuses?: Array<"clean" | "suspicious" | "malicious" | "pending" | "not-run">;
+    sort?: "updated" | "downloads" | "recommended" | "installs";
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  {
+    page: Array<{ name: string; featuredAt?: number }>;
+    isDone: boolean;
+    continueCursor: string;
+  }
+>(listPublicPage);
+const listPublicNewPluginsPageHandler = getTestHandler<
+  {
+    category?: string;
+    createdAfter: number;
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  {
+    page: Array<{ name: string; createdAt: number }>;
+    isDone: boolean;
+    continueCursor: string;
+  }
+>(listPublicNewPluginsPage);
+const listPageForViewerInternalHandler = getTestHandler<
+  {
+    family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
+    families?: Array<"skill" | "code-plugin" | "bundle-plugin">;
+    channel?: "official" | "community" | "private";
+    isOfficial?: boolean;
+    executesCode?: boolean;
+    capabilityTag?: string;
+    category?: string;
+    topic?: string;
+    officialFirst?: boolean;
+    highlightedOnly?: boolean;
+    excludedScanStatuses?: Array<"clean" | "suspicious" | "malicious" | "pending" | "not-run">;
+    sort?: "updated" | "downloads" | "recommended" | "installs";
+    viewerUserId?: string;
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  {
+    page: Array<{ name: string; featuredAt?: number }>;
+    isDone: boolean;
+    continueCursor: string;
+  }
+>(listPageForViewerInternal);
+const listPluginExportPageInternalHandler = getTestHandler<
+  {
+    startDate: number;
+    endDate: number;
+    cursor?: string;
+    numItems?: number;
+    family?: "code-plugin" | "bundle-plugin";
+  },
+  {
+    page: Array<{ name: string; family: "code-plugin" | "bundle-plugin" }>;
+    nextCursor: string | null;
+    hasMore: boolean;
+  }
+>(listPluginExportPageInternal);
+const listPluginValidationReportPageInternalHandler = getTestHandler<
+  { cursor?: string; numItems?: number },
+  {
+    items: Array<{
+      package: { id: string; name: string; displayName: string };
+      scan: { status: string; scannedAt: number | null };
+      findings: Array<{ severity: string; code: string; message: string }>;
+    }>;
+    nextCursor: string | null;
+    done: boolean;
+  }
+>(listPluginValidationReportPageInternal);
+const listVersionsHandler = getTestHandler<
+  {
+    name: string;
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  {
+    page: Array<{ version: string }>;
+    isDone: boolean;
+    continueCursor: string;
+  }
+>(listVersions);
+const listVersionsForViewerInternalHandler = getTestHandler<
+  {
+    name: string;
+    viewerUserId?: string;
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  {
+    page: Array<{ version: string; clawpackStorageId?: string }>;
+    isDone: boolean;
+    continueCursor: string;
+  }
+>(listVersionsForViewerInternal);
+const listVersionsForManagerHandler = getTestHandler<
+  {
+    name: string;
+    paginationOpts: { cursor: string | null; numItems: number };
+  },
+  {
+    page: Array<{ version: string; softDeletedAt?: number; ownerDeletedAt?: number }>;
+    isDone: boolean;
+    continueCursor: string;
+  }
+>(listVersionsForManager);
+const rawInsertReleaseInternalHandler = getTestHandler<{
+  actorUserId: string;
+  ownerUserId: string;
+  ownerPublisherId?: string;
+  publishActor?:
+    | { kind: "user"; userId: string }
+    | {
+        kind: "github-actions";
+        repository: string;
+        workflow: string;
+        runId: string;
+        runAttempt: string;
+        sha: string;
+      };
+  name: string;
+  displayName: string;
+  family: "skill" | "code-plugin" | "bundle-plugin" | "template" | "claw";
+  version: string;
+  publicationStatus?: "pending" | "published";
+  changelog: string;
+  icon?: string;
+  tags: string[];
+  summary: string;
+  categories?: string[];
+  topics?: string[];
+  files: Array<{
+    path: string;
+    size: number;
+    storageId: string;
+    sha256: string;
+    contentType?: string;
+  }>;
+  integritySha256: string;
+  sha256hash?: string;
+  sourceRepo?: string;
+  runtimeId?: string;
+  channel?: "official" | "community" | "private";
+  compatibility?: unknown;
+  capabilities?: unknown;
+  verification?: unknown;
+  staticScan?: unknown;
+  llmAnalysis?: unknown;
+  artifactKind?: "legacy-zip" | "npm-pack";
+  clawpackStorageId?: string;
+  clawpackSha256?: string;
+  clawpackSize?: number;
+  clawpackFormat?: "tgz";
+  npmIntegrity?: string;
+  npmShasum?: string;
+  npmTarballName?: string;
+  npmUnpackedSize?: number;
+  npmFileCount?: number;
+  allowExistingRelease?: boolean;
+  extractedPackageJson?: unknown;
+  extractedPluginManifest?: unknown;
+  normalizedBundleManifest?: unknown;
+  trustedPublishTokenId?: string;
+  trustedPublishInventoryDigest?: string;
+  source?: unknown;
+}>(insertReleaseInternal);
 const insertReleaseInternalHandler = (
-  insertReleaseInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      ownerUserId: string;
-      ownerPublisherId?: string;
-      publishActor?:
-        | { kind: "user"; userId: string }
-        | {
-            kind: "github-actions";
-            repository: string;
-            workflow: string;
-            runId: string;
-            runAttempt: string;
-            sha: string;
-          };
-      name: string;
-      displayName: string;
-      family: "skill" | "code-plugin" | "bundle-plugin";
-      version: string;
-      changelog: string;
-      tags: string[];
-      summary: string;
-      files: Array<{
-        path: string;
-        size: number;
-        storageId: string;
-        sha256: string;
-        contentType?: string;
-      }>;
-      integritySha256: string;
-      sourceRepo?: string;
-      runtimeId?: string;
-      channel?: "official" | "community" | "private";
-      compatibility?: unknown;
-      capabilities?: unknown;
-      verification?: unknown;
-      staticScan?: unknown;
-      artifactKind?: "legacy-zip" | "npm-pack";
-      clawpackStorageId?: string;
-      clawpackSha256?: string;
-      clawpackSize?: number;
-      clawpackFormat?: "tgz";
-      npmIntegrity?: string;
-      npmShasum?: string;
-      npmTarballName?: string;
-      npmUnpackedSize?: number;
-      npmFileCount?: number;
-      allowExistingRelease?: boolean;
-      extractedPackageJson?: unknown;
-      extractedPluginManifest?: unknown;
-      normalizedBundleManifest?: unknown;
-      source?: unknown;
-    },
-    unknown
-  >
-)._handler;
-const reservePackageNameInternalHandler = (
-  reservePackageNameInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      ownerUserId: string;
-      ownerPublisherId?: string;
-      name: string;
-      displayName?: string;
-      summary?: string;
-      family?: "skill" | "code-plugin" | "bundle-plugin";
-      reason?: string;
-    },
-    { ok: true; action: string; packageId: string; name: string }
-  >
-)._handler;
-const searchPublicHandler = (
-  searchPublic as unknown as WrappedHandler<
-    {
-      query: string;
-      limit?: number;
-      family?: "skill" | "code-plugin" | "bundle-plugin";
-      channel?: "official" | "community" | "private";
-      isOfficial?: boolean;
-      executesCode?: boolean;
-      capabilityTag?: string;
-      category?: string;
-    },
-    Array<{ package: { name: string } }>
-  >
-)._handler;
-const searchForViewerInternalHandler = (
-  searchForViewerInternal as unknown as WrappedHandler<
-    {
-      query: string;
-      limit?: number;
-      family?: "skill" | "code-plugin" | "bundle-plugin";
-      channel?: "official" | "community" | "private";
-      isOfficial?: boolean;
-      executesCode?: boolean;
-      capabilityTag?: string;
-      category?: string;
-      viewerUserId?: string;
-    },
-    Array<{ package: { name: string } }>
-  >
-)._handler;
-const publishPackageForUserInternalHandler = (
-  publishPackageForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      payload: unknown;
-    },
-    unknown
-  >
-)._handler;
-const publishPackageForTrustedPublisherInternalHandler = (
-  publishPackageForTrustedPublisherInternal as unknown as WrappedHandler<
-    {
-      publishTokenId: string;
-      payload: unknown;
-    },
-    unknown
-  >
-)._handler;
+  ctx: unknown,
+  args: Parameters<typeof rawInsertReleaseInternalHandler>[1],
+) => rawInsertReleaseInternalHandler(ctx, storedFixture(args));
+const findPackagePublishResultInternalHandler = getTestHandler<
+  {
+    name: string;
+    version: string;
+    integritySha256: string;
+    clawpackSha256?: string;
+    ownerUserId: string;
+    ownerPublisherId?: string;
+  },
+  { ok: true; packageId: string; releaseId: string } | null
+>(findPackagePublishResultInternal);
+const publishPendingReleaseInternalHandler = getTestHandler<{
+  releaseId: string;
+  trustedPublishTokenId?: string;
+  trustedPublishInventoryDigest?: string;
+  trustedPublishAuthorizationVersion?: 2;
+}>(publishPendingReleaseInternal);
+const cleanupReassignedPackageReleaseTagsInternalHandler = getTestHandler<{
+  packageId: string;
+  assignments: Array<{ releaseId: string; tags: string[] }>;
+  offset?: number;
+}>(cleanupReassignedPackageReleaseTagsInternal);
+const finalizePackagePublishAttemptInternalHandler = getTestHandler<{
+  attemptId: string;
+}>(finalizePackagePublishAttemptInternal);
+const reservePackageNameInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    ownerUserId: string;
+    ownerPublisherId?: string;
+    name: string;
+    displayName?: string;
+    summary?: string;
+    family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
+    reason?: string;
+  },
+  { ok: true; action: string; packageId: string; name: string }
+>(reservePackageNameInternal);
+const searchPublicHandler = getTestHandler<
+  {
+    query: string;
+    limit?: number;
+    family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
+    channel?: "official" | "community" | "private";
+    isOfficial?: boolean;
+    executesCode?: boolean;
+    capabilityTag?: string;
+    category?: string;
+    topic?: string;
+    highlightedOnly?: boolean;
+    createdAfter?: number;
+    excludedScanStatuses?: Array<"clean" | "suspicious" | "malicious" | "pending" | "not-run">;
+  },
+  Array<{ package: { name: string } }>
+>(searchPublic);
+const searchForViewerInternalHandler = getTestHandler<
+  {
+    query: string;
+    limit?: number;
+    family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
+    channel?: "official" | "community" | "private";
+    isOfficial?: boolean;
+    executesCode?: boolean;
+    capabilityTag?: string;
+    category?: string;
+    topic?: string;
+    createdAfter?: number;
+    excludedScanStatuses?: Array<"clean" | "suspicious" | "malicious" | "pending" | "not-run">;
+    viewerUserId?: string;
+  },
+  Array<{ package: { name: string } }>
+>(searchForViewerInternal);
+const publishPackageForUserInternalHandler = getTestHandler<{
+  actorUserId: string;
+  payload: unknown;
+  requestStorageIds?: string[];
+}>(publishPackageForUserInternal);
+const publishReleaseHandler = getTestHandler<{ payload: unknown }>(publishRelease);
+const publishPackageForTrustedPublisherInternalHandler = getTestHandler<{
+  publishTokenId: string;
+  payload: unknown;
+  requestStorageIds?: string[];
+}>(publishPackageForTrustedPublisherInternal);
+const generateChangelogPreviewHandler = getTestHandler<
+  {
+    name: string;
+    family: "code-plugin" | "bundle-plugin";
+    version: string;
+    readmeText: string;
+    filePaths?: string[];
+  },
+  { changelog: string }
+>(generateChangelogPreview);
+const assertCanGenerateChangelogPreviewInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+  },
+  { ok: true }
+>(assertCanGenerateChangelogPreviewInternal);
 
 const packageManifestFile = {
-  path: "openclaw.plugin.json",
+  path: ".claude-plugin/plugin.json",
   size: 32,
   storageId: "storage:manifest",
   sha256: "manifest",
   contentType: "application/json",
 };
 
-function makePackageManifestStorage() {
+function makeTrustedPackagePublisher() {
   return {
-    get: vi.fn(async (id: string) =>
-      id === "storage:manifest" ? new Blob([JSON.stringify({ id: "demo.plugin" })]) : null,
-    ),
+    _id: "packageTrustedPublishers:1",
+    packageId: "packages:demo",
+    provider: "github-actions",
+    repository: "example/example",
+    repositoryId: "1",
+    repositoryOwner: "example",
+    repositoryOwnerId: "2",
+    workflowFilename: "plugin-clawhub-release.yml",
+    environment: "clawhub-release",
   };
 }
 
-const reportPackageForUserInternalHandler = (
-  reportPackageForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      name: string;
-      version?: string;
-      reason: string;
+function makeTrustedPackagePublishToken(ref = "refs/heads/main") {
+  return {
+    _id: "packagePublishTokens:1",
+    packageId: "packages:demo",
+    provider: "github-actions",
+    repository: "example/example",
+    repositoryId: "1",
+    repositoryOwner: "example",
+    repositoryOwnerId: "2",
+    workflowFilename: "plugin-clawhub-release.yml",
+    environment: "clawhub-release",
+    version: "1.0.0",
+    sha: "abc123",
+    ref,
+    runId: "100",
+    runAttempt: "1",
+    expiresAt: Date.now() + 60_000,
+  };
+}
+
+function makeOpenClawV2PublishToken(inventoryDigest: string) {
+  return {
+    _id: "packagePublishTokens:v2",
+    packageId: "packages:demo",
+    version: "1.0.0",
+    provider: "github-actions",
+    repository: "openclaw/openclaw",
+    repositoryId: "1",
+    repositoryOwner: "openclaw",
+    repositoryOwnerId: "2",
+    workflowFilename: "plugin-clawhub-release.yml",
+    environment: "clawhub-release",
+    runId: "100",
+    runAttempt: "1",
+    sha: "c".repeat(40),
+    ref: "refs/tags/release-publish/tooling",
+    scope: "publish",
+    inventoryDigest,
+    authorizationVersion: 2,
+    authorizationRoute: "automated-awaited",
+    authorizationTransactionKey: "exact-transaction",
+    authorizationKey: "exact-transaction:publish",
+    authorizationArtifactId: "101",
+    authorizationArtifactDigest: `sha256:${"a".repeat(64)}`,
+    trustedToolingIdentityJson: '{"version":2}',
+    candidateRepository: "openclaw/openclaw",
+    candidateSha: "b".repeat(40),
+    parentRepository: "openclaw/openclaw",
+    parentWorkflow: ".github/workflows/openclaw-release-publish.yml",
+    parentRunId: "99",
+    parentRunAttempt: "1",
+    consumedAt: Date.now(),
+    expiresAt: Date.now() - 1,
+  };
+}
+
+function makeLegacyTemplateRetryPayload(artifactSha256: string) {
+  return {
+    name: "demo-claw",
+    displayName: "Demo Template",
+    family: "template",
+    version: "1.0.0",
+    changelog: "retry",
+    ownerHandle: "owner",
+    expectedArtifactSha256: artifactSha256,
+    files: [
+      { path: "package.json", size: 1, storageId: "storage:package", sha256: "package" },
+      {
+        path: "manifests/CLAW.md",
+        size: 1,
+        storageId: "storage:claw",
+        sha256: "template",
+      },
+      {
+        path: "profiles/openclaw.yml",
+        size: 1,
+        storageId: "storage:profile",
+        sha256: "profile",
+      },
+    ],
+    artifact: {
+      kind: "npm-pack",
+      storageId: "storage:archive",
+      sha256: artifactSha256,
+      size: 3,
+      format: "tgz",
+      npmIntegrity: "sha512-demo",
+      npmShasum: "b".repeat(40),
+      npmTarballName: "demo-claw-1.0.0.tgz",
+      npmUnpackedSize: 3,
+      npmFileCount: 3,
     },
-    {
-      ok: true;
-      reported: boolean;
-      alreadyReported: boolean;
-      packageId: string;
-      releaseId: string | null;
-      reportCount: number;
+  };
+}
+
+function makePackageManifestStorage() {
+  return {
+    get: vi.fn(async (id: string) =>
+      id === "storage:manifest" ? new Blob([JSON.stringify({ name: "demo-plugin" })]) : null,
+    ),
+    store: vi.fn(async () => "storage:legacy-zip"),
+  };
+}
+
+// Publish actions answer every action (the package inspector) with the supplied result.
+const STAGED_PACKAGE_ATTEMPT = { attemptId: "publishAttempts:package", status: "pending_checks" };
+
+function isPackagePublishAttemptArgs(args: unknown) {
+  return typeof args === "object" && args !== null && "packageReleaseId" in args;
+}
+
+function makePublishActorQuery(actor: { _id: string; handle?: string }, role: "user" | "admin") {
+  return vi
+    .fn()
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({
+      ...actor,
+      githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+    })
+    .mockResolvedValueOnce({
+      ...actor,
+      role,
+      githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+    });
+}
+
+function makePublishRunActionMock(
+  inspectorResult: () => unknown = makeCleanPackageInspectorResult,
+) {
+  return vi.fn(async () => inspectorResult());
+}
+
+function makeCleanPackageInspectorResult() {
+  return {
+    outcome: "clean",
+    summary: {
+      breakageCount: 0,
+      warningCount: 0,
+      deprecationWarningCount: 0,
+      issueCount: 0,
+    },
+    warnings: [],
+    breakages: [],
+  };
+}
+
+function makeModerationDigestQueryMock() {
+  return vi.fn((table: string) => {
+    if (table === "packageSearchDigest") {
+      return indexedUnique(() => ({
+        _id: "packageSearchDigest:demo",
+        packageId: "packages:demo",
+      }));
     }
-  >
-)._handler;
-const listPackageReportsInternalHandler = (
-  listPackageReportsInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      cursor?: string | null;
-      limit?: number;
-      status?: "open" | "confirmed" | "dismissed" | "all";
-    },
-    {
-      items: Array<{ reportId: string; name: string; status: string; reason?: string | null }>;
-      nextCursor: string | null;
-      done: boolean;
-    }
-  >
-)._handler;
-const triagePackageReportForUserInternalHandler = (
-  triagePackageReportForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      reportId: string;
-      status: "open" | "confirmed" | "dismissed";
-      note?: string;
-      finalAction?: "none" | "quarantine" | "revoke";
-    },
-    {
-      ok: true;
-      reportId: string;
-      packageId: string;
-      status: string;
-      reportCount: number;
-      actionTaken?: string;
-    }
-  >
-)._handler;
-const getPackageModerationStatusForUserInternalHandler = (
-  getPackageModerationStatusForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      name: string;
-    },
-    {
-      package: { name: string; reportCount: number };
-      latestRelease: { version: string; scanStatus: string; blockedFromDownload: boolean } | null;
-    }
-  >
-)._handler;
-const getManageContextHandler = (
-  getManageContext as unknown as WrappedHandler<
-    { name: string; candidateNames?: string[] },
-    { package: { name: string }; latestRelease: { version: string } } | null
-  >
-)._handler;
-const submitPackageAppealForUserInternalHandler = (
-  submitPackageAppealForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      name: string;
-      version: string;
-      message: string;
-    },
-    {
-      ok: true;
-      submitted: boolean;
-      alreadyOpen: boolean;
-      appealId: string;
-      packageId: string;
-      releaseId: string;
-      status: string;
-    }
-  >
-)._handler;
-const listPackageAppealsInternalHandler = (
-  listPackageAppealsInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      cursor?: string | null;
-      limit?: number;
-      status?: "open" | "accepted" | "rejected" | "all";
-    },
-    {
-      items: Array<{ appealId: string; name: string; status: string; message: string }>;
-      nextCursor: string | null;
-      done: boolean;
-    }
-  >
-)._handler;
-const resolvePackageAppealForUserInternalHandler = (
-  resolvePackageAppealForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      appealId: string;
-      status: "open" | "accepted" | "rejected";
-      note?: string;
-      finalAction?: "none" | "approve";
-    },
-    {
-      ok: true;
-      appealId: string;
-      packageId: string;
-      releaseId: string;
-      status: string;
-      actionTaken?: string;
-    }
-  >
-)._handler;
-const getPackageReleaseScanBackfillBatchInternalHandler = (
-  getPackageReleaseScanBackfillBatchInternal as unknown as WrappedHandler<
-    {
-      cursor?: number;
-      batchSize?: number;
-      prioritizeRecent?: boolean;
-    },
-    {
-      releases: Array<{
-        releaseId: string;
-        packageId: string;
-        needsVt: boolean;
-        needsLlm: boolean;
-        needsStatic: boolean;
-      }>;
-      nextCursor: number;
-      done: boolean;
-    }
-  >
-)._handler;
-const backfillLatestPackageScanStatusInternalHandler = (
-  backfillLatestPackageScanStatusInternal as unknown as WrappedHandler<
-    {
-      cursor?: string | null;
-      batchSize?: number;
-    },
-    {
-      patched: number;
-      isDone: boolean;
-      scanned: number;
-    }
-  >
-)._handler;
-const backfillPackageReleaseScansInternalHandler = (
-  backfillPackageReleaseScansInternal as unknown as WrappedHandler<
-    {
-      cursor?: number;
-      batchSize?: number;
-      scheduled?: number;
-    },
-    { scheduled: number; nextCursor: number; done: boolean }
-  >
-)._handler;
-const backfillPackageArtifactKindsInternalHandler = (
-  backfillPackageArtifactKindsInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      cursor?: string | null;
-      batchSize?: number;
-      dryRun?: boolean;
-    },
-    {
-      ok: true;
-      scanned: number;
-      updated: number;
-      nextCursor: string | null;
-      done: boolean;
-      dryRun: boolean;
-    }
-  >
-)._handler;
-const listOfficialPluginMigrationsInternalHandler = (
-  listOfficialPluginMigrationsInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      cursor?: string | null;
-      limit?: number;
-      phase?: "planned" | "blocked" | "ready-for-openclaw" | "all";
-    },
-    {
-      items: Array<{ bundledPluginId: string; packageName: string; phase: string }>;
-      nextCursor: string | null;
-      done: boolean;
-    }
-  >
-)._handler;
-const upsertOfficialPluginMigrationForUserInternalHandler = (
-  upsertOfficialPluginMigrationForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      bundledPluginId: string;
-      packageName: string;
-      owner?: string;
-      sourceRepo?: string;
-      sourcePath?: string;
-      sourceCommit?: string;
-      phase?: "planned" | "blocked" | "ready-for-openclaw";
-      blockers?: string[];
-      hostTargetsComplete?: boolean;
-      scanClean?: boolean;
-      moderationApproved?: boolean;
-      runtimeBundlesReady?: boolean;
-      notes?: string;
-    },
-    {
-      ok: true;
-      migration: { bundledPluginId: string; packageName: string; phase: string };
-    }
-  >
-)._handler;
-const listPackageModerationQueueInternalHandler = (
-  listPackageModerationQueueInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      cursor?: string | null;
-      limit?: number;
-      status?: "open" | "blocked" | "manual" | "all";
-    },
-    {
-      items: Array<{
-        packageId: string;
-        releaseId: string;
-        name: string;
-        version: string;
-        scanStatus: string;
-        moderationState?: string | null;
-        reasons: string[];
-      }>;
-      nextCursor: string | null;
-      done: boolean;
-    }
-  >
-)._handler;
-const updateReleaseStaticScanInternalHandler = (
-  updateReleaseStaticScanInternal as unknown as WrappedHandler<
-    {
-      releaseId: string;
-      staticScan: {
-        status: "clean" | "suspicious" | "malicious";
-        reasonCodes: string[];
-        findings: Array<{
-          code: string;
-          severity: string;
-          file: string;
-          line: number;
-          message: string;
-          evidence: string;
-        }>;
-        summary: string;
-        engineVersion: string;
-        checkedAt: number;
+    if (
+      table === "packageCapabilitySearchDigest" ||
+      table === "packageTopicSearchDigest" ||
+      table === "packagePluginCategorySearchDigest"
+    ) {
+      return {
+        withIndex: vi.fn(() => ({
+          collect: vi.fn().mockResolvedValue([]),
+        })),
       };
-    },
-    unknown
-  >
-)._handler;
-const softDeletePackageInternalHandler = (
-  softDeletePackageInternal as unknown as WrappedHandler<
-    { userId: string; name: string },
-    {
-      ok: true;
-      packageId: string;
-      releaseCount: number;
-      alreadyDeleted: boolean;
     }
-  >
-)._handler;
-const applyBanToOwnedPackagesBatchInternalHandler = (
-  applyBanToOwnedPackagesBatchInternal as unknown as WrappedHandler<
-    {
-      ownerUserId: string;
-      bannedAt: number;
-      deletedBy: string;
-      deletedByRole: "admin" | "moderator" | "user";
-      cursor?: string;
-      scope?: "ownerUserId" | "personalPublisher";
-    },
-    { deletedCount: number; revokedTokenCount: number; scheduled: boolean }
-  >
-)._handler;
-const revokePackagePublishTokensForPackageBatchInternalHandler = (
-  revokePackagePublishTokensForPackageBatchInternal as unknown as WrappedHandler<
-    { packageId: string; revokedAt: number },
-    { ok: true; revokedCount: number; scheduled: boolean }
-  >
-)._handler;
-const restoreOwnedPackagesForUnbanBatchInternalHandler = (
-  restoreOwnedPackagesForUnbanBatchInternal as unknown as WrappedHandler<
-    {
-      actorUserId?: string;
-      ownerUserId: string;
-      bannedAt: number;
-      cursor?: string;
-      scope?: "ownerUserId" | "personalPublisher";
-    },
-    { restoredCount: number; scheduled: boolean; stale?: true }
-  >
-)._handler;
-const applyAccountDeletionToOwnedPackagesBatchInternalHandler = (
-  applyAccountDeletionToOwnedPackagesBatchInternal as unknown as WrappedHandler<
-    {
-      ownerUserId: string;
-      deletedAt: number;
-      cursor?: string;
-      scope?: "ownerUserId" | "personalPublisher";
-    },
-    { deletedCount: number; revokedTokenCount: number; scheduled: boolean }
-  >
-)._handler;
-const restorePackageInternalHandler = (
-  restorePackageInternal as unknown as WrappedHandler<
-    { userId: string; name: string },
-    {
-      ok: true;
+    throw new Error(`Unexpected table ${table}`);
+  });
+}
+
+function makeEmptyPackageInspectorWarningsQuery() {
+  return {
+    withIndex: vi.fn(() => ({
+      take: vi.fn().mockResolvedValue([]),
+      collect: vi.fn().mockResolvedValue([]),
+      unique: vi.fn().mockResolvedValue(null),
+      order: vi.fn(() => ({
+        take: vi.fn().mockResolvedValue([]),
+        paginate: vi.fn().mockResolvedValue({ page: [], isDone: true, continueCursor: "" }),
+      })),
+    })),
+  };
+}
+
+const reportPackageForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+    version?: string;
+    reason: string;
+  },
+  {
+    ok: true;
+    reported: boolean;
+    alreadyReported: boolean;
+    packageId: string;
+    releaseId: string | null;
+    reportCount: number;
+  }
+>(reportPackageForUserInternal);
+const listPackageReportsInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    cursor?: string | null;
+    limit?: number;
+    status?: "open" | "confirmed" | "dismissed" | "all";
+  },
+  {
+    items: Array<{ reportId: string; name: string; status: string; reason?: string | null }>;
+    nextCursor: string | null;
+    done: boolean;
+  }
+>(listPackageReportsInternal);
+const triagePackageReportForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    reportId: string;
+    status: "open" | "confirmed" | "dismissed";
+    note?: string;
+    finalAction?: "none" | "quarantine" | "revoke";
+  },
+  {
+    ok: true;
+    reportId: string;
+    packageId: string;
+    status: string;
+    reportCount: number;
+    actionTaken?: string;
+  }
+>(triagePackageReportForUserInternal);
+const getPackageModerationStatusForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+  },
+  {
+    package: { name: string; reportCount: number };
+    latestRelease: { version: string; scanStatus: string; blockedFromDownload: boolean } | null;
+  }
+>(getPackageModerationStatusForUserInternal);
+const getManageContextHandler = getTestHandler<
+  { name: string; candidateNames?: string[] },
+  {
+    package: { _id: string; name: string; displayName: string };
+    latestRelease: { _id: string; version: string };
+  } | null
+>(getManageContext);
+const canDeleteVersionsHandler = getTestHandler<
+  { name: string; candidateNames?: string[] },
+  boolean
+>(canDeleteVersions);
+const listPackageInspectorWarningsForManagerHandler = getTestHandler<
+  { name: string; limit?: number },
+  Array<{
+    packageName: string;
+    version: string;
+    code: string;
+    issueClass?: string;
+    message: string;
+  }>
+>(listPackageInspectorWarningsForManager);
+const listPackageInspectorFindingsPublicHandler = getTestHandler<
+  { name: string; limit?: number },
+  Array<{
+    packageName: string;
+    version: string;
+    findingKind: "warning" | "error";
+    code: string;
+    issueClass?: string;
+    message: string;
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+    scanSource?: "publish" | "nightly";
+  }>
+>(listPackageInspectorFindingsPublic);
+const getPackageInspectorValidationSummaryPublicHandler = getTestHandler<
+  { name: string },
+  {
+    findingCount: number;
+    errorCount: number;
+    warningCount: number;
+    incompatibleAfterOpenClawVersion: string | null;
+  }
+>(getPackageInspectorValidationSummaryPublic);
+const insertPackageInspectorWarningsInternalHandler = getTestHandler<
+  {
+    packageId: string;
+    releaseId: string;
+    ownerUserId: string;
+    ownerPublisherId?: string;
+    packageName: string;
+    version: string;
+    scanSource?: "publish" | "nightly";
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+    notifyOwners?: boolean;
+    findings?: Array<{
+      id?: string;
+      code: string;
+      message: string;
+      level?: string;
+      issueClass?: string;
+      evidence?: string[];
+      fixture?: string;
+      authorRemediation?: TestPackageInspectorAuthorRemediation;
+    }>;
+    warnings?: Array<{
+      id?: string;
+      code: string;
+      message: string;
+      issueClass?: string;
+      evidence?: string[];
+      fixture?: string;
+      authorRemediation?: TestPackageInspectorAuthorRemediation;
+    }>;
+  },
+  { ok: true; inserted: number; shouldEmailOwner: boolean }
+>(insertPackageInspectorWarningsInternal);
+const ingestPackageInspectorScanResultsInternalHandler = getTestHandler<
+  {
+    packageId: string;
+    releaseId: string;
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+    notifyOwners?: boolean;
+    findings: Array<{
+      id?: string;
+      code: string;
+      message: string;
+      level?: string;
+      authorRemediation?: TestPackageInspectorAuthorRemediation;
+    }>;
+  },
+  { ok: true; inserted: number; shouldEmailOwner: boolean }
+>(ingestPackageInspectorScanResultsInternal);
+const claimPackageInspectorScanBatchInternalHandler = getTestHandler<
+  {
+    batchSize?: number;
+    leaseMs?: number;
+    cursor?: string | null;
+    runId?: string;
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+    notifyOwners?: boolean;
+  },
+  {
+    ok: true;
+    leased: boolean;
+    nextCursor: string | null;
+    items: Array<{
       packageId: string;
-      releaseCount: number;
-      alreadyRestored: boolean;
-    }
-  >
-)._handler;
-const transferPackageOwnerInternalHandler = (
-  transferPackageOwnerInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      name: string;
+      releaseId: string;
+      packageName: string;
+      version: string;
+      artifactKind: "legacy-zip" | "npm-pack";
+    }>;
+  }
+>(claimPackageInspectorScanBatchInternal);
+const acknowledgePackageInspectorScanBatchInternalHandler = getTestHandler<
+  {
+    runId: string;
+    cursor: string | null;
+    leaseMs?: number;
+  },
+  { ok: true; cursor: string | null; completed: boolean }
+>(acknowledgePackageInspectorScanBatchInternal);
+const previewPackageInspectorScanBatchInternalHandler = getTestHandler<
+  {
+    batchSize?: number;
+    cursor?: string | null;
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+    notifyOwners?: boolean;
+  },
+  {
+    ok: true;
+    leased: false;
+    nextCursor: string | null;
+    skippedUnchanged: number;
+    items: Array<{
+      packageId: string;
+      releaseId: string;
       ownerUserId: string;
       ownerPublisherId?: string;
-      channel?: "official" | "community" | "private";
-      reason?: string;
-    },
-    { ok: true; packageId: string; ownerPublisherId?: string; channel: string }
-  >
-)._handler;
-const transferPackageOwnerForUserInternalHandler = (
-  transferPackageOwnerForUserInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
+      packageName: string;
+      version: string;
+      artifactKind: "legacy-zip" | "npm-pack";
+    }>;
+  }
+>(previewPackageInspectorScanBatchInternal);
+const getPackageInspectorEmailContextInternalHandler = getTestHandler<
+  {
+    packageId: string;
+    releaseId: string;
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+  },
+  {
+    packageName: string;
+    version: string;
+    findings: Array<{
+      code: string;
+      authorRemediation?: TestPackageInspectorAuthorRemediation;
+    }>;
+  } | null
+>(getPackageInspectorEmailContextInternal);
+const markPackageInspectorFindingsEmailedInternalHandler = getTestHandler<
+  {
+    packageId: string;
+    releaseId: string;
+    ownerUserId: string;
+    ownerPublisherId?: string;
+    packageName: string;
+    version: string;
+    findingCount: number;
+    email: string;
+    inspectorVersion?: string;
+    targetOpenClawVersion?: string;
+  },
+  { ok: true; created: boolean }
+>(markPackageInspectorFindingsEmailedInternal);
+const submitPackageAppealForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+    version: string;
+    message: string;
+  },
+  {
+    ok: true;
+    submitted: boolean;
+    alreadyOpen: boolean;
+    appealId: string;
+    packageId: string;
+    releaseId: string;
+    status: string;
+  }
+>(submitPackageAppealForUserInternal);
+const listPackageAppealsInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    cursor?: string | null;
+    limit?: number;
+    status?: "open" | "accepted" | "rejected" | "all";
+  },
+  {
+    items: Array<{ appealId: string; name: string; status: string; message: string }>;
+    nextCursor: string | null;
+    done: boolean;
+  }
+>(listPackageAppealsInternal);
+const resolvePackageAppealForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    appealId: string;
+    status: "open" | "accepted" | "rejected";
+    note?: string;
+    finalAction?: "none" | "approve";
+  },
+  {
+    ok: true;
+    appealId: string;
+    packageId: string;
+    releaseId: string;
+    status: string;
+    actionTaken?: string;
+  }
+>(resolvePackageAppealForUserInternal);
+const getPackageReleaseScanBackfillBatchInternalHandler = getTestHandler<
+  {
+    cursor?: number;
+    batchSize?: number;
+    prioritizeRecent?: boolean;
+  },
+  {
+    releases: Array<{
+      releaseId: string;
+      packageId: string;
+    }>;
+    nextCursor: number;
+    done: boolean;
+  }
+>(getPackageReleaseScanBackfillBatchInternal);
+const backfillLatestPackageScanStatusInternalHandler = getTestHandler<
+  {
+    cursor?: string | null;
+    batchSize?: number;
+  },
+  {
+    patched: number;
+    isDone: boolean;
+    scanned: number;
+  }
+>(backfillLatestPackageScanStatusInternal);
+const backfillPackageReleaseScansInternalHandler = getTestHandler<
+  {
+    cursor?: number;
+    batchSize?: number;
+    scheduled?: number;
+  },
+  { scheduled: number; nextCursor: number; done: boolean }
+>(backfillPackageReleaseScansInternal);
+const normalizeOfficialPublisherPackagesInternalHandler = getTestHandler<
+  {
+    family?: "code-plugin" | "bundle-plugin";
+    cursor?: string | null;
+    batchSize?: number;
+    dryRun?: boolean;
+  },
+  {
+    family: "code-plugin" | "bundle-plugin";
+    cursor: string;
+    isDone: boolean;
+    scanned: number;
+    matched: number;
+    patched: number;
+    skippedPrivate: number;
+    dryRun: boolean;
+  }
+>(normalizeOfficialPublisherPackagesInternal);
+const listOfficialPluginMigrationsInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    cursor?: string | null;
+    limit?: number;
+    phase?: "planned" | "blocked" | "ready-for-openclaw" | "all";
+  },
+  {
+    items: Array<{ bundledPluginId: string; packageName: string; phase: string }>;
+    nextCursor: string | null;
+    done: boolean;
+  }
+>(listOfficialPluginMigrationsInternal);
+const upsertOfficialPluginMigrationForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    bundledPluginId: string;
+    packageName: string;
+    owner?: string;
+    sourceRepo?: string;
+    sourcePath?: string;
+    sourceCommit?: string;
+    phase?: "planned" | "blocked" | "ready-for-openclaw";
+    blockers?: string[];
+    hostTargetsComplete?: boolean;
+    scanClean?: boolean;
+    moderationApproved?: boolean;
+    runtimeBundlesReady?: boolean;
+    notes?: string;
+  },
+  {
+    ok: true;
+    migration: { bundledPluginId: string; packageName: string; phase: string };
+  }
+>(upsertOfficialPluginMigrationForUserInternal);
+const listPackageModerationQueueInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    cursor?: string | null;
+    limit?: number;
+    status?: "open" | "blocked" | "manual" | "all";
+  },
+  {
+    items: Array<{
+      packageId: string;
+      releaseId: string;
       name: string;
-      toOwner: string;
-      reason?: string;
-    },
-    { ok: true; packageId: string; ownerPublisherId?: string; channel: string }
-  >
-)._handler;
-const repairPackageIdentityInternalHandler = (
-  repairPackageIdentityInternal as unknown as WrappedHandler<
-    {
-      actorUserId: string;
-      name: string;
-      nextName?: string;
-      nextRuntimeId?: string;
-      reason: string;
-    },
-    { ok: true; packageId: string; name: string; runtimeId?: string }
-  >
-)._handler;
+      version: string;
+      scanStatus: string;
+      moderationState?: string | null;
+      reasons: string[];
+    }>;
+    nextCursor: string | null;
+    done: boolean;
+  }
+>(listPackageModerationQueueInternal);
+const updateReleaseLlmAnalysisInternalHandler = getTestHandler<{
+  releaseId: string;
+  llmAnalysis: {
+    status: string;
+    verdict?: string;
+    confidence?: string;
+    summary?: string;
+    guidance?: string;
+    findings?: string;
+    checkedAt: number;
+  };
+}>(updateReleaseLlmAnalysisInternal);
+const softDeletePackageInternalHandler = getTestHandler<
+  { userId: string; name: string },
+  {
+    ok: true;
+    packageId: string;
+    releaseCount: number;
+    alreadyDeleted: boolean;
+  }
+>(softDeletePackageInternal);
+const applyBanToOwnedPackagesBatchInternalHandler = getTestHandler<
+  {
+    ownerUserId: string;
+    bannedAt: number;
+    deletedBy: string;
+    deletedByRole: "admin" | "moderator" | "user";
+    cursor?: string;
+    scope?: "ownerUserId" | "personalPublisher";
+  },
+  { deletedCount: number; revokedTokenCount: number; scheduled: boolean }
+>(applyBanToOwnedPackagesBatchInternal);
+const revokePackagePublishTokensForPackageBatchInternalHandler = getTestHandler<
+  { packageId: string; revokedAt: number },
+  { ok: true; revokedCount: number; scheduled: boolean }
+>(revokePackagePublishTokensForPackageBatchInternal);
+const restoreOwnedPackagesForUnbanBatchInternalHandler = getTestHandler<
+  {
+    actorUserId?: string;
+    ownerUserId: string;
+    bannedAt: number;
+    cursor?: string;
+    scope?: "ownerUserId" | "personalPublisher";
+  },
+  { restoredCount: number; scheduled: boolean; stale?: true }
+>(restoreOwnedPackagesForUnbanBatchInternal);
+const applyAccountDeletionToOwnedPackagesBatchInternalHandler = getTestHandler<
+  {
+    ownerUserId: string;
+    deletedAt: number;
+    cursor?: string;
+    scope?: "ownerUserId" | "personalPublisher";
+  },
+  { deletedCount: number; revokedTokenCount: number; scheduled: boolean }
+>(applyAccountDeletionToOwnedPackagesBatchInternal);
+const restorePackageInternalHandler = getTestHandler<
+  { userId: string; name: string },
+  {
+    ok: true;
+    packageId: string;
+    releaseCount: number;
+    alreadyRestored: boolean;
+  }
+>(restorePackageInternal);
+const transferPackageOwnerInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+    ownerUserId: string;
+    ownerPublisherId?: string;
+    channel?: "official" | "community" | "private";
+    reason?: string;
+  },
+  { ok: true; packageId: string; ownerPublisherId?: string; channel: string }
+>(transferPackageOwnerInternal);
+const transferPackageOwnerForUserInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+    toOwner: string;
+    reason?: string;
+  },
+  { ok: true; packageId: string; ownerPublisherId?: string; channel: string }
+>(transferPackageOwnerForUserInternal);
+const repairPackageIdentityInternalHandler = getTestHandler<
+  {
+    actorUserId: string;
+    name: string;
+    nextName?: string;
+    nextRuntimeId?: string;
+    reason: string;
+  },
+  { ok: true; packageId: string; name: string; runtimeId?: string }
+>(repairPackageIdentityInternal);
+
+beforeEach(() => {
+  vi.mocked(verifyOpenClawPublishAuthorization).mockReset();
+});
 
 afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.mocked(getAuthUserId).mockReset();
   vi.mocked(getAuthUserId).mockResolvedValue(null);
 });
+
+// These builders represent persisted documents, not public wire DTOs. Logical
+// Template test inputs deliberately materialize the already-deployed physical keys.
+function storedFixture<T extends Record<string, unknown>>(input: T): T {
+  const result: Record<string, unknown> = { ...input };
+  if (result.family === "template") result.family = "claw";
+  for (const [wire, physical] of [
+    ["templateManifestSummary", "clawManifestSummary"],
+    ["templateProfilePolicyVersion", "clawProfilePolicyVersion"],
+  ]) {
+    if (Object.hasOwn(result, wire)) {
+      result[physical] = result[wire];
+      delete result[wire];
+    }
+  }
+  if (
+    result.pendingPublication &&
+    typeof result.pendingPublication === "object" &&
+    !Array.isArray(result.pendingPublication)
+  )
+    result.pendingPublication = storedFixture(result.pendingPublication as Record<string, unknown>);
+  return result as T;
+}
 
 function makeDigest(
   name: string,
@@ -691,7 +1180,7 @@ function makeDigest(
     executesCode: false,
     verificationTier: null,
     softDeletedAt: undefined,
-    ...overrides,
+    ...storedFixture(overrides),
   };
 }
 
@@ -717,8 +1206,140 @@ function makePackageDoc(overrides: Partial<Record<string, unknown>> = {}) {
     createdAt: 1,
     updatedAt: 1,
     softDeletedAt: undefined,
-    ...overrides,
+    ...storedFixture(overrides),
   };
+}
+
+const openClawPublisher = {
+  _id: "publishers:openclaw",
+  kind: "org",
+  handle: "openclaw",
+};
+const activeOpenClawPublisherDocs = { [openClawPublisher._id]: openClawPublisher };
+
+function makeOpenClawTemplatePackageDoc(overrides: Partial<Record<string, unknown>> = {}) {
+  return makePackageDoc({
+    name: "@openclaw/demo-claw",
+    normalizedName: "@openclaw/demo-claw",
+    family: "template",
+    ownerPublisherId: openClawPublisher._id,
+    ...overrides,
+  });
+}
+
+function makeCanDeleteVersionsCtx(options: {
+  viewerId: string;
+  viewerRole?: "user" | "admin" | "moderator";
+  ownerUserId: string;
+  ownerPublisherId?: string;
+  membershipRole?: "owner" | "admin" | "publisher";
+  packageLookupNames?: string[];
+  packageMatchName?: string | null;
+  packageOverrides?: Partial<Record<string, unknown>>;
+}) {
+  const pkg = makePackageDoc({
+    ownerUserId: options.ownerUserId,
+    ownerPublisherId: options.ownerPublisherId,
+    ...options.packageOverrides,
+  });
+  const publisher = options.ownerPublisherId
+    ? {
+        _id: options.ownerPublisherId,
+        kind: "org",
+        handle: "demo-org",
+        displayName: "Demo Org",
+      }
+    : null;
+
+  return {
+    db: {
+      get: vi.fn(async (id: string) => {
+        if (id === options.viewerId) {
+          return { _id: id, role: options.viewerRole ?? "user" };
+        }
+        if (id === options.ownerPublisherId) return publisher;
+        return null;
+      }),
+      query: vi.fn((table: string) => {
+        if (table === "users") {
+          return indexedUnique(() => null);
+        }
+        if (table === "packages") {
+          return {
+            withIndex: vi.fn(
+              (
+                _indexName: string,
+                builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
+              ) => {
+                let normalizedName = "";
+                const queryBuilder = {
+                  eq: (field: string, value: string) => {
+                    if (field === "normalizedName") normalizedName = value;
+                    return queryBuilder;
+                  },
+                };
+                builder?.(queryBuilder);
+                options.packageLookupNames?.push(normalizedName);
+                return {
+                  unique: vi
+                    .fn()
+                    .mockResolvedValue(
+                      options.packageMatchName === undefined ||
+                        normalizedName === options.packageMatchName
+                        ? pkg
+                        : null,
+                    ),
+                };
+              },
+            ),
+          };
+        }
+        if (table === "publisherMembers") {
+          return {
+            withIndex: vi.fn(
+              (
+                _indexName: string,
+                builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
+              ) => {
+                let publisherId = "";
+                let userId = "";
+                const queryBuilder = {
+                  eq: (field: string, value: string) => {
+                    if (field === "publisherId") publisherId = value;
+                    if (field === "userId") userId = value;
+                    return queryBuilder;
+                  },
+                };
+                builder?.(queryBuilder);
+                return {
+                  unique: vi.fn().mockResolvedValue(
+                    options.membershipRole &&
+                      publisherId === options.ownerPublisherId &&
+                      userId === options.viewerId
+                      ? {
+                          _id: "publisherMembers:viewer",
+                          publisherId,
+                          userId,
+                          role: options.membershipRole,
+                        }
+                      : null,
+                  ),
+                };
+              },
+            ),
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      }),
+    },
+  };
+}
+
+function readTestField(row: Record<string, unknown>, field: string): unknown {
+  return field.split(".").reduce<unknown>((current, key) => {
+    if (typeof current !== "object" || current === null || Array.isArray(current)) return undefined;
+    return (current as Record<string, unknown>)[key];
+  }, row);
 }
 
 function makeReleaseDoc(overrides: Partial<Record<string, unknown>> = {}) {
@@ -726,10 +1347,36 @@ function makeReleaseDoc(overrides: Partial<Record<string, unknown>> = {}) {
     _id: "packageReleases:demo-1",
     packageId: "packages:demo",
     version: "1.0.0",
+    files: [],
     createdAt: 1,
     softDeletedAt: undefined,
-    ...overrides,
+    createdBy: "users:owner",
+    publishActor: { kind: "user", userId: "users:owner" },
+    ...storedFixture(overrides),
   };
+}
+
+function makePackageInspectorEmailGet() {
+  return vi.fn(async (id: string) => {
+    if (id === "packages:demo") {
+      return makePackageDoc({
+        _id: "packages:demo",
+        name: "demo-plugin",
+        ownerUserId: "users:owner",
+      });
+    }
+    if (id === "packageReleases:demo-1") {
+      return makeReleaseDoc({
+        _id: "packageReleases:demo-1",
+        packageId: "packages:demo",
+        version: "1.0.0",
+      });
+    }
+    if (id === "users:owner") {
+      return { _id: "users:owner", handle: "owner", email: "owner@example.com" };
+    }
+    return null;
+  });
 }
 
 function makeDigestCtx(options: {
@@ -743,11 +1390,27 @@ function makeDigestCtx(options: {
     isDone: boolean;
     continueCursor: string;
   }>;
+  topicPages?: Array<{
+    page: Array<Record<string, unknown>>;
+    isDone: boolean;
+    continueCursor: string;
+  }>;
+  topicPagesByFamily?: Partial<
+    Record<
+      "skill" | "code-plugin" | "bundle-plugin",
+      Array<{
+        page: Array<Record<string, unknown>>;
+        isDone: boolean;
+        continueCursor: string;
+      }>
+    >
+  >;
   categoryPages?: Array<{
     page: Array<Record<string, unknown>>;
     isDone: boolean;
     continueCursor: string;
   }>;
+  categoryRows?: Array<Record<string, unknown>>;
   packagePages?: Array<{
     page: Array<Record<string, unknown>>;
     isDone: boolean;
@@ -755,8 +1418,11 @@ function makeDigestCtx(options: {
   }>;
   exactPackages?: Array<Record<string, unknown>>;
   exactDigests?: Array<Record<string, unknown>>;
+  officialDigests?: Array<Record<string, unknown>>;
+  officialPublisherIds?: string[];
   publisherDocs?: Record<string, Record<string, unknown>>;
   publisherMemberships?: Record<string, "owner" | "admin" | "publisher">;
+  highlightedBadges?: Array<Record<string, unknown>>;
 }) {
   const pageByTable = new Map<
     string,
@@ -770,7 +1436,26 @@ function makeDigestCtx(options: {
     >
   >();
   const rowsByTable = new Map<string, Array<Record<string, unknown>>>();
+  const familyPagesByTable = new Map<
+    string,
+    Map<
+      string,
+      Map<
+        string | null,
+        {
+          page: Array<Record<string, unknown>>;
+          isDone: boolean;
+          continueCursor: string;
+        }
+      >
+    >
+  >();
   const indexNames: string[] = [];
+  const indexFilters: Array<{
+    indexName: string;
+    filters: Array<{ field: string; value: unknown }>;
+  }> = [];
+  const searchIndexNames: string[] = [];
   const tableNames: string[] = [];
 
   const setPages = (
@@ -803,15 +1488,59 @@ function makeDigestCtx(options: {
 
   setPages("packageSearchDigest", options.pages ?? []);
   setPages("packageCapabilitySearchDigest", options.capabilityPages ?? []);
+  setPages("packageTopicSearchDigest", options.topicPages ?? []);
+  if (options.topicPagesByFamily) {
+    const pagesByFamily = new Map<
+      string,
+      Map<
+        string | null,
+        {
+          page: Array<Record<string, unknown>>;
+          isDone: boolean;
+          continueCursor: string;
+        }
+      >
+    >();
+    for (const [family, pages] of Object.entries(options.topicPagesByFamily)) {
+      const pagesByCursor = new Map<
+        string | null,
+        {
+          page: Array<Record<string, unknown>>;
+          isDone: boolean;
+          continueCursor: string;
+        }
+      >();
+      let cursor: string | null = null;
+      for (const page of pages ?? []) {
+        pagesByCursor.set(cursor, page);
+        cursor = page.continueCursor || null;
+      }
+      pagesByFamily.set(family, pagesByCursor);
+    }
+    familyPagesByTable.set("packageTopicSearchDigest", pagesByFamily);
+    rowsByTable.set("packageTopicSearchDigest", [
+      ...(rowsByTable.get("packageTopicSearchDigest") ?? []),
+      ...Object.values(options.topicPagesByFamily).flatMap((pages) =>
+        (pages ?? []).flatMap((page) => page.page),
+      ),
+    ]);
+  }
   setPages("packagePluginCategorySearchDigest", options.categoryPages ?? []);
+  if (options.categoryRows) {
+    rowsByTable.set("packagePluginCategorySearchDigest", options.categoryRows);
+  }
   setPages("packages", options.packagePages ?? []);
 
   const paginate = vi.fn();
   const take = vi.fn();
-  const paginateForTable = (table: string) =>
+  const paginateForTable = (table: string, family?: string) =>
     vi.fn(async (args: { cursor: string | null }) => {
       paginate(args);
       return (
+        familyPagesByTable
+          .get(table)
+          ?.get(family ?? "")
+          ?.get(args.cursor ?? null) ??
         pageByTable.get(table)?.get(args.cursor ?? null) ?? {
           page: [],
           isDone: true,
@@ -820,11 +1549,12 @@ function makeDigestCtx(options: {
       );
     });
   const paginateByTable = new Map<string, ReturnType<typeof vi.fn>>();
-  const getPaginate = (table: string) => {
-    const existing = paginateByTable.get(table);
+  const getPaginate = (table: string, family?: string) => {
+    const key = `${table}:${family ?? ""}`;
+    const existing = paginateByTable.get(key);
     if (existing) return existing;
-    const next = paginateForTable(table);
-    paginateByTable.set(table, next);
+    const next = paginateForTable(table, family);
+    paginateByTable.set(key, next);
     return next;
   };
   const takeForTable = (table: string) =>
@@ -840,11 +1570,42 @@ function makeDigestCtx(options: {
     takeByTable.set(table, next);
     return next;
   };
+  const searchTake = vi.fn();
+  const stringifySearchValue = (value: unknown) =>
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+      ? String(value)
+      : "";
+  const makeSearchQuery = (table: string, searchField: string, query: string) => ({
+    take: vi.fn(async (limit: number) => {
+      searchTake(limit);
+      const queryTokens: string[] = query.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+      if (queryTokens.length === 0) return [];
+      return [...(options.exactDigests ?? []), ...(rowsByTable.get(table) ?? [])]
+        .filter((row, index, rows) => {
+          const rowId = stringifySearchValue(row._id ?? row.packageId) || String(index);
+          return (
+            rows.findIndex(
+              (candidate) => stringifySearchValue(candidate._id ?? candidate.packageId) === rowId,
+            ) === index
+          );
+        })
+        .filter((row) => {
+          const text = stringifySearchValue(readTestField(row, searchField)).toLowerCase();
+          const textTokens: string[] = text.match(/[a-z0-9]+/g) ?? [];
+          return queryTokens.some((queryToken) => textTokens.includes(queryToken));
+        })
+        .slice(0, limit);
+    }),
+  });
 
   const withIndex = vi.fn((table: string, indexName: string) => {
     indexNames.push(indexName);
     let ordered = false;
     return {
+      first: vi.fn(async () => null),
       order: vi.fn(() => {
         if (ordered) throw new Error("query builder reused after iteration");
         ordered = true;
@@ -858,9 +1619,12 @@ function makeDigestCtx(options: {
 
   return {
     indexNames,
+    indexFilters,
+    searchIndexNames,
     tableNames,
     paginate,
     take,
+    searchTake,
     ctx: {
       db: {
         get: vi.fn(async (id: string) => {
@@ -871,13 +1635,26 @@ function makeDigestCtx(options: {
           return null;
         }),
         query: vi.fn((table: string) => {
+          if (table === "featuredSelections") return indexedUnique(() => null);
+          if (table === "packageBadges") {
+            return {
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({
+                  take: vi.fn().mockResolvedValue(options.highlightedBadges ?? []),
+                  async *[Symbol.asyncIterator]() {
+                    yield* options.highlightedBadges ?? [];
+                  },
+                })),
+              })),
+            };
+          }
           if (table === "packages") {
             return {
               withIndex: vi.fn(
                 (
                   indexName: string,
                   builder?: (q: {
-                    eq: (field: string, value: string) => unknown;
+                    eq: (field: string, value: unknown) => unknown;
                     gte: (field: string, value: string) => unknown;
                     lt: (field: string, value: string) => unknown;
                   }) => unknown,
@@ -885,23 +1662,58 @@ function makeDigestCtx(options: {
                   let matchedValue = "";
                   let lowerBound = "";
                   let upperBound = "";
+                  const filters: Array<{ field: string; value: unknown }> = [];
+                  const rangeFilters: Array<{ field: string; value: number }> = [];
                   const queryBuilder = {
-                    eq: (_field: string, value: string) => {
-                      matchedValue = value;
+                    eq: (field: string, value: unknown) => {
+                      filters.push({ field, value });
+                      matchedValue = typeof value === "string" ? value : "";
                       return queryBuilder;
                     },
                     gte: (_field: string, value: string) => {
                       lowerBound = value;
                       return queryBuilder;
                     },
-                    lt: (_field: string, value: string) => {
-                      upperBound = value;
+                    lt: (field: string, value: string | number) => {
+                      upperBound = typeof value === "string" ? value : "";
+                      if (typeof value === "number") {
+                        rangeFilters.push({ field, value });
+                      }
                       return queryBuilder;
                     },
                   };
                   builder?.(queryBuilder);
-                  if (indexName === "by_active_downloads") {
-                    return withIndex(table, indexName);
+                  if (
+                    indexName === "by_active_downloads" ||
+                    indexName === "by_active_family_downloads" ||
+                    indexName === "by_active_family_official_downloads" ||
+                    indexName === "by_active_installs" ||
+                    indexName === "by_active_family_installs" ||
+                    indexName === "by_active_family_official_installs" ||
+                    indexName === "by_active_recommended_rank" ||
+                    indexName === "by_active_family_recommended_rank" ||
+                    indexName === "by_active_recommended_score" ||
+                    indexName === "by_active_family_recommended_score" ||
+                    indexName === "by_active_recommended_score_version" ||
+                    indexName === "by_active_family_recommended_score_version"
+                  ) {
+                    indexFilters.push({ indexName, filters });
+                    const indexedQuery = withIndex(table, indexName);
+                    return {
+                      ...indexedQuery,
+                      first: vi.fn().mockResolvedValue(
+                        (rowsByTable.get(table) ?? []).find(
+                          (row) =>
+                            filters.every(
+                              ({ field, value }) => readTestField(row, field) === value,
+                            ) &&
+                            rangeFilters.every(({ field, value }) => {
+                              const current = readTestField(row, field);
+                              return typeof current === "number" && current < value;
+                            }),
+                        ) ?? null,
+                      ),
+                    };
                   }
                   if (indexName !== "by_name" && indexName !== "by_runtime_id") {
                     throw new Error(`Unexpected packages index ${indexName}`);
@@ -987,7 +1799,8 @@ function makeDigestCtx(options: {
                 }
                 if (
                   indexName === "by_active_normalized_name" ||
-                  indexName === "by_active_runtime_id"
+                  indexName === "by_active_runtime_id" ||
+                  indexName === "by_active_owner_handle"
                 ) {
                   let lowerBound = "";
                   let upperBound = "";
@@ -1007,29 +1820,580 @@ function makeDigestCtx(options: {
                     indexName === "by_active_normalized_name"
                       ? String(digest.normalizedName) >= lowerBound &&
                         String(digest.normalizedName) < upperBound
-                      : String(digest.runtimeId) >= lowerBound &&
-                        String(digest.runtimeId) < upperBound,
+                      : indexName === "by_active_runtime_id"
+                        ? String(digest.runtimeId) >= lowerBound &&
+                          String(digest.runtimeId) < upperBound
+                        : String(digest.ownerHandle) >= lowerBound &&
+                          String(digest.ownerHandle) < upperBound,
                   );
                   return {
                     take: vi.fn().mockResolvedValue(matches),
                   };
                 }
+                if (options.officialDigests !== undefined && indexName.includes("_official_")) {
+                  let family = "";
+                  const queryBuilder = {
+                    eq: (field: string, value: string | undefined) => {
+                      if (field === "family") family = value ?? "";
+                      return queryBuilder;
+                    },
+                    gte: () => queryBuilder,
+                    lt: () => queryBuilder,
+                  };
+                  builder?.(queryBuilder);
+                  const matches = (options.officialDigests ?? []).filter(
+                    (digest) => !family || digest.family === family,
+                  );
+                  return {
+                    take: vi.fn(async (limit: number) => matches.slice(0, limit)),
+                    order: vi.fn(() => ({
+                      paginate: getPaginate(table),
+                      take: vi.fn(async (limit: number) => matches.slice(0, limit)),
+                    })),
+                  };
+                }
+                if (indexName.includes("_family_")) {
+                  indexNames.push(indexName);
+                  let family = "";
+                  let lowerField = "";
+                  let lowerBound = "";
+                  let upperBound = "";
+                  const queryBuilder = {
+                    eq: (field: string, value: string | undefined) => {
+                      if (field === "family") family = value ?? "";
+                      return queryBuilder;
+                    },
+                    gte: (field: string, value: string) => {
+                      lowerField = field;
+                      lowerBound = value;
+                      return queryBuilder;
+                    },
+                    lt: (_field: string, value: string) => {
+                      upperBound = value;
+                      return queryBuilder;
+                    },
+                  };
+                  builder?.(queryBuilder);
+                  const takeFamilyRows = async (limit: number) => {
+                    take(limit);
+                    return (rowsByTable.get(table) ?? [])
+                      .filter((row) => row.family === family)
+                      .filter((row) => {
+                        if (!lowerField) return true;
+                        const value = readTestField(row, lowerField);
+                        return (
+                          typeof value === "string" &&
+                          value >= lowerBound &&
+                          (!upperBound || value < upperBound)
+                        );
+                      })
+                      .slice(0, limit);
+                  };
+                  return {
+                    take: vi.fn(takeFamilyRows),
+                    order: vi.fn(() => ({
+                      paginate: getPaginate(table),
+                      take: vi.fn(takeFamilyRows),
+                    })),
+                  };
+                }
                 return withIndex(table, indexName);
+              },
+              withSearchIndex: (
+                indexName: string,
+                builder?: (q: {
+                  search: (
+                    field: string,
+                    query: string,
+                  ) => {
+                    eq: (field: string, value: string | undefined) => unknown;
+                  };
+                }) => unknown,
+              ) => {
+                searchIndexNames.push(indexName);
+                let searchField = "";
+                let query = "";
+                const queryBuilder = {
+                  eq: () => queryBuilder,
+                  search: (field: string, value: string) => {
+                    searchField = field;
+                    query = value;
+                    return queryBuilder;
+                  },
+                };
+                builder?.(queryBuilder);
+                return makeSearchQuery(table, searchField, query);
+              },
+            };
+          }
+          if (table === "officialPublishers") {
+            return {
+              withIndex: (
+                _indexName: string,
+                builder?: (q: { eq: (field: string, value: string) => unknown }) => unknown,
+              ) => {
+                let publisherId = "";
+                const queryBuilder = {
+                  eq: (_field: string, value: string) => {
+                    publisherId = value;
+                    return queryBuilder;
+                  },
+                };
+                builder?.(queryBuilder);
+                return {
+                  unique: async () =>
+                    (options.officialPublisherIds ?? [openClawPublisher._id]).includes(publisherId)
+                      ? { publisherId }
+                      : null,
+                };
               },
             };
           }
           if (
             table !== "packageCapabilitySearchDigest" &&
+            table !== "packageTopicSearchDigest" &&
             table !== "packagePluginCategorySearchDigest"
           ) {
             throw new Error(`Unexpected table ${table}`);
           }
           tableNames.push(table);
           return {
-            withIndex: (indexName: string) => withIndex(table, indexName),
+            withIndex: (
+              indexName: string,
+              builder?: (q: {
+                eq: (field: string, value: unknown) => unknown;
+                gte: (field: string, value: string) => unknown;
+                lt: (field: string, value: string) => unknown;
+              }) => unknown,
+            ) => {
+              if (indexName.includes("_official_")) {
+                indexNames.push(indexName);
+                const filters: Array<{ field: string; value: unknown }> = [];
+                const queryBuilder = {
+                  eq: (field: string, value: unknown) => {
+                    filters.push({ field, value });
+                    return queryBuilder;
+                  },
+                  gte: () => queryBuilder,
+                  lt: () => queryBuilder,
+                };
+                builder?.(queryBuilder);
+                const takeRows = async (limit: number) => {
+                  take(limit);
+                  return (rowsByTable.get(table) ?? [])
+                    .filter((row) =>
+                      filters.every(({ field, value }) => readTestField(row, field) === value),
+                    )
+                    .slice(0, limit);
+                };
+                return {
+                  order: vi.fn(() => ({
+                    paginate: getPaginate(table),
+                    take: vi.fn(takeRows),
+                  })),
+                };
+              }
+              if (indexName.includes("_family_")) {
+                indexNames.push(indexName);
+                let family = "";
+                let exactTopic = "";
+                let exactCategory = "";
+                let lowerTopic = "";
+                let upperTopic = "";
+                const queryBuilder = {
+                  eq: (field: string, value: unknown) => {
+                    if (field === "family" && typeof value === "string") family = value;
+                    if (field === "topic" && typeof value === "string") exactTopic = value;
+                    if (field === "pluginCategory" && typeof value === "string") {
+                      exactCategory = value;
+                    }
+                    return queryBuilder;
+                  },
+                  gte: (field: string, value: string) => {
+                    if (field === "topic") lowerTopic = value;
+                    return queryBuilder;
+                  },
+                  lt: (field: string, value: string) => {
+                    if (field === "topic") upperTopic = value;
+                    return queryBuilder;
+                  },
+                };
+                builder?.(queryBuilder);
+                const takeFamilyRows = async (limit: number) => {
+                  take(limit);
+                  return (rowsByTable.get(table) ?? [])
+                    .filter((row) => row.family === family)
+                    .filter((row) => !exactTopic || row.topic === exactTopic)
+                    .filter((row) => !exactCategory || row.pluginCategory === exactCategory)
+                    .filter((row) => {
+                      if (!lowerTopic && !upperTopic) return true;
+                      const topic = typeof row.topic === "string" ? row.topic : "";
+                      return topic >= lowerTopic && topic < upperTopic;
+                    })
+                    .slice(0, limit);
+                };
+                return {
+                  order: vi.fn(() => ({
+                    paginate: getPaginate(table, family),
+                    take: vi.fn(takeFamilyRows),
+                  })),
+                };
+              }
+              if (table !== "packageTopicSearchDigest" || indexName !== "by_active_topic_updated") {
+                return withIndex(table, indexName);
+              }
+              let exactTopic = "";
+              let lowerBound = "";
+              let upperBound = "";
+              const queryBuilder = {
+                eq: (field: string, value: unknown) => {
+                  if (field === "topic" && typeof value === "string") exactTopic = value;
+                  return queryBuilder;
+                },
+                gte: (field: string, value: string) => {
+                  if (field === "topic") lowerBound = value;
+                  return queryBuilder;
+                },
+                lt: (field: string, value: string) => {
+                  if (field === "topic") upperBound = value;
+                  return queryBuilder;
+                },
+              };
+              builder?.(queryBuilder);
+              const baseQuery = withIndex(table, indexName);
+              return {
+                ...baseQuery,
+                order: () => {
+                  const ordered = baseQuery.order();
+                  return {
+                    ...ordered,
+                    take: async (limit: number) => {
+                      take(limit);
+                      const rows = rowsByTable.get(table) ?? [];
+                      return rows
+                        .filter((row) => {
+                          const rowTopic = typeof row.topic === "string" ? row.topic : "";
+                          if (exactTopic) return rowTopic === exactTopic;
+                          return rowTopic >= lowerBound && rowTopic < upperBound;
+                        })
+                        .slice(0, limit);
+                    },
+                  };
+                },
+              };
+            },
           };
         }),
       },
+    },
+  };
+}
+
+function makePluginExportDigest(
+  name: string,
+  family: "code-plugin" | "bundle-plugin",
+  updatedAt: number,
+) {
+  return makeDigest(name, {
+    _id: `packageSearchDigest:${name}`,
+    packageId: `packages:${name}`,
+    family,
+    scanStatus: "clean",
+    updatedAt,
+    _creationTime: updatedAt,
+  });
+}
+
+function readIndexField(row: Record<string, unknown>, field: string) {
+  return field.split(".").reduce<unknown>((value, segment) => {
+    if (!value || typeof value !== "object") return undefined;
+    return (value as Record<string, unknown>)[segment];
+  }, row);
+}
+
+function makePluginExportIndexKey(row: Record<string, unknown>, field = "updatedAt") {
+  return [row.softDeletedAt, row.family, row[field], row._creationTime, row._id] as unknown[];
+}
+
+function makePluginExportCtx(
+  digests: Array<Record<string, unknown>>,
+  options?: { recommendationScoresMissing?: () => boolean },
+) {
+  const packagesById = new Map(
+    digests.map((digest) => [
+      String(digest.packageId),
+      makePackageDoc({
+        _id: digest.packageId,
+        name: digest.name,
+        normalizedName: digest.normalizedName,
+        displayName: digest.displayName,
+        family: digest.family,
+        ownerUserId: digest.ownerUserId,
+        ownerPublisherId: digest.ownerPublisherId,
+        latestReleaseId: `packageReleases:${String(digest.name)}-1`,
+        latestVersionSummary: { version: digest.latestVersion },
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+        scanStatus: "clean",
+        createdAt: digest.createdAt,
+        updatedAt: digest.updatedAt,
+      }),
+    ]),
+  );
+
+  return {
+    db: {
+      get: vi.fn(async (id: string) => packagesById.get(id) ?? null),
+      query: vi.fn((table: string) => {
+        if (table === "packages") {
+          return {
+            withIndex: vi.fn(() => ({
+              first: vi.fn(async () =>
+                options?.recommendationScoresMissing?.() ? { _id: "packages:missing-score" } : null,
+              ),
+            })),
+          };
+        }
+        if (table !== "packageSearchDigest") throw new Error(`Unexpected table ${table}`);
+        return {
+          withIndex: vi.fn(
+            (
+              indexName: string,
+              builder?: (q: {
+                eq: (field: string, value: unknown) => unknown;
+                gt: (field: string, value: unknown) => unknown;
+                gte: (field: string, value: unknown) => unknown;
+                lt: (field: string, value: unknown) => unknown;
+                lte: (field: string, value: unknown) => unknown;
+              }) => unknown,
+            ) => {
+              if (
+                indexName !== "by_active_family_updated" &&
+                indexName !== "by_active_family_created"
+              ) {
+                throw new Error(`Unexpected packageSearchDigest index ${indexName}`);
+              }
+              const filters: Array<{
+                op: "eq" | "gt" | "gte" | "lt" | "lte";
+                field: string;
+                value: unknown;
+              }> = [];
+              const queryBuilder = {
+                eq: (field: string, value: unknown) => {
+                  filters.push({ op: "eq", field, value });
+                  return queryBuilder;
+                },
+                gt: (field: string, value: unknown) => {
+                  filters.push({ op: "gt", field, value });
+                  return queryBuilder;
+                },
+                gte: (field: string, value: unknown) => {
+                  filters.push({ op: "gte", field, value });
+                  return queryBuilder;
+                },
+                lt: (field: string, value: unknown) => {
+                  filters.push({ op: "lt", field, value });
+                  return queryBuilder;
+                },
+                lte: (field: string, value: unknown) => {
+                  filters.push({ op: "lte", field, value });
+                  return queryBuilder;
+                },
+              };
+              builder?.(queryBuilder);
+              return {
+                order: vi.fn((order: "asc" | "desc") => {
+                  const matches = digests
+                    .filter((row) =>
+                      filters.every(({ op, field, value }) => {
+                        const current = readIndexField(row, field);
+                        if (op === "eq") return current === value;
+                        if (op === "gt") return (current as number) > (value as number);
+                        if (op === "gte") return (current as number) >= (value as number);
+                        if (op === "lt") return (current as number) < (value as number);
+                        return (current as number) <= (value as number);
+                      }),
+                    )
+                    .sort((a, b) => {
+                      const sortField =
+                        indexName === "by_active_family_created" ? "createdAt" : "updatedAt";
+                      const metricDiff = Number(a[sortField]) - Number(b[sortField]);
+                      if (metricDiff !== 0) return order === "desc" ? -metricDiff : metricDiff;
+                      const idDiff = String(a._id).localeCompare(String(b._id));
+                      return order === "desc" ? -idDiff : idDiff;
+                    });
+                  return {
+                    async *[Symbol.asyncIterator]() {
+                      for (const row of matches) {
+                        yield row;
+                      }
+                    },
+                    async *iterWithKeys() {
+                      for (const row of matches) {
+                        yield [
+                          row,
+                          makePluginExportIndexKey(
+                            row,
+                            indexName === "by_active_family_created" ? "createdAt" : "updatedAt",
+                          ),
+                        ];
+                      }
+                    },
+                  };
+                }),
+              };
+            },
+          ),
+        };
+      }),
+    },
+  };
+}
+
+function makePluginValidationReportCtx(
+  digests: Array<Record<string, unknown>>,
+  options: {
+    statesByRelease?: Record<string, Array<Record<string, unknown>>>;
+    findingsByRelease?: Record<string, Array<Record<string, unknown>>>;
+    onScanStateRead?: () => void;
+  } = {},
+) {
+  const base = makePluginExportCtx(digests);
+  const releasesById = new Map(
+    digests.map((digest) => {
+      const name = String(digest.name);
+      const packageId = String(digest.packageId);
+      return [
+        `packageReleases:${name}-1`,
+        {
+          _id: `packageReleases:${name}-1`,
+          packageId,
+          version: typeof digest.latestVersion === "string" ? digest.latestVersion : "1.0.0",
+          createdAt: Number(digest.createdAt),
+        },
+      ];
+    }),
+  );
+  return {
+    db: {
+      get: vi.fn(async (id: string) => (await base.db.get(id)) ?? releasesById.get(id) ?? null),
+      query: vi.fn((table: string) => {
+        if (table === "packageSearchDigest" || table === "packages") {
+          return base.db.query(table);
+        }
+        if (table === "packageInspectorScanStates") {
+          let releaseId = "";
+          return {
+            withIndex: vi.fn(
+              (
+                _indexName: string,
+                builder: (q: { eq: (field: string, value: unknown) => unknown }) => unknown,
+              ) => {
+                const filters: Array<{ op: string; field: string; value: unknown }> = [];
+                const remember = (op: string) => (field: string, value: unknown) => {
+                  filters.push({ op, field, value });
+                  return queryBuilder;
+                };
+                const queryBuilder = {
+                  eq: remember("eq"),
+                  lt: remember("lt"),
+                  lte: remember("lte"),
+                  gt: remember("gt"),
+                  gte: remember("gte"),
+                };
+                builder(queryBuilder);
+                const releaseFilter = filters.find(
+                  (filter) => filter.op === "eq" && filter.field === "releaseId",
+                );
+                if (releaseFilter) releaseId = String(releaseFilter.value);
+                return {
+                  order: vi.fn(() => {
+                    const ordered = () => {
+                      const rows: Array<Record<string, unknown>> = [
+                        ...(options.statesByRelease?.[releaseId] ?? []),
+                      ].map((row, index) => ({
+                        ...row,
+                        _id:
+                          typeof row._id === "string"
+                            ? row._id
+                            : `packageInspectorScanStates:${releaseId}:${index}`,
+                        _creationTime:
+                          typeof row._creationTime === "number" ? row._creationTime : index,
+                      }));
+                      const compareValues = (left: unknown, right: unknown) => {
+                        if (typeof left === "number" && typeof right === "number")
+                          return left - right;
+                        if (typeof left === "string" && typeof right === "string") {
+                          if (left < right) return -1;
+                          if (left > right) return 1;
+                          return 0;
+                        }
+                        return null;
+                      };
+                      const bounded = rows.filter((row) =>
+                        filters.every((filter) => {
+                          if (filter.op === "eq" && filter.field === "releaseId") return true;
+                          const left = row[filter.field];
+                          const right = filter.value;
+                          if (filter.op === "eq") return left === right;
+                          const order = compareValues(left, right);
+                          if (order === null) return false;
+                          if (filter.op === "lt") return order < 0;
+                          if (filter.op === "lte") return order <= 0;
+                          if (filter.op === "gt") return order > 0;
+                          if (filter.op === "gte") return order >= 0;
+                          return false;
+                        }),
+                      );
+                      return bounded.sort((a, b) => Number(b.completedAt) - Number(a.completedAt));
+                    };
+                    const rows = ordered();
+                    return {
+                      [Symbol.asyncIterator]: async function* scanStates() {
+                        for (const row of rows) {
+                          options.onScanStateRead?.();
+                          yield row;
+                        }
+                      },
+                      first: vi.fn(async () => rows[0] ?? null),
+                      take: vi.fn(async (limit: number) => rows.slice(0, limit)),
+                      paginate: vi.fn(async ({ numItems }: { numItems: number }) => ({
+                        page: rows.slice(0, numItems),
+                        isDone: rows.length <= numItems,
+                        continueCursor: "",
+                      })),
+                    };
+                  }),
+                };
+              },
+            ),
+          };
+        }
+        if (table === "packageInspectorWarnings") {
+          let releaseId = "";
+          return {
+            withIndex: vi.fn(
+              (
+                _indexName: string,
+                builder: (q: { eq: (field: string, value: unknown) => unknown }) => unknown,
+              ) => {
+                const queryBuilder = {
+                  eq: (field: string, value: unknown) => {
+                    if (field === "releaseId") releaseId = String(value);
+                    return queryBuilder;
+                  },
+                };
+                builder(queryBuilder);
+                return {
+                  order: vi.fn(() => ({
+                    collect: vi.fn(async () => options.findingsByRelease?.[releaseId] ?? []),
+                  })),
+                };
+              },
+            ),
+          };
+        }
+        throw new Error(`Unexpected table ${table}`);
+      }),
     },
   };
 }
@@ -1040,9 +2404,32 @@ function makeInsertReleaseCtx(
   recordsById: Record<string, Record<string, unknown>> = {},
   runtimePackages: Array<Record<string, unknown>> = [],
   finalPublisherMembershipRole?: "owner" | "admin" | "publisher" | null,
+  packageReleaseReadLimitBytes?: number,
+  officialPublisherIds: readonly string[] = [openClawPublisher._id],
 ) {
-  const patch = vi.fn();
   let insertedPackage: Record<string, unknown> | null = null;
+  const patch = vi.fn(async (id: string, value: Record<string, unknown>) => {
+    const target =
+      recordsById[id] ??
+      priorReleases.find((release) => release._id === id) ??
+      (existing?._id === id ? existing : null) ??
+      (insertedPackage?._id === id ? insertedPackage : null);
+    if (target) Object.assign(target, value);
+  });
+  const scheduler = {
+    runAfter: vi.fn(),
+  };
+  let packageReleaseBytesRead = 0;
+  const readPackageRelease = (record: Record<string, unknown> | null) => {
+    if (!record || packageReleaseReadLimitBytes === undefined) return record;
+    packageReleaseBytesRead += JSON.stringify(record).length;
+    if (packageReleaseBytesRead > packageReleaseReadLimitBytes) {
+      throw new Error(
+        `Too many bytes read in a single function execution (limit: ${packageReleaseReadLimitBytes} bytes).`,
+      );
+    }
+    return record;
+  };
   const insert = vi.fn(async (table: string, doc: Record<string, unknown>) => {
     if (table === "packages") {
       insertedPackage = makePackageDoc({
@@ -1061,11 +2448,23 @@ function makeInsertReleaseCtx(
   return {
     patch,
     insert,
+    scheduler,
+    resetPackageReleaseReadBudget: () => {
+      packageReleaseBytesRead = 0;
+    },
     db: {
       get: vi.fn(async (id: string) => {
-        if (id in recordsById) return recordsById[id];
+        if (id in recordsById) {
+          return id.startsWith("packageReleases:")
+            ? readPackageRelease(recordsById[id])
+            : recordsById[id];
+        }
         if (id === "packages:new") return insertedPackage;
+        if (existing?._id === id) return existing;
         if (id === "users:owner") return { _id: id, role: "user", trustedPublisher: false };
+        if (id === openClawPublisher._id) return openClawPublisher;
+        const priorRelease = priorReleases.find((release) => release._id === id);
+        if (priorRelease) return readPackageRelease(priorRelease);
         return null;
       }),
       query: vi.fn((table: string) => {
@@ -1084,10 +2483,17 @@ function makeInsertReleaseCtx(
                   },
                 };
                 buildQuery?.(query);
-                if (indexName === "by_runtime_id") {
-                  const runtimeId = filters.get("runtimeId");
-                  const matches = runtimePackages.filter((pkg) => pkg.runtimeId === runtimeId);
+                if (
+                  indexName === "by_ownerUserId_ownerPublisherId_runtimeId_softDeletedAt" ||
+                  indexName === "by_ownerPublisherId_runtimeId_softDeletedAt"
+                ) {
+                  const matches = runtimePackages.filter((pkg) =>
+                    [...filters].every(([field, value]) => pkg[field] === value),
+                  );
                   return {
+                    async *[Symbol.asyncIterator]() {
+                      yield* matches;
+                    },
                     collect: vi.fn().mockResolvedValue(matches),
                     unique: vi.fn().mockResolvedValue(matches[0] ?? null),
                   };
@@ -1108,7 +2514,17 @@ function makeInsertReleaseCtx(
               ) => {
                 if (indexName === "by_package") {
                   return {
-                    collect: vi.fn().mockResolvedValue(priorReleases),
+                    collect: vi.fn(async () => {
+                      if (
+                        packageReleaseReadLimitBytes !== undefined &&
+                        JSON.stringify(priorReleases).length > packageReleaseReadLimitBytes
+                      ) {
+                        throw new Error(
+                          `Too many bytes read in a single function execution (limit: ${packageReleaseReadLimitBytes} bytes).`,
+                        );
+                      }
+                      return priorReleases;
+                    }),
                   };
                 }
                 if (indexName === "by_package_version") {
@@ -1189,15 +2605,45 @@ function makeInsertReleaseCtx(
                 buildQuery?.(query);
                 const rawPublisherId = filters.get("publisherId");
                 const publisherId = typeof rawPublisherId === "string" ? rawPublisherId : "";
-                const publisher = recordsById[publisherId];
+                const publisher =
+                  recordsById[publisherId] ??
+                  (publisherId === openClawPublisher._id ? openClawPublisher : null);
                 return {
                   unique: vi
                     .fn()
                     .mockResolvedValue(
-                      publisher?.handle === "openclaw"
+                      publisher?.handle === "openclaw" && officialPublisherIds.includes(publisherId)
                         ? { _id: "officialPublishers:openclaw", publisherId }
                         : null,
                     ),
+                };
+              },
+            ),
+          };
+        }
+        if (table === "packageTrustedPublishers") {
+          return {
+            withIndex: vi.fn(
+              (
+                _indexName: string,
+                buildQuery?: (q: { eq: (field: string, value: unknown) => unknown }) => unknown,
+              ) => {
+                const filters = new Map<string, unknown>();
+                const query = {
+                  eq(field: string, value: unknown) {
+                    filters.set(field, value);
+                    return query;
+                  },
+                };
+                buildQuery?.(query);
+                const trustedPublisher =
+                  Object.values(recordsById).find(
+                    (record) =>
+                      String(record._id).startsWith("packageTrustedPublishers:") &&
+                      record.packageId === filters.get("packageId"),
+                  ) ?? null;
+                return {
+                  unique: vi.fn().mockResolvedValue(trustedPublisher),
                 };
               },
             ),
@@ -1212,6 +2658,24 @@ function makeInsertReleaseCtx(
       normalizeId: vi.fn(),
     },
   };
+}
+
+async function flushScheduledPackageReleaseTagCleanup(
+  ctx: ReturnType<typeof makeInsertReleaseCtx>,
+) {
+  for (let callIndex = 0; callIndex < ctx.scheduler.runAfter.mock.calls.length; callIndex += 1) {
+    const [, , args] = ctx.scheduler.runAfter.mock.calls[callIndex] as [
+      number,
+      unknown,
+      {
+        packageId: string;
+        assignments: Array<{ releaseId: string; tags: string[] }>;
+        offset?: number;
+      },
+    ];
+    ctx.resetPackageReleaseReadBudget();
+    await cleanupReassignedPackageReleaseTagsInternalHandler(ctx, args);
+  }
 }
 
 function makeReservePackageNameCtx(options?: {
@@ -1250,11 +2714,7 @@ function makeReservePackageNameCtx(options?: {
         }),
         query: vi.fn((table: string) => {
           if (table !== "packages") throw new Error(`Unexpected table ${table}`);
-          return {
-            withIndex: vi.fn(() => ({
-              unique: vi.fn().mockResolvedValue(options?.existing ?? null),
-            })),
-          };
+          return indexedUnique(() => options?.existing ?? null);
         }),
         insert,
         patch: vi.fn(),
@@ -1307,15 +2767,14 @@ function makeTransferPackageOwnerCtx(options?: {
               withIndex: vi.fn(() => ({
                 unique: vi.fn().mockResolvedValue(pkg),
                 collect: vi.fn().mockResolvedValue(pkg ? [pkg] : []),
+                async *[Symbol.asyncIterator]() {
+                  if (pkg) yield pkg;
+                },
               })),
             };
           }
           if (table === "packageSearchDigest") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(packageSearchDigest),
-              })),
-            };
+            return indexedUnique(() => packageSearchDigest);
           }
           if (table === "officialPublishers") {
             return {
@@ -1351,6 +2810,7 @@ function makeTransferPackageOwnerCtx(options?: {
           }
           if (
             table === "packageCapabilitySearchDigest" ||
+            table === "packageTopicSearchDigest" ||
             table === "packagePluginCategorySearchDigest"
           ) {
             return {
@@ -1427,21 +2887,14 @@ function makeUserTransferPackageOwnerCtx(options?: {
         }),
         query: vi.fn((table: string) => {
           if (table === "packages") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(pkg),
-              })),
-            };
+            return indexedUnique(() => pkg);
           }
           if (table === "packageSearchDigest") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(packageSearchDigest),
-              })),
-            };
+            return indexedUnique(() => packageSearchDigest);
           }
           if (
             table === "packageCapabilitySearchDigest" ||
+            table === "packageTopicSearchDigest" ||
             table === "packagePluginCategorySearchDigest"
           ) {
             return {
@@ -1501,11 +2954,7 @@ function makeUserTransferPackageOwnerCtx(options?: {
             };
           }
           if (table === "officialPublishers") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(null),
-              })),
-            };
+            return indexedUnique(() => null);
           }
           throw new Error(`Unexpected table ${table}`);
         }),
@@ -1529,12 +2978,15 @@ function makePackageCtx(options: {
     continueCursor: string;
   };
   ownerPublisher?: Record<string, unknown> | null;
+  officialPublisher?: boolean;
   viewerMembershipRole?: "owner" | "admin" | "publisher" | null;
 }) {
   const pkg = options.pkg ?? makePackageDoc();
   const latestRelease = options.latestRelease ?? makeReleaseDoc();
   const versionRelease = options.versionRelease ?? latestRelease;
-  const ownerPublisher = options.ownerPublisher ?? null;
+  const ownerPublisher =
+    options.ownerPublisher ??
+    (pkg?.ownerPublisherId === openClawPublisher._id ? openClawPublisher : null);
   const versionsPage = options.versionsPage ?? {
     page: [latestRelease].filter(Boolean),
     isDone: true,
@@ -1556,22 +3008,29 @@ function makePackageCtx(options: {
         }),
         query: vi.fn((table: string) => {
           if (table === "packages") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(pkg),
-              })),
-            };
+            return indexedUnique(() => pkg);
           }
           if (table === "packageReleases") {
             const filteredVersionsPage = {
               ...versionsPage,
-              page: versionsPage.page.filter((release) => release.softDeletedAt === undefined),
+              page: versionsPage.page.filter(
+                (release) =>
+                  release.softDeletedAt === undefined &&
+                  release.ownerDeletedAt === undefined &&
+                  (release.publicationStatus === undefined ||
+                    release.publicationStatus === "published"),
+              ),
             };
             return {
               withIndex: vi.fn((indexName: string) => {
                 releaseIndexNames.push(indexName);
                 if (indexName === "by_package_active_created") {
                   return {
+                    filter: vi.fn(() => ({
+                      order: vi.fn(() => ({
+                        paginate: vi.fn().mockResolvedValue(filteredVersionsPage),
+                      })),
+                    })),
                     order: vi.fn(() => ({
                       paginate: vi.fn().mockResolvedValue(filteredVersionsPage),
                     })),
@@ -1592,20 +3051,21 @@ function makePackageCtx(options: {
             };
           }
           if (table === "publisherMembers") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(
-                  options.viewerMembershipRole
-                    ? {
-                        _id: "publisherMembers:1",
-                        publisherId: pkg?.ownerPublisherId,
-                        userId: "users:member",
-                        role: options.viewerMembershipRole,
-                      }
-                    : null,
-                ),
-              })),
-            };
+            return indexedUnique(() =>
+              options.viewerMembershipRole
+                ? {
+                    _id: "publisherMembers:1",
+                    publisherId: pkg?.ownerPublisherId,
+                    userId: "users:member",
+                    role: options.viewerMembershipRole,
+                  }
+                : null,
+            );
+          }
+          if (table === "officialPublishers") {
+            return indexedUnique(() =>
+              options.officialPublisher === false ? null : { publisherId: pkg?.ownerPublisherId },
+            );
           }
           throw new Error(`Unexpected table ${table}`);
         }),
@@ -1644,11 +3104,7 @@ function makeSoftDeletePackageCtx(options?: {
         }),
         query: vi.fn((table: string) => {
           if (table === "packages") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(pkg),
-              })),
-            };
+            return indexedUnique(() => pkg);
           }
           if (table === "packageReleases") {
             return {
@@ -1658,21 +3114,14 @@ function makeSoftDeletePackageCtx(options?: {
             };
           }
           if (table === "publisherMembers") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(membership),
-              })),
-            };
+            return indexedUnique(() => membership);
           }
           if (table === "packageSearchDigest") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(packageSearchDigest),
-              })),
-            };
+            return indexedUnique(() => packageSearchDigest);
           }
           if (
             table === "packageCapabilitySearchDigest" ||
+            table === "packageTopicSearchDigest" ||
             table === "packagePluginCategorySearchDigest"
           ) {
             return {
@@ -1693,7 +3142,492 @@ function makeSoftDeletePackageCtx(options?: {
   };
 }
 
+function makePackagePreviewAccessCtx(options: {
+  actorUserId: string;
+  actorRole?: "user" | "admin" | "moderator";
+  pkg: ReturnType<typeof makePackageDoc> | null;
+  membershipRole?: "owner" | "admin" | "publisher";
+}) {
+  const publisher = options.pkg?.ownerPublisherId
+    ? {
+        _id: options.pkg.ownerPublisherId,
+        kind: "org",
+        handle: "owner-org",
+        displayName: "Owner Org",
+      }
+    : null;
+
+  return {
+    db: {
+      get: vi.fn(async (id: string) => {
+        if (id === options.actorUserId) return { _id: id, role: options.actorRole ?? "user" };
+        if (publisher && id === publisher._id) return publisher;
+        return null;
+      }),
+      query: vi.fn((table: string) => {
+        if (table === "packages") {
+          return indexedUnique(() => options.pkg);
+        }
+        if (table === "publisherMembers") {
+          return indexedUnique(() =>
+            options.membershipRole && publisher
+              ? {
+                  _id: "publisherMembers:preview",
+                  publisherId: publisher._id,
+                  userId: options.actorUserId,
+                  role: options.membershipRole,
+                }
+              : null,
+          );
+        }
+        throw new Error(`Unexpected table ${table}`);
+      }),
+    },
+  };
+}
+
 describe("packages public queries", () => {
+  it("generates a package changelog preview from prior release history", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:preview" as never);
+    const previousKey = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    try {
+      const runQuery = vi
+        .fn()
+        .mockResolvedValueOnce({
+          _id: "users:preview",
+          role: "user",
+        })
+        .mockResolvedValueOnce({ ok: true, latestReleaseId: "packageReleases:demo-1" })
+        .mockResolvedValueOnce({
+          _id: "packageReleases:demo-1",
+          files: [{ path: "README.md", storageId: "storage:readme", sha256: "old" }],
+        });
+      const storageGet = vi.fn(async () => new Blob(["# Demo\n\nOld README"]));
+
+      const result = await generateChangelogPreviewHandler(
+        {
+          runQuery,
+          storage: { get: storageGet },
+        } as never,
+        {
+          name: "demo-plugin",
+          family: "code-plugin",
+          version: "1.2.0",
+          readmeText: "# Demo\n\nNew README",
+          filePaths: ["README.md", "src/index.ts"],
+        },
+      );
+
+      expect(result.changelog).toContain("Updated README and package contents");
+      expect(runQuery).toHaveBeenCalledTimes(3);
+      expect(storageGet).toHaveBeenCalledWith("storage:readme");
+    } finally {
+      if (previousKey === undefined) {
+        delete process.env.OPENAI_API_KEY;
+      } else {
+        process.env.OPENAI_API_KEY = previousKey;
+      }
+    }
+  });
+
+  it("blocks package changelog previews before reading release storage when access is denied", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:preview" as never);
+    const runQuery = vi
+      .fn()
+      .mockResolvedValueOnce({
+        _id: "users:preview",
+        role: "user",
+      })
+      .mockRejectedValueOnce(new Error("Forbidden"));
+    const storageGet = vi.fn();
+
+    await expect(
+      generateChangelogPreviewHandler(
+        {
+          runQuery,
+          storage: { get: storageGet },
+        } as never,
+        {
+          name: "demo-plugin",
+          family: "code-plugin",
+          version: "1.2.0",
+          readmeText: "# Demo\n\nNew README",
+          filePaths: ["README.md"],
+        },
+      ),
+    ).rejects.toThrow("Forbidden");
+
+    expect(runQuery).toHaveBeenCalledTimes(2);
+    expect(storageGet).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-owner package changelog previews for existing packages", async () => {
+    const pkg = makePackageDoc({
+      ownerUserId: "users:owner",
+      ownerPublisherId: "publishers:owner-org",
+    });
+
+    await expect(
+      assertCanGenerateChangelogPreviewInternalHandler(
+        makePackagePreviewAccessCtx({
+          actorUserId: "users:viewer",
+          pkg,
+        }) as never,
+        { actorUserId: "users:viewer", name: "demo-plugin" },
+      ),
+    ).rejects.toThrow("Forbidden");
+  });
+
+  it("allows direct owners to generate package changelog previews", async () => {
+    await expect(
+      assertCanGenerateChangelogPreviewInternalHandler(
+        makePackagePreviewAccessCtx({
+          actorUserId: "users:owner",
+          pkg: makePackageDoc({ ownerUserId: "users:owner" }),
+        }) as never,
+        { actorUserId: "users:owner", name: "demo-plugin" },
+      ),
+    ).resolves.toMatchObject({ ok: true, latestReleaseId: expect.anything() });
+  });
+
+  it.each(["owner", "admin", "publisher"] as const)(
+    "allows org %s members to generate package changelog previews",
+    async (membershipRole) => {
+      const pkg = makePackageDoc({
+        ownerUserId: "users:creator",
+        ownerPublisherId: "publishers:owner-org",
+      });
+
+      await expect(
+        assertCanGenerateChangelogPreviewInternalHandler(
+          makePackagePreviewAccessCtx({
+            actorUserId: "users:publisher-member",
+            pkg,
+            membershipRole,
+          }) as never,
+          { actorUserId: "users:publisher-member", name: "demo-plugin" },
+        ),
+      ).resolves.toMatchObject({ ok: true, latestReleaseId: expect.anything() });
+    },
+  );
+
+  it.each(["admin", "moderator"] as const)(
+    "allows platform %s users to generate package changelog previews",
+    async (actorRole) => {
+      await expect(
+        assertCanGenerateChangelogPreviewInternalHandler(
+          makePackagePreviewAccessCtx({
+            actorUserId: "users:staff",
+            actorRole,
+            pkg: makePackageDoc({ ownerUserId: "users:owner" }),
+          }) as never,
+          { actorUserId: "users:staff", name: "demo-plugin" },
+        ),
+      ).resolves.toMatchObject({ ok: true, latestReleaseId: expect.anything() });
+    },
+  );
+
+  it("pages eligible plugins by immutable creation time without scanning the catalog client-side", async () => {
+    const ctx = makePluginExportCtx([
+      makeDigest("updated-old", {
+        family: "code-plugin",
+        createdAt: 50,
+        updatedAt: 500,
+        _creationTime: 1,
+      }),
+      makeDigest("newest-bundle", {
+        family: "bundle-plugin",
+        createdAt: 300,
+        updatedAt: 300,
+        _creationTime: 2,
+      }),
+      makeDigest("newer-code", {
+        family: "code-plugin",
+        createdAt: 200,
+        updatedAt: 200,
+        _creationTime: 3,
+      }),
+      makeDigest("native-skill", {
+        family: "skill",
+        createdAt: 400,
+        updatedAt: 400,
+        _creationTime: 4,
+      }),
+    ]);
+
+    const first = await listPublicNewPluginsPageHandler(ctx, {
+      createdAfter: 100,
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+    const second = await listPublicNewPluginsPageHandler(ctx, {
+      createdAfter: 100,
+      paginationOpts: { cursor: first.continueCursor, numItems: 1 },
+    });
+
+    expect(first.page.map((entry) => entry.name)).toEqual(["newest-bundle"]);
+    expect(first.isDone).toBe(false);
+    expect(second.page.map((entry) => entry.name)).toEqual(["newer-code"]);
+    expect(second.isDone).toBe(true);
+  });
+
+  it("keeps partially consumed plugin export family pages active", async () => {
+    const ctx = makePluginExportCtx([
+      makePluginExportDigest("newer-code", "code-plugin", 300),
+      makePluginExportDigest("older-bundle-a", "bundle-plugin", 200),
+      makePluginExportDigest("older-bundle-b", "bundle-plugin", 100),
+    ]);
+
+    const first = await listPluginExportPageInternalHandler(ctx, {
+      startDate: 0,
+      endDate: 1_000,
+      numItems: 1,
+    });
+    const second = await listPluginExportPageInternalHandler(ctx, {
+      startDate: 0,
+      endDate: 1_000,
+      cursor: first.nextCursor ?? undefined,
+      numItems: 1,
+    });
+    const third = await listPluginExportPageInternalHandler(ctx, {
+      startDate: 0,
+      endDate: 1_000,
+      cursor: second.nextCursor ?? undefined,
+      numItems: 1,
+    });
+
+    expect(first.page.map((entry) => entry.name)).toEqual(["newer-code"]);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toBeTruthy();
+    expect(second.page.map((entry) => entry.name)).toEqual(["older-bundle-a"]);
+    expect(second.hasMore).toBe(true);
+    expect(second.nextCursor).toBeTruthy();
+    expect(third.page.map((entry) => entry.name)).toEqual(["older-bundle-b"]);
+    expect(third.hasMore).toBe(false);
+    expect(third.nextCursor).toBeNull();
+  });
+
+  it("exports the latest scan state and normalized current findings", async () => {
+    const digest = makePluginExportDigest("demo", "code-plugin", 300);
+    const releaseId = "packageReleases:demo-1";
+    const ctx = makePluginValidationReportCtx([digest], {
+      statesByRelease: {
+        [releaseId]: [
+          {
+            releaseId,
+            inspectorVersion: "0.3.18",
+            targetOpenClawVersion: "2026.7.29-beta.1",
+            completedAt: 100,
+          },
+          {
+            releaseId,
+            inspectorVersion: "0.3.19",
+            targetOpenClawVersion: "2026.7.30-beta.1",
+            completedAt: 200,
+          },
+        ],
+      },
+      findingsByRelease: {
+        [releaseId]: [
+          {
+            scanSource: "nightly",
+            inspectorVersion: "0.3.18",
+            targetOpenClawVersion: "2026.7.29-beta.1",
+            createdAt: 100,
+            findingKind: "error",
+            code: "stale-missing-api",
+            message: "Old target API is unavailable",
+          },
+          {
+            scanSource: "publish",
+            findingKind: "warning",
+            code: "deprecated-api",
+            message: "API is deprecated",
+          },
+          {
+            scanSource: "nightly",
+            inspectorVersion: "0.3.19",
+            targetOpenClawVersion: "2026.7.30-beta.1",
+            createdAt: 200,
+            findingKind: "error",
+            code: "missing-api",
+            message: "Required API is unavailable",
+          },
+        ],
+      },
+    });
+
+    const result = await listPluginValidationReportPageInternalHandler(ctx, { numItems: 20 });
+
+    expect(result).toEqual({
+      items: [
+        expect.objectContaining({
+          package: { id: "packages:demo", name: "demo", displayName: "demo" },
+          scan: expect.objectContaining({
+            status: "error",
+            scannedAt: 200,
+            target: { channel: "beta", version: "2026.7.30-beta.1" },
+            inspectorVersion: "0.3.19",
+          }),
+          findings: [
+            { severity: "warning", code: "deprecated-api", message: "API is deprecated" },
+            { severity: "error", code: "missing-api", message: "Required API is unavailable" },
+          ],
+        }),
+      ],
+      nextCursor: null,
+      done: true,
+    });
+  });
+
+  it("finishes publish-only history within one scan page when older tuples cannot change the verdict", async () => {
+    const releaseId = "packageReleases:demo-1";
+    const reads = vi.fn();
+    const ctx = makePluginValidationReportCtx(
+      [makePluginExportDigest("demo", "code-plugin", 300)],
+      {
+        statesByRelease: {
+          [releaseId]: [
+            {
+              releaseId,
+              inspectorVersion: "latest-inspector",
+              targetOpenClawVersion: "2026.11.1",
+              completedAt: 1000,
+              findingsCompletedAt: 1000,
+              outcome: "clean",
+              scanSource: "publish",
+            },
+            ...Array.from({ length: 60 }, (_, index) => ({
+              releaseId,
+              inspectorVersion: `older-${index}`,
+              targetOpenClawVersion: "2026.10.16",
+              completedAt: 100 + index,
+              outcome: "clean",
+              scanSource: "publish",
+            })),
+          ],
+        },
+        onScanStateRead: reads,
+      },
+    );
+    const result = await listPluginValidationReportPageInternalHandler(ctx, { numItems: 20 });
+    expect(result.items[0]?.scan).toMatchObject({
+      status: "clean",
+      scannedAt: 1000,
+      inspectorVersion: "latest-inspector",
+      target: { channel: "latest", version: "2026.11.1" },
+    });
+    // getPage reads one lookahead row after its 25-row page. Later history is irrelevant.
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(26);
+  });
+
+  it("reports Inspector tool failures as skipped scans, never as plugin errors", async () => {
+    const failedOnly = makePluginExportDigest("failed-only", "code-plugin", 300);
+    const recovered = makePluginExportDigest("recovered", "code-plugin", 200);
+    const ctx = makePluginValidationReportCtx([failedOnly, recovered], {
+      statesByRelease: {
+        "packageReleases:failed-only-1": [
+          {
+            releaseId: "packageReleases:failed-only-1",
+            inspectorVersion: "0.4.3",
+            targetOpenClawVersion: "unresolved",
+            completedAt: 100,
+            outcome: "timeout",
+            scanSource: "publish",
+          },
+        ],
+        "packageReleases:recovered-1": [
+          {
+            releaseId: "packageReleases:recovered-1",
+            inspectorVersion: "0.4.3",
+            targetOpenClawVersion: "2026.11.1-beta.1",
+            completedAt: 100,
+            outcome: "clean",
+            scanSource: "nightly",
+          },
+          {
+            releaseId: "packageReleases:recovered-1",
+            inspectorVersion: "0.4.3",
+            targetOpenClawVersion: "2026.11.2-beta.1",
+            completedAt: 200,
+            outcome: "tool_failure",
+            scanSource: "nightly",
+          },
+        ],
+      },
+    });
+
+    const result = await listPluginValidationReportPageInternalHandler(ctx, { numItems: 20 });
+
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        package: expect.objectContaining({ name: "failed-only" }),
+        scan: {
+          status: "skipped",
+          scannedAt: null,
+          target: null,
+          inspectorVersion: null,
+          skipReason: "inspector-timeout",
+        },
+        findings: [],
+      }),
+      expect.objectContaining({
+        package: expect.objectContaining({ name: "recovered" }),
+        scan: expect.objectContaining({
+          status: "clean",
+          scannedAt: 100,
+          target: { channel: "beta", version: "2026.11.1-beta.1" },
+          skipReason: null,
+        }),
+        findings: [],
+      }),
+    ]);
+  });
+
+  it("represents missing scans and preserves plugin pagination continuity", async () => {
+    const ctx = makePluginValidationReportCtx(
+      [
+        makePluginExportDigest("newer-code", "code-plugin", 300),
+        makePluginExportDigest("older-bundle", "bundle-plugin", 200),
+      ],
+      {
+        findingsByRelease: {
+          "packageReleases:newer-code-1": [
+            {
+              scanSource: "publish",
+              findingKind: "error",
+              code: "publish-error",
+              message: "Publish-time validation failed",
+            },
+          ],
+        },
+      },
+    );
+
+    const first = await listPluginValidationReportPageInternalHandler(ctx, { numItems: 1 });
+    const second = await listPluginValidationReportPageInternalHandler(ctx, {
+      cursor: first.nextCursor ?? undefined,
+      numItems: 1,
+    });
+
+    expect(first.items).toHaveLength(1);
+    expect(first.items[0]).toMatchObject({
+      package: { name: "newer-code" },
+      scan: { status: "error", scannedAt: null },
+      findings: [{ severity: "error", code: "publish-error" }],
+    });
+    expect(first.done).toBe(false);
+    expect(first.nextCursor).toBeTruthy();
+    expect(second.items).toHaveLength(1);
+    expect(second.items[0]).toMatchObject({
+      package: { name: "older-bundle" },
+      scan: { status: "not-scanned", scannedAt: null },
+      findings: [],
+    });
+    expect(second.done).toBe(true);
+    expect(second.nextCursor).toBeNull();
+  });
+
   it("keeps buffered cursor items aligned across paginated public pages", async () => {
     const { ctx, paginate } = makeDigestCtx({
       pages: [
@@ -1799,6 +3733,32 @@ describe("packages public queries", () => {
     expect((result.page[0] as { stats?: unknown }).stats).toEqual(stats);
   });
 
+  it("fills filtered pages without pending or suspicious packages", async () => {
+    const { ctx } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("pending", { scanStatus: "pending", updatedAt: 40 }),
+            makeDigest("suspicious", { scanStatus: "suspicious", updatedAt: 30 }),
+            makeDigest("clean", { scanStatus: "clean", updatedAt: 20 }),
+            makeDigest("not-run", { scanStatus: "not-run", updatedAt: 10 }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      sort: "updated",
+      excludedScanStatuses: ["pending", "suspicious"],
+      paginationOpts: { cursor: null, numItems: 2 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["clean", "not-run"]);
+    expect(result.isDone).toBe(true);
+  });
+
   it("uses current package stats when digest stats are stale", async () => {
     const currentStats = { downloads: 99, installs: 7, stars: 2, versions: 3 };
     const { ctx } = makeDigestCtx({
@@ -1831,8 +3791,876 @@ describe("packages public queries", () => {
     expect((result.page[0] as { stats?: unknown }).stats).toEqual(currentStats);
   });
 
-  it("continues scanning download-sorted pages until filtered public results are filled", async () => {
+  it.each([
+    {
+      name: "uses a family-scoped downloads index for download-sorted family pages",
+      sort: "downloads",
+      indexName: "by_active_family_downloads",
+      stats: [
+        { downloads: 200, installs: 0, stars: 0, versions: 1 },
+        { downloads: 100, installs: 0, stars: 0, versions: 1 },
+      ],
+    },
+    {
+      name: "uses a family-scoped installs index for install-sorted family pages",
+      sort: "installs",
+      indexName: "by_active_family_installs",
+      stats: [
+        { downloads: 100, installs: 200, stars: 0, versions: 1 },
+        { downloads: 500, installs: 100, stars: 0, versions: 1 },
+      ],
+    },
+  ] as const)("$name", async ({ sort, indexName, stats }) => {
+    const { ctx, indexFilters, indexNames, paginate } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:code-plugin-a",
+              name: "code-plugin-a",
+              normalizedName: "code-plugin-a",
+              displayName: "Code Plugin A",
+              family: "code-plugin",
+              stats: stats[0],
+            }),
+            makePackageDoc({
+              _id: "packages:code-plugin-b",
+              name: "code-plugin-b",
+              normalizedName: "code-plugin-b",
+              displayName: "Code Plugin B",
+              family: "code-plugin",
+              stats: stats[1],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort,
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["code-plugin-a"]);
+    expect(result.isDone).toBe(false);
+    expect(result.continueCursor.startsWith("pkgpage:")).toBe(true);
+    expect(indexNames).toEqual([indexName]);
+    expect(indexFilters).toEqual([
+      {
+        indexName,
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+        ],
+      },
+    ]);
+    expect(paginate).toHaveBeenCalledTimes(1);
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 50 });
+  });
+
+  it.each([
+    {
+      name: "uses the full family installs index for inherited Official plugin pages",
+      sort: "installs",
+      indexName: "by_active_family_installs",
+      stats: { downloads: 100, installs: 200, stars: 0, versions: 1 },
+    },
+    {
+      name: "uses the full family downloads index for inherited Official plugin pages",
+      sort: "downloads",
+      indexName: "by_active_family_downloads",
+      stats: { downloads: 200, installs: 100, stars: 0, versions: 1 },
+    },
+  ] as const)("$name", async ({ sort, indexName, stats }) => {
+    const { ctx, indexFilters, indexNames, paginate } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:official-code-plugin",
+              name: "official-code-plugin",
+              normalizedName: "official-code-plugin",
+              displayName: "Official Code Plugin",
+              family: "code-plugin",
+              isOfficial: true,
+              channel: "official",
+              stats,
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      isOfficial: true,
+      sort,
+      paginationOpts: { cursor: null, numItems: 24 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["official-code-plugin"]);
+    expect(result.isDone).toBe(true);
+    expect(indexNames).toEqual([indexName]);
+    expect(indexFilters).toEqual([
+      {
+        indexName,
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+        ],
+      },
+    ]);
+    expect(paginate).toHaveBeenCalledTimes(1);
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 120 });
+  });
+
+  it("returns a cursor instead of paginating twice when sorted package filters skip rows", async () => {
+    const firstOfficialChannel = makePackageDoc({
+      _id: "packages:official-channel-1",
+      name: "official-channel-1",
+      normalizedName: "official-channel-1",
+      displayName: "Official Channel 1",
+      family: "bundle-plugin",
+      channel: "official",
+      stats: { downloads: 100, installs: 0, stars: 0, versions: 1 },
+    });
+    const community = makePackageDoc({
+      _id: "packages:community",
+      name: "community",
+      normalizedName: "community",
+      displayName: "Community",
+      family: "bundle-plugin",
+      channel: "community",
+      stats: { downloads: 90, installs: 0, stars: 0, versions: 1 },
+    });
+    const secondOfficialChannel = makePackageDoc({
+      _id: "packages:official-channel-2",
+      name: "official-channel-2",
+      normalizedName: "official-channel-2",
+      displayName: "Official Channel 2",
+      family: "bundle-plugin",
+      channel: "official",
+      stats: { downloads: 80, installs: 0, stars: 0, versions: 1 },
+    });
     const { ctx, paginate } = makeDigestCtx({
+      packagePages: [
+        { page: [firstOfficialChannel, community], isDone: false, continueCursor: "next-page" },
+        { page: [secondOfficialChannel], isDone: true, continueCursor: "" },
+      ],
+    });
+
+    const first = await listPageForViewerInternalHandler(ctx, {
+      family: "bundle-plugin",
+      channel: "official",
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 2 },
+    });
+
+    expect(first.page.map((entry) => entry.name)).toEqual(["official-channel-1"]);
+    expect(first.isDone).toBe(false);
+    expect(first.continueCursor).toMatch(/^pkgpage:/);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPageForViewerInternalHandler(ctx, {
+      family: "bundle-plugin",
+      channel: "official",
+      sort: "downloads",
+      paginationOpts: { cursor: first.continueCursor, numItems: 2 },
+    });
+
+    expect(second.page.map((entry) => entry.name)).toEqual(["official-channel-2"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns a cursor instead of paginating twice when digest scan filters skip rows", async () => {
+    const firstClean = makeDigest("clean-1", {
+      scanStatus: "clean",
+      updatedAt: 100,
+    });
+    const suspicious = makeDigest("suspicious", {
+      scanStatus: "suspicious",
+      updatedAt: 90,
+    });
+    const secondClean = makeDigest("clean-2", {
+      scanStatus: "clean",
+      updatedAt: 80,
+    });
+    const thirdClean = makeDigest("clean-3", {
+      scanStatus: "clean",
+      updatedAt: 70,
+    });
+    const { ctx, paginate } = makeDigestCtx({
+      pages: [
+        { page: [firstClean, suspicious, secondClean], isDone: false, continueCursor: "next-page" },
+        { page: [thirdClean], isDone: true, continueCursor: "" },
+      ],
+    });
+
+    const first = await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      sort: "updated",
+      excludedScanStatuses: ["suspicious"],
+      paginationOpts: { cursor: null, numItems: 3 },
+    });
+
+    expect(first.page.map((entry) => entry.name)).toEqual(["clean-1", "clean-2"]);
+    expect(first.isDone).toBe(false);
+    expect(first.continueCursor).toMatch(/^pkgpage:/);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      sort: "updated",
+      excludedScanStatuses: ["suspicious"],
+      paginationOpts: { cursor: first.continueCursor, numItems: 3 },
+    });
+
+    expect(second.page.map((entry) => entry.name)).toEqual(["clean-3"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps new Official downloads cursors on the full family index", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:official-code-plugin-1",
+              name: "official-code-plugin-1",
+              normalizedName: "official-code-plugin-1",
+              displayName: "Official Code Plugin 1",
+              family: "code-plugin",
+              isOfficial: true,
+              channel: "official",
+            }),
+          ],
+          isDone: false,
+          continueCursor: "official-downloads-next",
+        },
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:official-code-plugin-2",
+              name: "official-code-plugin-2",
+              normalizedName: "official-code-plugin-2",
+              displayName: "Official Code Plugin 2",
+              family: "code-plugin",
+              isOfficial: true,
+              channel: "official",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const first = await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      isOfficial: true,
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+    const second = await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      isOfficial: true,
+      sort: "downloads",
+      paginationOpts: { cursor: first.continueCursor, numItems: 1 },
+    });
+
+    expect(first.page.map((entry) => entry.name)).toEqual(["official-code-plugin-1"]);
+    expect(second.page.map((entry) => entry.name)).toEqual(["official-code-plugin-2"]);
+    expect(indexNames).toEqual(["by_active_family_downloads", "by_active_family_downloads"]);
+  });
+
+  it("keeps legacy official downloads cursors on the family downloads index", async () => {
+    const legacyCursor = `pkgpage:${JSON.stringify({
+      cursor: "legacy-official-downloads-next",
+      offset: 0,
+      pageSize: 50,
+      done: false,
+      mode: "packages",
+    })}`;
+    const { ctx, indexNames } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [],
+          isDone: false,
+          continueCursor: "legacy-official-downloads-next",
+        },
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:official-code-plugin",
+              name: "official-code-plugin",
+              normalizedName: "official-code-plugin",
+              displayName: "Official Code Plugin",
+              family: "code-plugin",
+              isOfficial: true,
+              channel: "official",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      isOfficial: true,
+      sort: "downloads",
+      paginationOpts: { cursor: legacyCursor, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["official-code-plugin"]);
+    expect(indexNames).toEqual(["by_active_family_downloads"]);
+  });
+
+  it("normalizes public plugins from official publishers for official browse", async () => {
+    const officialPublisher = {
+      _id: "publishers:openclaw",
+      handle: "openclaw",
+      kind: "org",
+      deletedAt: undefined,
+      deactivatedAt: undefined,
+    };
+    const staleOfficialPlugin = makePackageDoc({
+      _id: "packages:memory",
+      name: "@openclaw/memory-lancedb",
+      normalizedName: "@openclaw/memory-lancedb",
+      displayName: "Memory LanceDB",
+      ownerPublisherId: officialPublisher._id,
+      channel: "community",
+      isOfficial: false,
+      capabilityTags: ["memory"],
+    });
+    const privateOfficialPlugin = makePackageDoc({
+      _id: "packages:private",
+      name: "@openclaw/private-plugin",
+      normalizedName: "@openclaw/private-plugin",
+      displayName: "Private Plugin",
+      ownerPublisherId: officialPublisher._id,
+      channel: "private",
+      isOfficial: false,
+    });
+    const communityPlugin = makePackageDoc({
+      _id: "packages:community",
+      name: "community-plugin",
+      normalizedName: "community-plugin",
+      displayName: "Community Plugin",
+      ownerPublisherId: "publishers:community",
+      channel: "community",
+      isOfficial: false,
+    });
+    const patch = vi.fn();
+    const insert = vi.fn();
+    const packageIndex = vi.fn();
+    const paginatePackages = vi.fn().mockResolvedValue({
+      page: [staleOfficialPlugin, privateOfficialPlugin, communityPlugin],
+      continueCursor: "",
+      isDone: true,
+    });
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === officialPublisher._id) return officialPublisher;
+          if (id === "publishers:community") {
+            return {
+              _id: id,
+              handle: "community",
+              kind: "org",
+              deletedAt: undefined,
+              deactivatedAt: undefined,
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return {
+              withIndex: packageIndex.mockImplementation((_indexName, builder) => {
+                builder?.({
+                  eq: (_field: string, _value: string) => ({}),
+                });
+                return { paginate: paginatePackages };
+              }),
+            };
+          }
+          if (table === "officialPublishers") {
+            return {
+              withIndex: vi.fn((_indexName, builder) => {
+                let publisherId: string | undefined;
+                builder?.({
+                  eq: (_field: string, value: string) => {
+                    publisherId = value;
+                    return {};
+                  },
+                });
+                return {
+                  unique: vi
+                    .fn()
+                    .mockResolvedValue(
+                      publisherId === officialPublisher._id
+                        ? { _id: "officialPublishers:openclaw", publisherId }
+                        : null,
+                    ),
+                };
+              }),
+            };
+          }
+          if (table === "packageSearchDigest") {
+            return indexedUnique(() => ({
+              _id: "packageSearchDigest:memory",
+              packageId: staleOfficialPlugin._id,
+              channel: "community",
+              isOfficial: false,
+            }));
+          }
+          if (
+            table === "packageCapabilitySearchDigest" ||
+            table === "packagePluginCategorySearchDigest" ||
+            table === "packageTopicSearchDigest"
+          ) {
+            return {
+              withIndex: vi.fn(() => ({
+                collect: vi.fn().mockResolvedValue([]),
+              })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        patch,
+        insert,
+        delete: vi.fn(),
+        normalizeId: vi.fn(),
+      },
+    };
+
+    const result = await normalizeOfficialPublisherPackagesInternalHandler(ctx as never, {
+      family: "code-plugin",
+      dryRun: false,
+      batchSize: 10,
+    });
+
+    expect(result).toMatchObject({
+      family: "code-plugin",
+      scanned: 3,
+      matched: 1,
+      patched: 1,
+      skippedPrivate: 1,
+      dryRun: false,
+    });
+    expect(packageIndex).toHaveBeenCalledWith("by_family_updated", expect.any(Function));
+    expect(paginatePackages).toHaveBeenCalledWith({ cursor: null, numItems: 10 });
+    expect(patch).toHaveBeenCalledWith("packages:memory", {
+      channel: "official",
+      isOfficial: true,
+    });
+    expect(patch).not.toHaveBeenCalledWith(
+      "packages:private",
+      expect.objectContaining({ channel: "official" }),
+    );
+  });
+
+  it("includes current inferred taxonomy on install-sorted package pages", async () => {
+    const { ctx } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              categories: undefined,
+              topics: undefined,
+              inferredCategories: ["memory", "tools"],
+              inferredTopics: ["Agent Memory", "Retrieval"],
+              inferredFromReleaseId: "packageReleases:demo-1",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort: "installs",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page[0]).toMatchObject({
+      categories: ["memory", "tools"],
+      topics: ["Agent Memory", "Retrieval"],
+    });
+  });
+
+  it("preserves stored skill taxonomy on install-sorted package pages", async () => {
+    const { ctx } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              family: "skill",
+              categories: ["developer-tools"],
+              topics: ["Automation"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "skill",
+      sort: "installs",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page[0]).toMatchObject({
+      categories: ["developer-tools"],
+      topics: ["Automation"],
+    });
+  });
+
+  it("uses a family-scoped weighted recommended score index after backfill", async () => {
+    const { ctx, indexFilters, indexNames, paginate } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:code-plugin-downloaded",
+              name: "code-plugin-downloaded",
+              normalizedName: "code-plugin-downloaded",
+              displayName: "Code Plugin Downloaded",
+              family: "code-plugin",
+              stats: { downloads: 43_080, installs: 2, stars: 0, versions: 1 },
+              recommendedScore: computeRecommendationScore({
+                downloads: 43_080,
+                installs: 2,
+                stars: 0,
+              }),
+              recommendedScoreVersion: RECOMMENDATION_SCORE_VERSION,
+            }),
+            makePackageDoc({
+              _id: "packages:code-plugin-installed",
+              name: "code-plugin-installed",
+              normalizedName: "code-plugin-installed",
+              displayName: "Code Plugin Installed",
+              family: "code-plugin",
+              stats: { downloads: 393, installs: 74, stars: 0, versions: 1 },
+              recommendedScore: computeRecommendationScore({
+                downloads: 393,
+                installs: 74,
+                stars: 0,
+              }),
+              recommendedScoreVersion: RECOMMENDATION_SCORE_VERSION,
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort: "recommended",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["code-plugin-downloaded"]);
+    expect(result.isDone).toBe(false);
+    expect(result.continueCursor.startsWith("pkgpage:")).toBe(true);
+    expect(indexNames).toEqual([
+      "by_active_family_recommended_score",
+      "by_active_family_recommended_score_version",
+      "by_active_family_recommended_score_version",
+      "by_active_family_recommended_score",
+    ]);
+    expect(indexFilters).toEqual([
+      {
+        indexName: "by_active_family_recommended_score",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+          { field: "recommendedScore", value: undefined },
+        ],
+      },
+      {
+        indexName: "by_active_family_recommended_score_version",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+          { field: "recommendedScoreVersion", value: undefined },
+        ],
+      },
+      {
+        indexName: "by_active_family_recommended_score_version",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+        ],
+      },
+      {
+        indexName: "by_active_family_recommended_score",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+        ],
+      },
+    ]);
+    expect(paginate).toHaveBeenCalledTimes(1);
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 50 });
+  });
+
+  it("falls back to updated family digests while recommendation scores are missing", async () => {
+    const { ctx, indexFilters, indexNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("code-plugin-downloaded", {
+              packageId: "packages:code-plugin-downloaded",
+              displayName: "Code Plugin Downloaded",
+              family: "code-plugin",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:code-plugin-downloaded",
+              name: "code-plugin-downloaded",
+              normalizedName: "code-plugin-downloaded",
+              displayName: "Code Plugin Downloaded",
+              family: "code-plugin",
+              stats: { downloads: 43_080, installs: 2, stars: 0, versions: 1 },
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort: "recommended",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(indexNames).toEqual(["by_active_family_recommended_score", "by_active_family_updated"]);
+    expect(indexFilters).toEqual([
+      {
+        indexName: "by_active_family_recommended_score",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+          { field: "recommendedScore", value: undefined },
+        ],
+      },
+    ]);
+  });
+
+  it("falls back to updated family digests while recommendation score versions are missing", async () => {
+    const { ctx, indexFilters, indexNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("code-plugin-updated", {
+              packageId: "packages:code-plugin-updated",
+              displayName: "Code Plugin Updated",
+              family: "code-plugin",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:code-plugin-stale-score",
+              name: "code-plugin-stale-score",
+              normalizedName: "code-plugin-stale-score",
+              displayName: "Code Plugin Stale Score",
+              family: "code-plugin",
+              stats: { downloads: 43_080, installs: 2, stars: 0, versions: 1 },
+              recommendedScore: computeRecommendationScore({
+                downloads: 43_080,
+                installs: 2,
+                stars: 0,
+              }),
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort: "recommended",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(indexNames).toEqual([
+      "by_active_family_recommended_score",
+      "by_active_family_recommended_score_version",
+      "by_active_family_updated",
+    ]);
+    expect(indexFilters).toEqual([
+      {
+        indexName: "by_active_family_recommended_score",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+          { field: "recommendedScore", value: undefined },
+        ],
+      },
+      {
+        indexName: "by_active_family_recommended_score_version",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+          { field: "recommendedScoreVersion", value: undefined },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps legacy recommended package cursors on the recommended score index", async () => {
+    const legacyCursor = `pkgpage:${JSON.stringify({
+      cursor: "legacy-recommended-next",
+      offset: 0,
+      pageSize: 50,
+      done: false,
+    })}`;
+    const { ctx, indexFilters, indexNames } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [],
+          isDone: false,
+          continueCursor: "legacy-recommended-next",
+        },
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:code-plugin-next",
+              name: "code-plugin-next",
+              normalizedName: "code-plugin-next",
+              displayName: "Code Plugin Next",
+              family: "code-plugin",
+              stats: { downloads: 10, installs: 1, stars: 0, versions: 1 },
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort: "recommended",
+      paginationOpts: { cursor: legacyCursor, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["code-plugin-next"]);
+    expect(indexNames).toEqual(["by_active_family_recommended_score"]);
+    expect(indexFilters).toEqual([
+      {
+        indexName: "by_active_family_recommended_score",
+        filters: [
+          { field: "softDeletedAt", value: undefined },
+          { field: "family", value: "code-plugin" },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps recommended digest fallback cursors on the digest path after backfill", async () => {
+    const fallbackCursor = `pkgpage:${JSON.stringify({
+      cursor: "digest-next",
+      offset: 0,
+      pageSize: 50,
+      done: false,
+      mode: "digest",
+    })}`;
+    const { ctx, indexFilters, indexNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("code-plugin-first", {
+              packageId: "packages:code-plugin-first",
+              displayName: "Code Plugin First",
+              family: "code-plugin",
+            }),
+          ],
+          isDone: false,
+          continueCursor: "digest-next",
+        },
+        {
+          page: [
+            makeDigest("code-plugin-second", {
+              packageId: "packages:code-plugin-second",
+              displayName: "Code Plugin Second",
+              family: "code-plugin",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      packagePages: [
+        {
+          page: [
+            makePackageDoc({
+              _id: "packages:code-plugin-second",
+              name: "code-plugin-second",
+              normalizedName: "code-plugin-second",
+              displayName: "Code Plugin Second",
+              family: "code-plugin",
+              stats: { downloads: 1, installs: 1, stars: 0, versions: 1 },
+              recommendedScore: computeRecommendationScore({
+                downloads: 1,
+                installs: 1,
+                stars: 0,
+              }),
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      sort: "recommended",
+      paginationOpts: { cursor: fallbackCursor, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["code-plugin-second"]);
+    expect(indexNames).toEqual(["by_active_family_updated"]);
+    expect(indexFilters).toEqual([]);
+  });
+
+  it("uses global download-sorted pages without retired capability filters", async () => {
+    const { ctx, indexNames, paginate } = makeDigestCtx({
       packagePages: [
         {
           page: [
@@ -1866,14 +4694,14 @@ describe("packages public queries", () => {
     });
 
     const result = await listPublicPageHandler(ctx, {
-      family: "code-plugin",
       sort: "downloads",
       paginationOpts: { cursor: null, numItems: 1 },
     });
 
-    expect(result.page.map((entry) => entry.name)).toEqual(["code-plugin"]);
-    expect(result.isDone).toBe(true);
-    expect(paginate).toHaveBeenCalledTimes(2);
+    expect(result.page.map((entry) => entry.name)).toEqual(["bundle-plugin"]);
+    expect(result.isDone).toBe(false);
+    expect(indexNames).toEqual(["by_active_downloads"]);
+    expect(paginate).toHaveBeenCalledTimes(1);
   });
 
   it("excludes private packages from public list pages", async () => {
@@ -1894,7 +4722,7 @@ describe("packages public queries", () => {
     expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
   });
 
-  it("allows owners to list their private packages", async () => {
+  it("excludes private packages from catalog pages even for owners", async () => {
     const { ctx } = makeDigestCtx({
       pages: [
         {
@@ -1916,7 +4744,76 @@ describe("packages public queries", () => {
       viewerUserId: "users:owner",
     });
 
-    expect(result.page.map((entry) => entry.name)).toEqual(["secret-plugin", "public-plugin"]);
+    expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
+  });
+
+  it("keeps highlighted package pages in newest-featured order", async () => {
+    const newestFeatured = makeDigest("newest-featured", {
+      summary: "Search the web and summarize research findings with citations to original sources.",
+      updatedAt: 20,
+      stats: { downloads: 100, installs: 5, stars: 0, versions: 1 },
+    });
+    const olderFeatured = makeDigest("older-featured", {
+      updatedAt: 10,
+      stats: { downloads: 1, installs: 50, stars: 0, versions: 1 },
+    });
+    const newerSkill = makeDigest("newer-skill", {
+      family: "skill",
+      updatedAt: 30,
+    });
+    const { ctx } = makeDigestCtx({
+      highlightedBadges: [
+        { packageId: newerSkill.packageId, at: 300 },
+        { packageId: newestFeatured.packageId, at: 200 },
+        { packageId: olderFeatured.packageId, at: 100 },
+      ],
+      exactDigests: [newerSkill, newestFeatured, olderFeatured],
+    });
+
+    const result = await listPageForViewerInternalHandler(ctx, {
+      families: ["code-plugin", "bundle-plugin"],
+      highlightedOnly: true,
+      sort: "installs",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["newest-featured", "older-featured"]);
+    expect(result.page.map((entry) => entry.featuredAt)).toEqual([200, 100]);
+  });
+
+  it("keeps official packages first without re-ranking featured recency within each group", async () => {
+    const newestCommunity = makeDigest("newest-community", {
+      isOfficial: false,
+      updatedAt: 30,
+    });
+    const newestOfficial = makeDigest("newest-official", {
+      isOfficial: true,
+      updatedAt: 20,
+    });
+    const olderOfficial = makeDigest("older-official", {
+      isOfficial: true,
+      updatedAt: 10,
+    });
+    const { ctx } = makeDigestCtx({
+      highlightedBadges: [
+        { packageId: newestCommunity.packageId, at: 300 },
+        { packageId: newestOfficial.packageId, at: 200 },
+        { packageId: olderOfficial.packageId, at: 100 },
+      ],
+      exactDigests: [newestCommunity, newestOfficial, olderOfficial],
+    });
+
+    const result = await listPageForViewerInternalHandler(ctx, {
+      highlightedOnly: true,
+      officialFirst: true,
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual([
+      "newest-official",
+      "older-official",
+      "newest-community",
+    ]);
   });
 
   it("does not let stale personal ownerUserId expose private package digests", async () => {
@@ -1946,7 +4843,7 @@ describe("packages public queries", () => {
     expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
   });
 
-  it("lets legacy no-link personal package owners list private package digests", async () => {
+  it("excludes private catalog digests even for legacy personal owners", async () => {
     const { ctx } = makeDigestCtx({
       publisherDocs: {
         "publishers:legacy-personal": {
@@ -1978,10 +4875,7 @@ describe("packages public queries", () => {
       viewerUserId: "users:viewer",
     });
 
-    expect(result.page.map((entry) => entry.name)).toEqual([
-      "legacy-personal-secret",
-      "public-plugin",
-    ]);
+    expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
   });
 
   it("does not let inactive no-link personal publishers expose private package digests", async () => {
@@ -2020,7 +4914,7 @@ describe("packages public queries", () => {
     expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
   });
 
-  it("does not reuse legacy no-link personal access across package owners", async () => {
+  it("excludes all private catalog digests across legacy personal owners", async () => {
     const { ctx } = makeDigestCtx({
       publisherDocs: {
         "publishers:legacy-personal": {
@@ -2058,10 +4952,10 @@ describe("packages public queries", () => {
       viewerUserId: "users:viewer",
     });
 
-    expect(result.page.map((entry) => entry.name)).toEqual(["own-legacy-secret", "public-plugin"]);
+    expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
   });
 
-  it("allows owners to filter to only their private packages", async () => {
+  it("allows owners to explicitly browse published private packages", async () => {
     const { ctx, indexNames } = makeDigestCtx({
       pages: [
         {
@@ -2091,7 +4985,7 @@ describe("packages public queries", () => {
     expect(indexNames).toEqual(["by_active_channel_updated"]);
   });
 
-  it("allows org collaborators to list their private packages", async () => {
+  it("excludes private packages from catalog pages even for org collaborators", async () => {
     const { ctx } = makeDigestCtx({
       pages: [
         {
@@ -2117,7 +5011,7 @@ describe("packages public queries", () => {
       viewerUserId: "users:member",
     });
 
-    expect(result.page.map((entry) => entry.name)).toEqual(["secret-plugin", "public-plugin"]);
+    expect(result.page.map((entry) => entry.name)).toEqual(["public-plugin"]);
   });
 
   it("applies isOfficial filtering even with family and channel set", async () => {
@@ -2152,7 +5046,7 @@ describe("packages public queries", () => {
     expect(result.page.map((entry) => entry.name)).toEqual(["official-demo"]);
   });
 
-  it("uses the official index for official-only listings without a family filter", async () => {
+  it("walks current packages for Official-only listings without a family filter", async () => {
     const { ctx, indexNames, paginate } = makeDigestCtx({
       pages: [
         {
@@ -2169,26 +5063,19 @@ describe("packages public queries", () => {
     });
 
     expect(result.page.map((entry) => entry.name)).toEqual(["official-late"]);
-    expect(indexNames).toEqual(["by_active_official_updated"]);
+    expect(indexNames).toEqual(["by_active_updated"]);
     expect(paginate).toHaveBeenCalledTimes(1);
   });
 
-  it("filters private packages and capability flags in public search", async () => {
+  it("filters private packages in public search", async () => {
     const { ctx } = makeDigestCtx({
-      capabilityPages: [
+      pages: [
         {
           page: [
             makeDigest("secret-tools", {
               channel: "private",
-              executesCode: true,
-              capabilityTags: ["tools"],
-              capabilityTag: "tools",
             }),
-            makeDigest("tools-demo", {
-              executesCode: true,
-              capabilityTags: ["tools"],
-              capabilityTag: "tools",
-            }),
+            makeDigest("tools-demo"),
           ],
           isDone: true,
           continueCursor: "",
@@ -2198,32 +5085,93 @@ describe("packages public queries", () => {
 
     const result = await searchPublicHandler(ctx, {
       query: "demo",
-      executesCode: true,
-      capabilityTag: "tools",
       limit: 10,
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["tools-demo"]);
   });
 
-  it("allows owners to search their private packages", async () => {
+  it("excludes selected scan statuses from package search", async () => {
     const { ctx } = makeDigestCtx({
-      capabilityPages: [
+      pages: [
+        {
+          page: [
+            makeDigest("pending-demo", { scanStatus: "pending" }),
+            makeDigest("suspicious-demo", { scanStatus: "suspicious" }),
+            makeDigest("clean-demo", { scanStatus: "clean" }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "demo",
+      limit: 10,
+      excludedScanStatuses: ["pending", "suspicious"],
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["clean-demo"]);
+  });
+
+  it("does not let a fresh exact-name package headline over adopted matches at limit 1", async () => {
+    // Regression for #3054: the untrusted exact hit fills the direct-match
+    // slot, but it must not satisfy the collection quota, or the fallback
+    // scan never gathers the adopted alternative it is ranked against.
+    const { ctx } = makeDigestCtx({
+      exactDigests: [makeDigest("youtube")],
+      pages: [
+        {
+          page: [
+            makeDigest("youtube-transcript", {
+              stats: { downloads: 4200, installs: 800, stars: 12, versions: 3 },
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, { query: "youtube", limit: 1 });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["youtube-transcript"]);
+  });
+
+  it("keeps trusted exact-name matches on top at limit 1", async () => {
+    const { ctx } = makeDigestCtx({
+      exactDigests: [makeDigest("youtube", { isOfficial: true })],
+      pages: [
+        {
+          page: [
+            makeDigest("youtube-transcript", {
+              stats: { downloads: 4200, installs: 800, stars: 12, versions: 3 },
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, { query: "youtube", limit: 1 });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["youtube"]);
+  });
+
+  it("allows owners to explicitly search published private packages", async () => {
+    const { ctx } = makeDigestCtx({
+      pages: [
         {
           page: [
             makeDigest("secret-tools", {
               channel: "private",
               ownerUserId: "users:owner",
-              executesCode: true,
-              capabilityTags: ["tools"],
-              capabilityTag: "tools",
             }),
             makeDigest("other-secret-tools", {
               channel: "private",
               ownerUserId: "users:other",
-              executesCode: true,
-              capabilityTags: ["tools"],
-              capabilityTag: "tools",
             }),
           ],
           isDone: true,
@@ -2234,8 +5182,6 @@ describe("packages public queries", () => {
 
     const result = await searchForViewerInternalHandler(ctx, {
       query: "secret",
-      executesCode: true,
-      capabilityTag: "tools",
       channel: "private",
       limit: 10,
       viewerUserId: "users:owner",
@@ -2244,7 +5190,7 @@ describe("packages public queries", () => {
     expect(result.map((entry) => entry.package.name)).toEqual(["secret-tools"]);
   });
 
-  it("uses one bounded digest take for fallback search", async () => {
+  it("uses bounded topic and fallback digest takes for search", async () => {
     const { ctx, paginate, take } = makeDigestCtx({
       pages: [
         {
@@ -2268,12 +5214,132 @@ describe("packages public queries", () => {
 
     expect(result.map((entry) => entry.package.name)).toEqual(["needle-plugin"]);
     expect(paginate).not.toHaveBeenCalled();
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(take.mock.calls.length).toBeLessThanOrEqual(8);
+    expect(take).toHaveBeenCalledWith(20);
     expect(take).toHaveBeenCalledWith(50);
   });
 
-  it("does not let official status make unrelated packages eligible for search", async () => {
+  it("recalls plugins whose category matches the query", async () => {
+    const { ctx, tableNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("focused-helper", {
+              displayName: "Focused Helper",
+              summary: "Keeps projects tidy.",
+              pluginCategory: "runtime",
+              pluginCategoryTags: ["runtime"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "runtime",
+      family: "code-plugin",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["focused-helper"]);
+    expect(tableNames).toContain("packagePluginCategorySearchDigest");
+  });
+
+  it("does not use the fallback other category as search evidence", async () => {
+    const { ctx, tableNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("focused-helper", {
+              displayName: "Focused Helper",
+              summary: "Keeps projects tidy.",
+              pluginCategory: "other",
+              pluginCategoryTags: ["other"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "other",
+      family: "code-plugin",
+      limit: 10,
+    });
+
+    expect(result).toEqual([]);
+    expect(tableNames).not.toContain("packagePluginCategorySearchDigest");
+  });
+
+  it("uses partial author topics as plugin search evidence", async () => {
     const { ctx } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [
+            makeDigest("focused-helper", {
+              displayName: "Focused Helper",
+              summary: "Keeps projects tidy.",
+              topic: "gpu-development",
+              topics: ["GPU development"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "gpu",
+      family: "code-plugin",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["focused-helper"]);
+  });
+
+  it("prioritizes exact plugin topics ahead of bounded prefix recall", async () => {
+    const prefixTopics = Array.from({ length: 100 }, (_, index) =>
+      makeDigest(`react-prefix-${index}`, {
+        topic: `react-${index}`,
+        topics: [`React ${index}`],
+      }),
+    );
+    const exactTopic = makeDigest("react-exact", {
+      topic: "react",
+      topics: ["React"],
+    });
+    const { ctx } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [...prefixTopics, exactTopic],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "react",
+      family: "code-plugin",
+      limit: 1,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["react-exact"]);
+  });
+
+  it("does not let official or featured status make unrelated packages eligible for search", async () => {
+    const featured = makeDigest("featured-nostr", {
+      displayName: "Featured Nostr",
+      summary: "Protocol integration.",
+    });
+    const { ctx } = makeDigestCtx({
+      highlightedBadges: [{ packageId: featured.packageId, at: 100 }],
+      exactDigests: [featured],
       pages: [
         {
           page: [
@@ -2282,6 +5348,7 @@ describe("packages public queries", () => {
               isOfficial: true,
               summary: "Protocol integration.",
             }),
+            featured,
           ],
           isDone: true,
           continueCursor: "",
@@ -2368,24 +5435,22 @@ describe("packages public queries", () => {
     expect(result).toEqual([]);
   });
 
-  it("orders lexical matches before summary-only matches without exposing rank metadata", async () => {
+  it("orders matching official packages before stronger community matches", async () => {
+    const community = makeDigest("email", {
+      displayName: "Email",
+      summary: "Mailbox tools.",
+    });
+    const agentMail = makeDigest("agentmail", {
+      displayName: "AgentMail",
+      isOfficial: true,
+      summary: "Official email plugin and email channel for OpenClaw.",
+      topics: ["email", "inbox"],
+    });
     const { ctx } = makeDigestCtx({
+      officialDigests: [agentMail],
       pages: [
         {
-          page: [
-            makeDigest("official-helper", {
-              displayName: "Official Helper",
-              isOfficial: true,
-              summary: "Ghost CMS integration.",
-              updatedAt: 100,
-            }),
-            makeDigest("ghost-tools", {
-              displayName: "Ghost Tools",
-              isOfficial: false,
-              summary: "CMS helper.",
-              updatedAt: 1,
-            }),
-          ],
+          page: [community],
           isDone: true,
           continueCursor: "",
         },
@@ -2393,35 +5458,58 @@ describe("packages public queries", () => {
     });
 
     const result = await searchPublicHandler(ctx, {
-      query: "ghost",
-      limit: 10,
+      query: "email",
+      limit: 2,
     });
 
-    expect(result.map((entry) => entry.package.name)).toEqual(["ghost-tools", "official-helper"]);
+    expect(result.map((entry) => entry.package.name)).toEqual(["agentmail", "email"]);
     expect(result[0]).not.toHaveProperty("rankTier");
     expect(result[0]).not.toHaveProperty("matchReason");
   });
 
-  it("allows org collaborators to search their private packages", async () => {
+  it("orders matching featured packages before stronger community matches", async () => {
+    const community = makeDigest("email", {
+      displayName: "Email",
+      summary: "Mailbox tools.",
+    });
+    const featured = makeDigest("agentmail", {
+      displayName: "AgentMail",
+      summary: "Email inboxes for agents.",
+    });
     const { ctx } = makeDigestCtx({
-      capabilityPages: [
+      highlightedBadges: [{ packageId: featured.packageId, at: 100 }],
+      exactDigests: [community, featured],
+      pages: [
+        {
+          page: [community, featured],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "email",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["agentmail", "email"]);
+  });
+
+  it("allows org collaborators to explicitly search published private packages", async () => {
+    const { ctx } = makeDigestCtx({
+      pages: [
         {
           page: [
             makeDigest("secret-tools", {
               channel: "private",
               ownerUserId: "users:owner",
               ownerPublisherId: "publishers:org",
-              executesCode: true,
-              capabilityTags: ["tools"],
-              capabilityTag: "tools",
             }),
             makeDigest("other-secret-tools", {
               channel: "private",
               ownerUserId: "users:other",
               ownerPublisherId: "publishers:other",
-              executesCode: true,
-              capabilityTags: ["tools"],
-              capabilityTag: "tools",
             }),
           ],
           isDone: true,
@@ -2435,8 +5523,6 @@ describe("packages public queries", () => {
 
     const result = await searchForViewerInternalHandler(ctx, {
       query: "secret",
-      executesCode: true,
-      capabilityTag: "tools",
       channel: "private",
       limit: 10,
       viewerUserId: "users:member",
@@ -2445,11 +5531,11 @@ describe("packages public queries", () => {
     expect(result.map((entry) => entry.package.name)).toEqual(["secret-tools"]);
   });
 
-  it("uses the executesCode index for filtered public listings", async () => {
+  it("uses the active updated index for public listings", async () => {
     const { ctx, indexNames, tableNames } = makeDigestCtx({
       pages: [
         {
-          page: [makeDigest("exec-demo", { executesCode: true })],
+          page: [makeDigest("demo")],
           isDone: true,
           continueCursor: "",
         },
@@ -2457,26 +5543,19 @@ describe("packages public queries", () => {
     });
 
     const result = await listPublicPageHandler(ctx, {
-      executesCode: true,
       paginationOpts: { cursor: null, numItems: 10 },
     });
 
-    expect(result.page.map((entry) => entry.name)).toEqual(["exec-demo"]);
+    expect(result.page.map((entry) => entry.name)).toEqual(["demo"]);
     expect(tableNames).toEqual(["packageSearchDigest"]);
-    expect(indexNames).toEqual(["by_active_executes_updated"]);
+    expect(indexNames).toEqual(["by_active_updated"]);
   });
 
-  it("uses capability digests for capability-tagged package search", async () => {
+  it("ignores retired capability filters for package search", async () => {
     const { ctx, indexNames, tableNames } = makeDigestCtx({
-      capabilityPages: [
+      pages: [
         {
-          page: [
-            makeDigest("tools-demo", {
-              capabilityTag: "tools",
-              capabilityTags: ["tools"],
-              executesCode: true,
-            }),
-          ],
+          page: [makeDigest("tools-demo")],
           isDone: true,
           continueCursor: "",
         },
@@ -2488,11 +5567,27 @@ describe("packages public queries", () => {
       capabilityTag: "tools",
       executesCode: true,
       limit: 10,
+    } as Parameters<typeof searchPublicHandler>[1] & {
+      capabilityTag?: string;
+      executesCode?: boolean;
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["tools-demo"]);
-    expect(tableNames).toEqual(["packageCapabilitySearchDigest"]);
-    expect(indexNames).toEqual(["by_active_tag_executes_updated"]);
+    expect(new Set(tableNames)).toEqual(
+      new Set([
+        "packageSearchDigest",
+        "packageTopicSearchDigest",
+        "packagePluginCategorySearchDigest",
+      ]),
+    );
+    expect(new Set(indexNames)).toEqual(
+      new Set([
+        "by_active_topic_updated",
+        "by_active_category_updated",
+        "by_active_official_updated",
+        "by_active_updated",
+      ]),
+    );
   });
 
   it("uses plugin category digests for category-filtered listings", async () => {
@@ -2501,8 +5596,8 @@ describe("packages public queries", () => {
         {
           page: [
             makeDigest("api-demo", {
-              pluginCategory: "data",
-              pluginCategoryTags: ["data"],
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
               executesCode: true,
             }),
           ],
@@ -2513,14 +5608,883 @@ describe("packages public queries", () => {
     });
 
     const result = await listPublicPageHandler(ctx, {
-      category: "data",
-      executesCode: true,
+      category: "tools",
+      sort: "recommended",
       paginationOpts: { cursor: null, numItems: 10 },
     });
 
     expect(result.page.map((entry) => entry.name)).toEqual(["api-demo"]);
     expect(tableNames).toEqual(["packagePluginCategorySearchDigest"]);
-    expect(indexNames).toEqual(["by_active_category_executes_updated"]);
+    expect(indexNames).toEqual([
+      "by_active_recommended_score",
+      "by_active_recommended_score_version",
+      "by_active_recommended_score_version",
+      "by_active_category_recommended_score",
+    ]);
+  });
+
+  it("filters Templates by their stored category tags without using plugin indexes", async () => {
+    const officialTemplate = {
+      family: "template",
+      channel: "official",
+      isOfficial: true,
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    };
+    const { ctx, tableNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("@openclaw/travel-planner", {
+              ...officialTemplate,
+              categories: ["travel", "personal"],
+            }),
+            makeDigest("@openclaw/budget-coach", { ...officialTemplate, categories: ["finance"] }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "template",
+      category: "travel",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["@openclaw/travel-planner"]);
+    expect(tableNames).toEqual(["packageSearchDigest"]);
+  });
+
+  it.each([
+    { category: "finance", expected: ["@openclaw/budget-coach"] },
+    { category: "personal", expected: ["@openclaw/travel-planner"] },
+    { category: "governance", expected: [] },
+    { category: "marketing", expected: [] },
+  ])(
+    "filters Templates by the removed or unknown category $category without widening the page",
+    async ({ category, expected }) => {
+      const officialTemplate = {
+        family: "template",
+        channel: "official",
+        isOfficial: true,
+        ownerPublisherId: openClawPublisher._id,
+        ownerHandle: "openclaw",
+        ownerKind: "org",
+      };
+      const { ctx } = makeDigestCtx({
+        pages: [
+          {
+            page: [
+              makeDigest("@openclaw/travel-planner", {
+                ...officialTemplate,
+                categories: ["travel", "personal"],
+              }),
+              makeDigest("@openclaw/budget-coach", {
+                ...officialTemplate,
+                categories: ["finance"],
+              }),
+            ],
+            isDone: true,
+            continueCursor: "",
+          },
+        ],
+        publisherDocs: activeOpenClawPublisherDocs,
+      });
+
+      const result = await listPublicPageHandler(ctx, {
+        family: "template",
+        category,
+        paginationOpts: { cursor: null, numItems: 10 },
+      });
+
+      expect(result.page.map((entry) => entry.name)).toEqual(expected);
+    },
+  );
+
+  it("searches Templates within their stored category tags", async () => {
+    const officialTemplate = {
+      family: "template",
+      channel: "official",
+      isOfficial: true,
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    };
+    const { ctx, tableNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("@openclaw/travel-planner", { ...officialTemplate, categories: ["travel"] }),
+            makeDigest("@openclaw/travel-budget", { ...officialTemplate, categories: ["finance"] }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "travel",
+      family: "template",
+      category: "travel",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["@openclaw/travel-planner"]);
+    expect(tableNames).toContain("packageSearchDigest");
+    expect(tableNames).not.toContain("packagePluginCategorySearchDigest");
+  });
+
+  it("uses plugin category digest sort indexes for filtered listings", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("api-demo", {
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPublicPageHandler(ctx, {
+      category: "tools",
+      sort: "installs",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(indexNames).toEqual(["by_active_category_installs"]);
+  });
+
+  it("uses family-aware plugin category sort indexes for plugin browse sources", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("api-demo", {
+              family: "code-plugin",
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      category: "tools",
+      sort: "installs",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(indexNames).toEqual(["by_active_family_category_installs"]);
+  });
+
+  it("uses channel-aware plugin category download indexes", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("community-tools", {
+              channel: "community",
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPublicPageHandler(ctx, {
+      channel: "community",
+      category: "tools",
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(indexNames).toEqual(["by_active_channel_category_downloads"]);
+  });
+
+  it("uses a family-aware category sort index without excluding inherited Official results", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("api-demo", {
+              family: "code-plugin",
+              isOfficial: true,
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPageForViewerInternalHandler(ctx, {
+      family: "code-plugin",
+      isOfficial: true,
+      category: "tools",
+      sort: "installs",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(indexNames).toEqual(["by_active_family_category_installs"]);
+  });
+
+  it("resumes legacy category digest cursors on the updated index", async () => {
+    const legacyCursor = `pkgpage:${JSON.stringify({
+      cursor: "category:next",
+      offset: 0,
+      pageSize: 50,
+      done: false,
+      mode: "digest",
+    })}`;
+    const { ctx, indexNames } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("api-demo", {
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPublicPageHandler(ctx, {
+      category: "tools",
+      sort: "installs",
+      paginationOpts: { cursor: legacyCursor, numItems: 10 },
+    });
+
+    expect(indexNames).toEqual(["by_active_category_updated"]);
+  });
+
+  it("preserves family filters on sorted category digest pages", async () => {
+    const { ctx } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("bundle-tools", {
+              family: "bundle-plugin",
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+            makeDigest("code-tools", {
+              family: "code-plugin",
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      category: "tools",
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["code-tools"]);
+  });
+
+  it("uses topic digests so topic-filtered listings do not skip later matches", async () => {
+    const { ctx, indexNames, tableNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [makeDigest("newer-noise", { topics: ["notes"] })],
+          isDone: false,
+          continueCursor: "later",
+        },
+        {
+          page: [makeDigest("calendar-demo", { topics: ["calendar"] })],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      topicPages: [
+        {
+          page: [
+            makeDigest("calendar-demo", {
+              topic: "calendar",
+              topics: ["calendar", "Official"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      topic: " Calendar ",
+      sort: "recommended",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["calendar-demo"]);
+    expect(tableNames).toEqual(["packageTopicSearchDigest"]);
+    expect(indexNames).toEqual([
+      "by_active_recommended_score",
+      "by_active_recommended_score_version",
+      "by_active_recommended_score_version",
+      "by_active_topic_recommended_score",
+    ]);
+  });
+
+  it("uses family-aware topic digest sort indexes for filtered listings", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [makeDigest("calendar-demo", { topic: "calendar", topics: ["calendar"] })],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      topic: "calendar",
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(indexNames).toEqual(["by_active_family_topic_downloads"]);
+  });
+
+  it("keeps metadata recommendation fallback cursors on the updated digest index", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      packagePages: [
+        {
+          page: [makePackageDoc({ recommendedScore: undefined })],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      topicPages: [
+        {
+          page: [makeDigest("calendar-first", { topic: "calendar", topics: ["calendar"] })],
+          isDone: false,
+          continueCursor: "topic:next",
+        },
+        {
+          page: [makeDigest("calendar-second", { topic: "calendar", topics: ["calendar"] })],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      sort: "recommended",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+    const second = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      sort: "recommended",
+      paginationOpts: { cursor: first.continueCursor, numItems: 1 },
+    });
+
+    expect(first.page.map((entry) => entry.name)).toEqual(["calendar-first"]);
+    expect(second.page.map((entry) => entry.name)).toEqual(["calendar-second"]);
+    expect(indexNames).toEqual([
+      "by_active_recommended_score",
+      "by_active_topic_updated",
+      "by_active_topic_updated",
+    ]);
+  });
+
+  it("does not revive retired capability filters for topic-filtered listings", async () => {
+    const { ctx, indexNames } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [makeDigest("calendar-demo", { topic: "calendar", topics: ["calendar"] })],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      capabilityTag: "tools",
+      executesCode: true,
+      paginationOpts: { cursor: null, numItems: 10 },
+    } as Parameters<typeof listPublicPageHandler>[1] & {
+      capabilityTag?: string;
+      executesCode?: boolean;
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["calendar-demo"]);
+    expect(indexNames).toEqual(["by_active_topic_updated"]);
+  });
+
+  it("continues topic digest scans after filtering private packages", async () => {
+    const { ctx, paginate } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [
+            makeDigest("calendar-private", {
+              channel: "private",
+              topic: "calendar",
+              topics: ["calendar"],
+            }),
+          ],
+          isDone: false,
+          continueCursor: "topic:public",
+        },
+        {
+          page: [makeDigest("calendar-public", { topic: "calendar", topics: ["calendar"] })],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(first.page).toEqual([]);
+    expect(first.isDone).toBe(false);
+    expect(first.continueCursor).toMatch(/^pkgpage:/);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      paginationOpts: { cursor: first.continueCursor, numItems: 1 },
+    });
+
+    expect(second.page.map((entry) => entry.name)).toEqual(["calendar-public"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects invalid topic filters instead of returning an unfiltered listing", async () => {
+    const { ctx, tableNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [makeDigest("unfiltered-plugin")],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      topic: "!!!",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+
+    expect(result).toEqual({ page: [], isDone: true, continueCursor: "" });
+    expect(tableNames).toEqual([]);
+  });
+
+  it("scans topic digest pages until a combined category match is found", async () => {
+    const { ctx, indexNames, tableNames, paginate } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [
+            makeDigest("calendar-chat", {
+              topic: "calendar",
+              topics: ["calendar"],
+              pluginCategoryTags: ["channels"],
+            }),
+          ],
+          isDone: false,
+          continueCursor: "later",
+        },
+        {
+          page: [
+            makeDigest("calendar-api", {
+              topic: "calendar",
+              topics: ["calendar"],
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      category: "tools",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(first.page).toEqual([]);
+    expect(first.isDone).toBe(false);
+    expect(first.continueCursor).toMatch(/^pkgpage:/);
+    expect(tableNames).toEqual(["packageTopicSearchDigest"]);
+    expect(indexNames).toEqual(["by_active_topic_updated"]);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      category: "tools",
+      paginationOpts: { cursor: first.continueCursor, numItems: 1 },
+    });
+
+    expect(second.page.map((entry) => entry.name)).toEqual(["calendar-api"]);
+    expect(tableNames).toEqual(["packageTopicSearchDigest", "packageTopicSearchDigest"]);
+    expect(indexNames).toEqual(["by_active_topic_updated", "by_active_topic_updated"]);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds sparse combined-filter scans and resumes from the returned cursor", async () => {
+    const topicPages = Array.from({ length: 7 }, (_, index) => ({
+      page: [
+        makeDigest(index === 6 ? "calendar-api" : `calendar-noise-${index}`, {
+          topic: "calendar",
+          topics: ["calendar"],
+          pluginCategoryTags: [index === 6 ? "tools" : "channels"],
+        }),
+      ],
+      isDone: index === 6,
+      continueCursor: index === 6 ? "" : `topic:${index + 1}`,
+    }));
+    const { ctx, paginate } = makeDigestCtx({ topicPages });
+
+    let cursor: string | null = null;
+    for (let index = 0; index < 6; index += 1) {
+      const result = await listPublicPageHandler(ctx, {
+        topic: "calendar",
+        category: "tools",
+        paginationOpts: { cursor, numItems: 1 },
+      });
+      expect(result.page).toEqual([]);
+      expect(result.isDone).toBe(false);
+      expect(result.continueCursor.startsWith("pkgpage:")).toBe(true);
+      cursor = result.continueCursor;
+    }
+
+    const final = await listPublicPageHandler(ctx, {
+      topic: "calendar",
+      category: "tools",
+      paginationOpts: { cursor, numItems: 1 },
+    });
+
+    expect(final.page.map((entry) => entry.name)).toEqual(["calendar-api"]);
+    expect(final.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(7);
+  });
+
+  it("paginates official category plugins before community fallback", async () => {
+    const { ctx } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("community-security", {
+              isOfficial: false,
+              pluginCategory: "security",
+              pluginCategoryTags: ["security"],
+            }),
+            makeDigest("official-security", {
+              isOfficial: true,
+              pluginCategory: "security",
+              pluginCategoryTags: ["security"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      category: "security",
+      officialFirst: true,
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+    expect(first.page.map((entry) => entry.name)).toEqual(["official-security"]);
+    expect(first.isDone).toBe(false);
+
+    const second = await listPublicPageHandler(ctx, {
+      category: "security",
+      officialFirst: true,
+      paginationOpts: { cursor: first.continueCursor, numItems: 1 },
+    });
+    expect(second.page.map((entry) => entry.name)).toEqual(["community-security"]);
+    expect(second.isDone).toBe(false);
+
+    const third = await listPublicPageHandler(ctx, {
+      category: "security",
+      officialFirst: true,
+      paginationOpts: { cursor: second.continueCursor, numItems: 1 },
+    });
+    expect(third.page).toEqual([]);
+    expect(third.isDone).toBe(true);
+  });
+
+  it("does not advertise an empty community page after a full official category page", async () => {
+    const { ctx } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [
+            makeDigest("official-security", {
+              isOfficial: true,
+              pluginCategory: "security",
+              pluginCategoryTags: ["security"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      category: "security",
+      officialFirst: true,
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["official-security"]);
+    expect(result.isDone).toBe(true);
+    expect(result.continueCursor).toBe("");
+  });
+
+  it("keeps community continuation when the bounded probe is saturated by excluded rows", async () => {
+    const officialDigest = makeDigest("official-security", {
+      isOfficial: true,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const excludedCommunityDigests = Array.from({ length: 200 }, (_, index) =>
+      makeDigest(`pending-community-security-${index}`, {
+        scanStatus: "pending",
+        pluginCategory: "security",
+        pluginCategoryTags: ["security"],
+      }),
+    );
+    const { ctx, paginate, take } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [officialDigest],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      categoryRows: [officialDigest, ...excludedCommunityDigests],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      category: "security",
+      officialFirst: true,
+      excludedScanStatuses: ["pending"],
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["official-security"]);
+    expect(result.isDone).toBe(false);
+    expect(result.continueCursor).toMatch(/^pkgofficialfirst:/);
+    expect(paginate).not.toHaveBeenCalled();
+    expect(take).toHaveBeenCalledTimes(1);
+    expect(take).toHaveBeenCalledWith(200);
+  });
+
+  it("fills under-limit official-first category pages with community digests", async () => {
+    const officialDigest = makeDigest("official-security", {
+      isOfficial: true,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const firstCommunityDigest = makeDigest("community-security-one", {
+      isOfficial: false,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const secondCommunityDigest = makeDigest("community-security-two", {
+      isOfficial: false,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const { ctx, paginate, take } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [officialDigest],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      categoryRows: [officialDigest, firstCommunityDigest, secondCommunityDigest],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      category: "security",
+      officialFirst: true,
+      paginationOpts: { cursor: null, numItems: 3 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual([
+      "official-security",
+      "community-security-one",
+      "community-security-two",
+    ]);
+    expect(result.isDone).toBe(true);
+    expect(result.continueCursor).toBe("");
+    expect(paginate).not.toHaveBeenCalled();
+    expect(take).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps highlighted-only filtering while filling official-first category pages", async () => {
+    const officialHighlighted = makeDigest("official-highlighted-security", {
+      isOfficial: true,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const communityHighlighted = makeDigest("community-highlighted-security", {
+      isOfficial: false,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const communityUnhighlighted = makeDigest("community-unhighlighted-security", {
+      isOfficial: false,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const { ctx } = makeDigestCtx({
+      highlightedBadges: [
+        { packageId: officialHighlighted.packageId },
+        { packageId: communityHighlighted.packageId },
+      ],
+      exactDigests: [officialHighlighted, communityHighlighted],
+      categoryRows: [communityUnhighlighted],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      category: "security",
+      officialFirst: true,
+      highlightedOnly: true,
+      paginationOpts: { cursor: null, numItems: 3 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual([
+      "official-highlighted-security",
+      "community-highlighted-security",
+    ]);
+    expect(result.isDone).toBe(true);
+    expect(result.continueCursor).toBe("");
+  });
+
+  it("does not advertise unhighlighted community rows after a full highlighted official page", async () => {
+    const officialHighlighted = makeDigest("official-highlighted-security", {
+      isOfficial: true,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const communityUnhighlighted = makeDigest("community-unhighlighted-security", {
+      isOfficial: false,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const { ctx } = makeDigestCtx({
+      highlightedBadges: [{ packageId: officialHighlighted.packageId }],
+      exactDigests: [officialHighlighted],
+      categoryRows: [communityUnhighlighted],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      category: "security",
+      officialFirst: true,
+      highlightedOnly: true,
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["official-highlighted-security"]);
+    expect(result.isDone).toBe(true);
+    expect(result.continueCursor).toBe("");
+  });
+
+  it.each([
+    { topic: " Calendar ", storedTopic: "Calendar" },
+    { topic: "team calendar", storedTopic: "Team Calendar" },
+  ])(
+    "keeps Featured search results for normalized topic $topic",
+    async ({ topic, storedTopic }) => {
+      const featured = makeDigest("featured-calendar-plugin", {
+        displayName: "Calendar integration",
+        topics: [storedTopic],
+      });
+      const { ctx } = makeDigestCtx({
+        highlightedBadges: [{ packageId: featured.packageId, at: 100 }],
+        exactDigests: [featured],
+      });
+
+      const results = await searchPublicHandler(ctx, {
+        query: "calendar",
+        highlightedOnly: true,
+        topic,
+      });
+      expect(results.map((entry) => entry.package.name)).toEqual(["featured-calendar-plugin"]);
+    },
+  );
+
+  it("keeps an Official-first continuation without a second paginate", async () => {
+    const officialDigest = makeDigest("official-security", {
+      isOfficial: true,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const communityDigest = makeDigest("community-security", {
+      isOfficial: false,
+      pluginCategory: "security",
+      pluginCategoryTags: ["security"],
+    });
+    const { ctx, paginate, take } = makeDigestCtx({
+      categoryPages: [
+        {
+          page: [officialDigest],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      categoryRows: [officialDigest, communityDigest],
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "code-plugin",
+      category: "security",
+      officialFirst: true,
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result.page.map((entry) => entry.name)).toEqual(["official-security"]);
+    expect(result.isDone).toBe(false);
+    expect(result.continueCursor).toMatch(/^pkgofficialfirst:/);
+    expect(paginate).not.toHaveBeenCalled();
+    expect(take).toHaveBeenCalledTimes(1);
   });
 
   it("uses plugin category digests for category-filtered search", async () => {
@@ -2529,8 +6493,8 @@ describe("packages public queries", () => {
         {
           page: [
             makeDigest("api-demo", {
-              pluginCategory: "data",
-              pluginCategoryTags: ["data"],
+              pluginCategory: "tools",
+              pluginCategoryTags: ["tools"],
             }),
           ],
           isDone: true,
@@ -2541,17 +6505,324 @@ describe("packages public queries", () => {
 
     const result = await searchPublicHandler(ctx, {
       query: "api",
-      category: "data",
+      category: "tools",
       limit: 10,
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["api-demo"]);
-    expect(tableNames).toEqual(["packagePluginCategorySearchDigest"]);
-    expect(indexNames).toEqual(["by_active_category_updated"]);
+    expect(tableNames).toEqual([
+      "packagePluginCategorySearchDigest",
+      "packagePluginCategorySearchDigest",
+    ]);
+    expect(indexNames).toEqual([
+      "by_active_official_category_updated",
+      "by_active_category_updated",
+    ]);
+  });
+
+  it("uses topic digests for topic-filtered search", async () => {
+    const { ctx, indexNames, tableNames } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [
+            makeDigest("calendar-demo", {
+              topic: "calendar",
+              topics: ["calendar"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "calendar",
+      topic: "calendar",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["calendar-demo"]);
+    expect(tableNames).toContain("packageTopicSearchDigest");
+    expect(indexNames).toContain("by_active_topic_updated");
+  });
+
+  it("includes exact package-name matches in topic-filtered search", async () => {
+    const exactPkg = makePackageDoc({
+      _id: "packages:exact",
+      name: "demo-plugin",
+      normalizedName: "demo-plugin",
+    });
+    const exactDigest = makeDigest("demo-plugin", {
+      packageId: "packages:exact",
+      topics: ["calendar"],
+    });
+    const { ctx } = makeDigestCtx({
+      topicPages: [{ page: [], isDone: true, continueCursor: "" }],
+      exactPackages: [exactPkg],
+      exactDigests: [exactDigest],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "demo-plugin",
+      topic: "calendar",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["demo-plugin"]);
+  });
+
+  it("scans topic digest pages until a combined category search match is found", async () => {
+    const { ctx, paginate, take } = makeDigestCtx({
+      topicPages: [
+        {
+          page: Array.from({ length: 50 }, (_, index) =>
+            makeDigest(`calendar-chat-${index}`, {
+              topic: "calendar",
+              topics: ["calendar"],
+              pluginCategoryTags: ["channels"],
+            }),
+          ),
+          isDone: false,
+          continueCursor: "later",
+        },
+        {
+          page: [
+            makeDigest("calendar-api", {
+              topic: "calendar",
+              topics: ["calendar"],
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "calendar",
+      topic: "calendar",
+      category: "tools",
+      limit: 1,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["calendar-api"]);
+    expect(take).toHaveBeenCalledWith(500);
+    expect(paginate).not.toHaveBeenCalled();
+  });
+
+  it("ranks bounded candidates across families before applying the search limit", async () => {
+    const { ctx } = makeDigestCtx({
+      pages: [
+        {
+          page: [
+            makeDigest("skill-helper", {
+              family: "skill",
+              summary: "Calendar integration",
+            }),
+            makeDigest("official-plugin", {
+              family: "code-plugin",
+              isOfficial: true,
+              summary: "Calendar integration",
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, { query: "calendar", limit: 1 });
+    expect(result.map((entry) => entry.package.name)).toEqual(["official-plugin"]);
+  });
+
+  it("finds combined-filter hits across package families", async () => {
+    const noisePage = (family: "skill" | "code-plugin" | "bundle-plugin", page: number) =>
+      Array.from({ length: 50 }, (_, index) =>
+        makeDigest(`${family}-noise-${page}-${index}`, {
+          family,
+          topic: "calendar",
+          topics: ["calendar"],
+          pluginCategoryTags: ["channels"],
+        }),
+      );
+    const { ctx } = makeDigestCtx({
+      topicPagesByFamily: {
+        skill: [
+          { page: noisePage("skill", 1), isDone: false, continueCursor: "skill:2" },
+          { page: noisePage("skill", 2), isDone: false, continueCursor: "skill:3" },
+          { page: noisePage("skill", 3), isDone: true, continueCursor: "" },
+        ],
+        "code-plugin": [
+          {
+            page: noisePage("code-plugin", 1),
+            isDone: false,
+            continueCursor: "code:2",
+          },
+          {
+            page: noisePage("code-plugin", 2),
+            isDone: false,
+            continueCursor: "code:3",
+          },
+          { page: noisePage("code-plugin", 3), isDone: true, continueCursor: "" },
+        ],
+        "bundle-plugin": [
+          {
+            page: noisePage("bundle-plugin", 1),
+            isDone: false,
+            continueCursor: "bundle:2",
+          },
+          {
+            page: noisePage("bundle-plugin", 2),
+            isDone: false,
+            continueCursor: "bundle:3",
+          },
+          {
+            page: [
+              makeDigest("calendar-bundle-api", {
+                family: "bundle-plugin",
+                topic: "calendar",
+                topics: ["calendar"],
+                pluginCategoryTags: ["tools"],
+              }),
+            ],
+            isDone: true,
+            continueCursor: "",
+          },
+        ],
+      },
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "calendar",
+      topic: "calendar",
+      category: "tools",
+      limit: 1,
+    });
+    expect(result.map((entry) => entry.package.name)).toEqual(["calendar-bundle-api"]);
+  });
+
+  it("scans past the first combined-filter window", async () => {
+    const { ctx, paginate, take } = makeDigestCtx({
+      topicPages: [
+        {
+          page: Array.from({ length: 50 }, (_, index) =>
+            makeDigest(`calendar-skill-noise-${index}`, {
+              family: "skill",
+              topic: "calendar",
+              topics: ["calendar"],
+              pluginCategoryTags: ["channels"],
+            }),
+          ),
+          isDone: false,
+          continueCursor: "later",
+        },
+        {
+          page: [
+            makeDigest("calendar-skill-api", {
+              family: "skill",
+              topic: "calendar",
+              topics: ["calendar"],
+              pluginCategoryTags: ["tools"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "calendar",
+      topic: "calendar",
+      category: "tools",
+      limit: 1,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["calendar-skill-api"]);
+    expect(take).toHaveBeenCalledWith(500);
+    expect(paginate).not.toHaveBeenCalled();
+  });
+
+  it("bounds sparse combined-filter search scans", async () => {
+    const topicPages = Array.from({ length: 7 }, (_page, pageIndex) => ({
+      page: Array.from({ length: 50 }, (_digest, digestIndex) =>
+        makeDigest(`calendar-noise-${pageIndex}-${digestIndex}`, {
+          topic: "calendar",
+          topics: ["calendar"],
+          pluginCategoryTags: ["channels"],
+        }),
+      ),
+      isDone: pageIndex === 6,
+      continueCursor: pageIndex === 6 ? "" : `topic:${pageIndex + 1}`,
+    }));
+    const { ctx, paginate, take } = makeDigestCtx({ topicPages });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "calendar",
+      topic: "calendar",
+      category: "tools",
+      limit: 1,
+    });
+
+    expect(result).toEqual([]);
+    expect(paginate).not.toHaveBeenCalled();
+    expect(take).toHaveBeenCalledWith(20);
+    expect(take).toHaveBeenCalledWith(500);
+  });
+
+  it("recalls exact author topics without an explicit topic filter", async () => {
+    const { ctx, indexNames, tableNames } = makeDigestCtx({
+      topicPages: [
+        {
+          page: [
+            makeDigest("accelerated-helper", {
+              topic: "gpu-development",
+              topics: ["GPU development"],
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "GPU development",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["accelerated-helper"]);
+    expect(tableNames).toContain("packageTopicSearchDigest");
+    expect(indexNames).toContain("by_active_topic_updated");
+  });
+
+  it("rejects invalid topic filters instead of returning unfiltered search results", async () => {
+    const { ctx, tableNames } = makeDigestCtx({
+      pages: [
+        {
+          page: [makeDigest("unfiltered-plugin")],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "plugin",
+      topic: "!!!",
+      limit: 10,
+    });
+
+    expect(result).toEqual([]);
+    expect(tableNames).toEqual([]);
   });
 
   it("bounds fallback search to the first digest take window", async () => {
-    const olderMatch = makeDigest("demo-plugin", {
+    const olderMatch = makeDigest("old-package", {
+      displayName: "Old Package",
+      summary: "legacy helper",
       updatedAt: 10,
     });
     const { ctx, paginate, take } = makeDigestCtx({
@@ -2572,13 +6843,14 @@ describe("packages public queries", () => {
     });
 
     const result = await searchPublicHandler(ctx, {
-      query: "demo-plugin",
+      query: "legacy",
       limit: 10,
     });
 
     expect(result).toEqual([]);
     expect(paginate).not.toHaveBeenCalled();
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(take).toHaveBeenCalledTimes(4);
+    expect(take).toHaveBeenCalledWith(20);
     expect(take).toHaveBeenCalledWith(50);
   });
 
@@ -2603,7 +6875,7 @@ describe("packages public queries", () => {
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["demo-plugin"]);
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(take).toHaveBeenCalledTimes(4);
     expect(ctx.db.query).toHaveBeenCalledWith("packageSearchDigest");
   });
 
@@ -2630,8 +6902,47 @@ describe("packages public queries", () => {
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["runtime-demo"]);
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(take).toHaveBeenCalledTimes(4);
     expect(ctx.db.query).toHaveBeenCalledWith("packageSearchDigest");
+  });
+
+  it("includes display-name matches before digest scanning", async () => {
+    const displayDigest = makeDigest("vpai-plugin", {
+      packageId: "packages:vpai-plugin",
+      displayName: "Vibe Prospecting",
+      ownerHandle: "vibeprospecting",
+    });
+    const { ctx, searchIndexNames } = makeDigestCtx({
+      pages: [],
+      exactDigests: [displayDigest],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "vibe prospecting",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["vpai-plugin"]);
+    expect(searchIndexNames).toContain("search_by_display_name");
+  });
+
+  it("includes creator handle matches before digest scanning", async () => {
+    const ownerDigest = makeDigest("vpai-plugin", {
+      packageId: "packages:vpai-plugin",
+      displayName: "Vibe Prospecting",
+      ownerHandle: "vibeprospecting",
+    });
+    const { ctx } = makeDigestCtx({
+      pages: [],
+      exactDigests: [ownerDigest],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "@vibeprospecting",
+      limit: 10,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["vpai-plugin"]);
   });
 
   it("includes prefix package-name matches before digest scanning", async () => {
@@ -2655,7 +6966,7 @@ describe("packages public queries", () => {
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["demo-prefix"]);
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(take).toHaveBeenCalledTimes(4);
     expect(ctx.db.query).toHaveBeenCalledWith("packageSearchDigest");
   });
 
@@ -2690,14 +7001,14 @@ describe("packages public queries", () => {
       pages: [
         {
           page: [
-            makeDigest("demo-alpha", { updatedAt: 20 }),
-            makeDigest("demo-beta", { updatedAt: 10 }),
+            makeDigest("alpha", { displayName: "Alpha", summary: "useful demo", updatedAt: 20 }),
+            makeDigest("beta", { displayName: "Beta", summary: "useful demo", updatedAt: 10 }),
           ],
           isDone: false,
           continueCursor: "cursor:1",
         },
         {
-          page: [makeDigest("demo-gamma")],
+          page: [makeDigest("gamma", { displayName: "Gamma", summary: "useful demo" })],
           isDone: true,
           continueCursor: "",
         },
@@ -2705,12 +7016,13 @@ describe("packages public queries", () => {
     });
 
     const result = await searchPublicHandler(ctx, {
-      query: "demo",
+      query: "useful",
       limit: 2,
     });
 
-    expect(result.map((entry) => entry.package.name)).toEqual(["demo-alpha", "demo-beta"]);
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(result.map((entry) => entry.package.name)).toEqual(["alpha", "beta"]);
+    expect(take).toHaveBeenCalledTimes(4);
+    expect(take).toHaveBeenCalledWith(20);
     expect(take).toHaveBeenCalledWith(50);
   });
 
@@ -2768,18 +7080,17 @@ describe("packages public queries", () => {
   it("keeps public list pages to one paginated query per invocation", async () => {
     const { ctx, paginate } = makeDigestCtx({
       pages: Array.from({ length: 120 }, (_, index) => ({
-        page: [makeDigest(`noise-${index}`, { executesCode: false })],
+        page: [makeDigest(`noise-${index}`)],
         isDone: false,
         continueCursor: `cursor:${index + 1}`,
       })),
     });
 
     const result = await listPublicPageHandler(ctx, {
-      executesCode: true,
       paginationOpts: { cursor: null, numItems: 100 },
     });
 
-    expect(result.page).toEqual([]);
+    expect(result.page.map((entry) => entry.name)).toEqual(["noise-0"]);
     expect(result.isDone).toBe(false);
     expect(result.continueCursor).toBeTruthy();
     expect(paginate).toHaveBeenCalledTimes(1);
@@ -2808,11 +7119,12 @@ describe("packages public queries", () => {
 
     expect(result).toEqual([]);
     expect(paginate).not.toHaveBeenCalled();
-    expect(take).toHaveBeenCalledTimes(1);
+    expect(take).toHaveBeenCalledTimes(4);
+    expect(take).toHaveBeenCalledWith(20);
     expect(take).toHaveBeenCalledWith(200);
   });
 
-  it("uses the official index for no-family official search filters", async () => {
+  it("recalls explicit endorsements and scans current ownership for Official search", async () => {
     const { ctx, indexNames } = makeDigestCtx({
       pages: [
         {
@@ -2830,7 +7142,12 @@ describe("packages public queries", () => {
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["official-demo"]);
-    expect(indexNames).toEqual(["by_active_official_updated"]);
+    expect(indexNames).toEqual([
+      "by_active_official_updated",
+      "by_active_topic_updated",
+      "by_active_topic_updated",
+      "by_active_updated",
+    ]);
   });
 
   it("uses the channel index for no-family channel search filters", async () => {
@@ -2851,10 +7168,14 @@ describe("packages public queries", () => {
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["community-demo"]);
-    expect(indexNames).toEqual(["by_active_channel_updated"]);
+    expect(indexNames).toEqual([
+      "by_active_topic_updated",
+      "by_active_topic_updated",
+      "by_active_channel_updated",
+    ]);
   });
 
-  it("uses the combined channel and official index when both filters are set", async () => {
+  it("recalls explicit endorsements without treating the channel as the badge filter", async () => {
     const { ctx, indexNames } = makeDigestCtx({
       pages: [
         {
@@ -2878,7 +7199,12 @@ describe("packages public queries", () => {
     });
 
     expect(result.map((entry) => entry.package.name)).toEqual(["official-community-demo"]);
-    expect(indexNames).toEqual(["by_active_channel_official_updated"]);
+    expect(indexNames).toEqual([
+      "by_active_channel_official_updated",
+      "by_active_topic_updated",
+      "by_active_topic_updated",
+      "by_active_channel_updated",
+    ]);
   });
 
   it("blocks anonymous reads of private packages", async () => {
@@ -3023,6 +7349,7 @@ describe("packages public queries", () => {
     };
     const latestRelease = makeReleaseDoc({
       verification,
+      capabilities: { capabilityTags: ["legacy"], executesCode: true },
       source: {
         kind: "github",
         repo: "OpenViking/OpenViking",
@@ -3042,11 +7369,10 @@ describe("packages public queries", () => {
       latestRelease,
     });
 
-    await expect(
-      getByNameHandler(ctx, {
-        name: "@openviking/openclaw-plugin",
-      }),
-    ).resolves.toMatchObject({
+    const detail = await getByNameHandler(ctx, {
+      name: "@openviking/openclaw-plugin",
+    });
+    expect(detail).toMatchObject({
       package: {
         verification: { sourcePath: "openclaw-plugin" },
       },
@@ -3054,12 +7380,13 @@ describe("packages public queries", () => {
         verification: { sourcePath: "openclaw-plugin" },
       },
     });
-    await expect(
-      getVersionByNameHandler(ctx, {
-        name: "@openviking/openclaw-plugin",
-        version: "1.0.0",
-      }),
-    ).resolves.toMatchObject({
+    expect(detail?.latestRelease).not.toHaveProperty("capabilities");
+
+    const version = await getVersionByNameHandler(ctx, {
+      name: "@openviking/openclaw-plugin",
+      version: "1.0.0",
+    });
+    expect(version).toMatchObject({
       package: {
         verification: { sourcePath: "openclaw-plugin" },
       },
@@ -3067,6 +7394,7 @@ describe("packages public queries", () => {
         verification: { sourcePath: "openclaw-plugin" },
       },
     });
+    expect(version?.version).not.toHaveProperty("capabilities");
   });
 
   it("does not mark owner-readable blocked public packages as public download blocked", async () => {
@@ -3180,12 +7508,53 @@ describe("packages public queries", () => {
     expect(result?.latestRelease).toBeNull();
   });
 
+  it("hides package shells that only have pending unpublished releases", async () => {
+    const { ctx } = makePackageCtx({
+      pkg: makePackageDoc({
+        latestReleaseId: undefined,
+        latestVersionSummary: undefined,
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+      }),
+      latestRelease: null,
+    });
+
+    await expect(
+      getByNameHandler(ctx, {
+        name: "demo-plugin",
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("keeps published non-latest packages visible without latest pointers", async () => {
+    const { ctx } = makePackageCtx({
+      pkg: makePackageDoc({
+        latestReleaseId: undefined,
+        latestVersionSummary: undefined,
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+      }),
+      latestRelease: null,
+    });
+
+    await expect(
+      getByNameHandler(ctx, {
+        name: "demo-plugin",
+      }),
+    ).resolves.toMatchObject({
+      package: { name: "demo-plugin", latestVersion: null },
+      latestRelease: null,
+    });
+  });
+
   it("hides soft-deleted releases from public version lists", async () => {
     const { ctx, releaseIndexNames } = makePackageCtx({
       versionsPage: {
         page: [
           makeReleaseDoc({ version: "1.1.0", softDeletedAt: 10 }),
-          makeReleaseDoc({ _id: "packageReleases:demo-2", version: "1.0.0" }),
+          makeReleaseDoc({
+            _id: "packageReleases:demo-2",
+            version: "1.0.0",
+            capabilities: { capabilityTags: ["legacy"], executesCode: true },
+          }),
         ],
         isDone: true,
         continueCursor: "",
@@ -3198,7 +7567,150 @@ describe("packages public queries", () => {
     });
 
     expect(result.page.map((entry) => entry.version)).toEqual(["1.0.0"]);
+    expect(result.page[0]).not.toHaveProperty("capabilities");
     expect(releaseIndexNames).toContain("by_package_active_created");
+  });
+
+  it("keeps ClawPack storage ids on internal downloadable version projections", async () => {
+    const release = makeReleaseDoc({
+      files: [],
+      artifactKind: "npm-pack",
+      clawpackStorageId: "storage:clawpack",
+      clawpackSha256: "a".repeat(64),
+    });
+    const { ctx } = makePackageCtx({
+      pkg: makeOpenClawTemplatePackageDoc(),
+      latestRelease: release,
+      versionRelease: release,
+      versionsPage: {
+        page: [
+          release,
+          makeReleaseDoc({
+            _id: "packageReleases:legacy",
+            version: "0.9.0",
+            files: [],
+          }),
+        ],
+        isDone: true,
+        continueCursor: "",
+      },
+    });
+
+    const listed = await listVersionsForViewerInternalHandler(ctx, {
+      name: "@openclaw/demo-claw",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    const exact = await getVersionByNameForViewerInternalHandler(ctx, {
+      name: "@openclaw/demo-claw",
+      version: "1.0.0",
+    });
+
+    expect(listed.page[0]).toMatchObject({
+      version: "1.0.0",
+      clawpackStorageId: "storage:clawpack",
+    });
+    expect(exact?.version).toMatchObject({
+      version: "1.0.0",
+      clawpackStorageId: "storage:clawpack",
+    });
+    expect(listed.page[1]).not.toHaveProperty("clawpackStorageId");
+  });
+
+  it("fills public package version pages after skipping pending releases", async () => {
+    const releases: Array<Record<string, unknown>> = [
+      makeReleaseDoc({
+        _id: "packageReleases:pending",
+        version: "2.0.0",
+        publicationStatus: "pending",
+      }),
+      makeReleaseDoc({
+        _id: "packageReleases:published",
+        version: "1.0.0",
+      }),
+    ];
+    const paginateUnfiltered = vi.fn(
+      async ({ cursor, numItems }: { cursor: string | null; numItems: number }) => {
+        if (cursor !== null) {
+          throw new Error("A query can only invoke paginate once");
+        }
+        const start = cursor ? Number(cursor) : 0;
+        const page = releases.slice(start, start + numItems);
+        const next = start + page.length;
+        return {
+          page,
+          isDone: next >= releases.length,
+          continueCursor: next >= releases.length ? "" : String(next),
+        };
+      },
+    );
+    const paginatePublished = vi.fn(
+      async ({ cursor, numItems }: { cursor: string | null; numItems: number }) => {
+        const published = releases.filter(
+          (release) =>
+            release.publicationStatus === undefined || release.publicationStatus === "published",
+        );
+        const start = cursor ? Number(cursor) : 0;
+        const page = published.slice(start, start + numItems);
+        const next = start + page.length;
+        return {
+          page,
+          isDone: next >= published.length,
+          continueCursor: next >= published.length ? "" : String(next),
+        };
+      },
+    );
+    const releaseIndexNames: string[] = [];
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) =>
+          typeof id === "string" && id.startsWith("users:")
+            ? { _id: id, handle: id.split(":").pop() ?? "user" }
+            : null,
+        ),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() => makePackageDoc());
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn((indexName: string) => {
+                releaseIndexNames.push(indexName);
+                return {
+                  filter: vi.fn(() => ({
+                    order: vi.fn(() => ({
+                      paginate: paginatePublished,
+                    })),
+                  })),
+                  order: vi.fn(() => ({
+                    paginate: paginateUnfiltered,
+                  })),
+                };
+              }),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    const result = await listVersionsHandler(ctx as never, {
+      name: "demo-plugin",
+      paginationOpts: { cursor: null, numItems: 1 },
+    });
+
+    expect(result).toMatchObject({
+      page: [{ version: "1.0.0" }],
+      isDone: true,
+      continueCursor: "",
+    });
+    expect(paginatePublished).toHaveBeenCalledTimes(1);
+    expect(paginatePublished).toHaveBeenCalledWith({
+      cursor: null,
+      numItems: 1,
+      maximumRowsRead: 6,
+    });
+    expect(paginateUnfiltered).not.toHaveBeenCalled();
+    expect(releaseIndexNames).toEqual(["by_package_active_created"]);
   });
 
   it("soft-deletes packages and active releases for the owner", async () => {
@@ -3234,17 +7746,7 @@ describe("packages public queries", () => {
         updatedAt: expect.any(Number),
       }),
     );
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({
-        packageId: "packages:demo",
-        softDeletedAt: expect.any(Number),
-        updatedAt: expect.any(Number),
-      }),
-    );
-    const digestPatch = patch.mock.calls.find(([id]) => id === "packageSearchDigest:demo")?.[1];
-    expect(digestPatch).not.toHaveProperty("softDeletedBy");
-    expect(digestPatch).not.toHaveProperty("softDeletedByRole");
+
     expect(insert).toHaveBeenCalledWith(
       "auditLogs",
       expect.objectContaining({
@@ -3404,9 +7906,6 @@ describe("packages public queries", () => {
         updatedAt: expect.any(Number),
       }),
     );
-    const digestPatch = patch.mock.calls.find(([id]) => id === "packageSearchDigest:demo")?.[1];
-    expect(digestPatch).not.toHaveProperty("softDeletedBy");
-    expect(digestPatch).not.toHaveProperty("softDeletedByRole");
     expect(insert).toHaveBeenCalledWith(
       "auditLogs",
       expect.objectContaining({
@@ -3417,6 +7916,57 @@ describe("packages public queries", () => {
           ownerPublisherId: "publishers:org",
           releaseIds: ["packageReleases:demo-1", "packageReleases:demo-2"],
         }),
+      }),
+    );
+  });
+
+  it("does not restore owner-deleted releases with the whole package", async () => {
+    const { ctx, patch } = makeSoftDeletePackageCtx({
+      pkg: makePackageDoc({
+        softDeletedAt: 123,
+        softDeletedBy: "users:owner",
+        softDeletedByRole: "user",
+        latestReleaseId: undefined,
+        latestVersionSummary: undefined,
+        tags: {},
+      }),
+      releases: [
+        makeReleaseDoc({
+          _id: "packageReleases:ownerDeleted",
+          version: "2.0.0",
+          softDeletedAt: 100,
+          ownerDeletedAt: 100,
+          ownerDeletedBy: "users:owner",
+          distTags: ["latest"],
+          createdAt: 20,
+        }),
+        makeReleaseDoc({
+          _id: "packageReleases:restorable",
+          version: "1.0.0",
+          softDeletedAt: 123,
+          distTags: ["stable"],
+          createdAt: 10,
+        }),
+      ],
+    });
+
+    const result = await restorePackageInternalHandler(ctx, {
+      userId: "users:owner",
+      name: "demo-plugin",
+    });
+
+    expect(result).toMatchObject({ ok: true, releaseCount: 1, alreadyRestored: false });
+    expect(patch).not.toHaveBeenCalledWith("packageReleases:ownerDeleted", {
+      softDeletedAt: undefined,
+    });
+    expect(patch).toHaveBeenCalledWith("packageReleases:restorable", {
+      softDeletedAt: undefined,
+    });
+    expect(patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestReleaseId: "packageReleases:restorable",
+        latestVersionSummary: expect.objectContaining({ version: "1.0.0" }),
       }),
     );
   });
@@ -3549,46 +8099,6 @@ describe("packages public queries", () => {
     });
   });
 
-  it("syncs package search digests when packages are soft-deleted", async () => {
-    const { ctx, patch } = makeSoftDeletePackageCtx({
-      pkg: makePackageDoc({ capabilityTags: ["tools"] }),
-      packageSearchDigest: {
-        _id: "packageSearchDigest:demo",
-        packageId: "packages:demo",
-        softDeletedAt: undefined,
-      },
-      capabilityDigests: [
-        {
-          _id: "packageCapabilitySearchDigest:tools",
-          packageId: "packages:demo",
-          capabilityTag: "tools",
-          softDeletedAt: undefined,
-        },
-      ],
-    });
-
-    await expect(
-      softDeletePackageInternalHandler(ctx, {
-        userId: "users:owner",
-        name: "demo-plugin",
-      }),
-    ).resolves.toMatchObject({ ok: true, alreadyDeleted: false });
-
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({
-        softDeletedAt: expect.any(Number),
-        updatedAt: expect.any(Number),
-      }),
-    );
-    expect(patch).toHaveBeenCalledWith(
-      "packageCapabilitySearchDigest:tools",
-      expect.objectContaining({
-        softDeletedAt: expect.any(Number),
-      }),
-    );
-  });
-
   it("reserves private package placeholders without releases", async () => {
     const { ctx, insert } = makeReservePackageNameCtx();
 
@@ -3620,6 +8130,8 @@ describe("packages public queries", () => {
         isOfficial: false,
         tags: {},
         stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+        recommendedScore: 170,
+        recommendedScoreVersion: 4,
       }),
     );
     expect(insert).not.toHaveBeenCalledWith("packageReleases", expect.anything());
@@ -3724,15 +8236,6 @@ describe("packages public queries", () => {
       isOfficial: false,
       updatedAt: expect.any(Number),
     });
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:opik",
-      expect.objectContaining({
-        ownerUserId: "users:vincent",
-        ownerPublisherId: "publishers:opik",
-        channel: "community",
-        isOfficial: false,
-      }),
-    );
     expect(patch).not.toHaveBeenCalledWith(
       "packages:opik",
       expect.objectContaining({ stats: expect.anything() }),
@@ -3945,14 +8448,7 @@ describe("packages public queries", () => {
       runtimeId: "ivangdavila-whatsapp",
       updatedAt: expect.any(Number),
     });
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({
-        name: "ivangdavila-whatsapp",
-        normalizedName: "ivangdavila-whatsapp",
-        runtimeId: "ivangdavila-whatsapp",
-      }),
-    );
+
     expect(insert).toHaveBeenCalledWith(
       "auditLogs",
       expect.objectContaining({
@@ -4051,6 +8547,1194 @@ describe("packages public queries", () => {
         latestReleaseId: "packageReleases:new",
         tags: { latest: "packageReleases:new" },
         stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+      }),
+    );
+  });
+
+  it("rejects legacy OpenClaw authorization inside the release mutation", async () => {
+    const pkg = makePackageDoc({ family: "bundle-plugin" });
+    const token = {
+      _id: "packagePublishTokens:legacy",
+      packageId: pkg._id,
+      version: "1.0.0",
+      provider: "github-actions",
+      repository: "openclaw/openclaw",
+      repositoryId: "1",
+      repositoryOwner: "openclaw",
+      repositoryOwnerId: "2",
+      workflowFilename: "plugin-clawhub-release.yml",
+      environment: "clawhub-release",
+      expiresAt: Date.now() + 60_000,
+    };
+    const ctx = makeInsertReleaseCtx(pkg, [], {
+      [token._id]: token,
+    });
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        name: pkg.name,
+        displayName: pkg.displayName,
+        family: "bundle-plugin",
+        version: token.version,
+        changelog: "legacy release",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+        publicationStatus: "pending",
+        trustedPublishTokenId: token._id,
+      }),
+    ).rejects.toThrow("OpenClaw trusted publishes require authorization version 2");
+
+    expect(ctx.insert).not.toHaveBeenCalled();
+    expect(ctx.patch).not.toHaveBeenCalled();
+  });
+
+  it("atomically consumes a v2 trusted publish capability with the release insert", async () => {
+    const inventoryDigest = "d".repeat(64);
+    const pkg = makePackageDoc({ family: "bundle-plugin" });
+    const token = {
+      _id: "packagePublishTokens:1",
+      packageId: pkg._id,
+      version: "1.0.0",
+      provider: "github-actions",
+      repository: "openclaw/openclaw",
+      repositoryId: "1",
+      repositoryOwner: "openclaw",
+      repositoryOwnerId: "2",
+      workflowFilename: "plugin-clawhub-release.yml",
+      environment: "clawhub-release",
+      runId: "100",
+      runAttempt: "1",
+      sha: "c".repeat(40),
+      ref: "refs/tags/release-publish/tooling",
+      scope: "publish",
+      inventoryDigest,
+      authorizationVersion: 2,
+      authorizationTransactionKey: "exact-transaction",
+      authorizationKey: "exact-transaction:publish",
+      expiresAt: Date.now() + 60_000,
+    };
+    const trustedPublisher = {
+      _id: "packageTrustedPublishers:1",
+      packageId: pkg._id,
+      provider: token.provider,
+      repository: token.repository,
+      repositoryId: token.repositoryId,
+      repositoryOwner: token.repositoryOwner,
+      repositoryOwnerId: token.repositoryOwnerId,
+      workflowFilename: token.workflowFilename,
+      environment: token.environment,
+    };
+    const ctx = makeInsertReleaseCtx(pkg, [], {
+      "users:owner": { _id: "users:owner", role: "user" },
+      [token._id]: token,
+      [trustedPublisher._id]: trustedPublisher,
+    });
+    const args = {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      publishActor: {
+        kind: "github-actions" as const,
+        repository: token.repository,
+        workflow: token.workflowFilename,
+        runId: token.runId,
+        runAttempt: token.runAttempt,
+        sha: token.sha,
+      },
+      name: pkg.name,
+      displayName: pkg.displayName,
+      family: "bundle-plugin" as const,
+      version: token.version,
+      changelog: "authorized release",
+      tags: ["latest"],
+      summary: "demo",
+      files: [],
+      integritySha256: "abc123",
+      publicationStatus: "pending" as const,
+      trustedPublishTokenId: token._id,
+      trustedPublishInventoryDigest: inventoryDigest,
+    };
+
+    await expect(insertReleaseInternalHandler(ctx, args)).resolves.toMatchObject({
+      ok: true,
+      packageId: pkg._id,
+      releaseId: "packageReleases:new",
+      publicationStatus: "pending",
+    });
+    expect(ctx.patch).toHaveBeenCalledWith(token._id, {
+      consumedAt: expect.any(Number),
+    });
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packageReleases",
+      expect.objectContaining({
+        publicationStatus: "pending",
+        pendingPublication: expect.objectContaining({
+          trustedPublishTokenId: token._id,
+          trustedPublishInventoryDigest: inventoryDigest,
+          trustedPublishAuthorizationVersion: 2,
+        }),
+      }),
+    );
+
+    await expect(insertReleaseInternalHandler(ctx, args)).rejects.toThrow(
+      "Trusted publish authorization is missing, expired, or consumed",
+    );
+  });
+
+  it("creates pending package releases without updating public latest pointers", async () => {
+    const existingPackage = makePackageDoc({
+      latestReleaseId: "packageReleases:old",
+      latestVersionSummary: { version: "1.0.0" },
+      tags: { latest: "packageReleases:old" },
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+    });
+    const priorRelease = makeReleaseDoc({
+      _id: "packageReleases:old",
+      version: "1.0.0",
+      distTags: ["latest"],
+    });
+    const ctx = makeInsertReleaseCtx(existingPackage, [priorRelease]);
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        name: "demo-plugin",
+        displayName: "Demo Plugin",
+        family: "code-plugin",
+        version: "2.0.0",
+        publicationStatus: "pending",
+        changelog: "next",
+        tags: ["latest"],
+        summary: "pending summary",
+        files: [],
+        integritySha256: "pending-sha",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:new",
+      publicationStatus: "pending",
+      createdNewParent: false,
+    });
+
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packageReleases",
+      expect.objectContaining({
+        publicationStatus: "pending",
+        pendingPublication: expect.objectContaining({
+          tags: ["latest"],
+          displayName: "Demo Plugin",
+        }),
+      }),
+    );
+    expect(ctx.patch).not.toHaveBeenCalledWith("packages:demo", expect.anything());
+    expect(ctx.patch).not.toHaveBeenCalledWith("packageReleases:old", expect.anything());
+  });
+
+  it("publishes a pending package release by promoting the existing row", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const existingPackage = makePackageDoc({
+      latestReleaseId: "packageReleases:old",
+      latestVersionSummary: { version: "1.0.0" },
+      tags: { latest: "packageReleases:old" },
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+    });
+    const priorRelease = makeReleaseDoc({
+      _id: "packageReleases:old",
+      version: "1.0.0",
+      distTags: ["latest"],
+      publicationStatus: "published",
+    });
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      version: "2.0.0",
+      publicationStatus: "pending",
+      pendingPublication: {
+        displayName: "Demo Plugin",
+        tags: ["latest"],
+        channel: "community",
+        isOfficial: false,
+      },
+      distTags: ["latest"],
+      summary: "pending summary",
+      changelog: "next",
+      integritySha256: "pending-sha",
+      verification: { scanStatus: "pending" },
+      llmAnalysis: {
+        status: "clean",
+        verdict: "clean",
+        checkedAt: 1_700_000_000_000,
+      },
+    });
+    const ctx = makeInsertReleaseCtx(existingPackage, [priorRelease, pendingRelease], {
+      "packageReleases:pending": pendingRelease,
+      "packages:demo": existingPackage,
+    });
+
+    await expect(
+      publishPendingReleaseInternalHandler(ctx, {
+        releaseId: "packageReleases:pending",
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:pending",
+    });
+
+    expect(ctx.patch).toHaveBeenCalledWith("packageReleases:pending", {
+      publicationStatus: "published",
+      pendingPublication: undefined,
+      distTags: ["latest"],
+      verification: { scanStatus: "clean" },
+    });
+    await flushScheduledPackageReleaseTagCleanup(ctx);
+    expect(ctx.patch).toHaveBeenCalledWith("packageReleases:old", { distTags: [] });
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestReleaseId: "packageReleases:pending",
+        latestVersionSummary: expect.objectContaining({ version: "2.0.0" }),
+        tags: { latest: "packageReleases:pending" },
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 2 },
+        scanStatus: "clean",
+      }),
+    );
+  });
+
+  it("atomically revalidates staged v2 authorization during public promotion", async () => {
+    const inventoryDigest = "d".repeat(64);
+    const buildCtx = (options?: { revoked?: boolean; rotated?: boolean }) => {
+      const pkg = makePackageDoc({ family: "bundle-plugin" });
+      const token = {
+        _id: "packagePublishTokens:v2",
+        packageId: pkg._id,
+        version: "2.0.0",
+        provider: "github-actions",
+        repository: "openclaw/openclaw",
+        repositoryId: "1",
+        repositoryOwner: "openclaw",
+        repositoryOwnerId: "2",
+        workflowFilename: "plugin-clawhub-release.yml",
+        environment: "clawhub-release",
+        runId: "100",
+        runAttempt: "1",
+        sha: "c".repeat(40),
+        ref: "refs/tags/release-publish/tooling",
+        scope: "publish",
+        inventoryDigest,
+        authorizationVersion: 2,
+        consumedAt: 1_700_000_000_000,
+        revokedAt: options?.revoked ? 1_700_000_000_001 : undefined,
+        expiresAt: 1_700_000_000_000,
+      };
+      const trustedPublisher = {
+        _id: "packageTrustedPublishers:1",
+        packageId: pkg._id,
+        provider: token.provider,
+        repository: options?.rotated ? "openclaw/rotated" : token.repository,
+        repositoryId: token.repositoryId,
+        repositoryOwner: token.repositoryOwner,
+        repositoryOwnerId: token.repositoryOwnerId,
+        workflowFilename: token.workflowFilename,
+        environment: token.environment,
+      };
+      const pendingRelease = makeReleaseDoc({
+        _id: "packageReleases:pending-v2",
+        packageId: pkg._id,
+        version: token.version,
+        publicationStatus: "pending",
+        pendingPublication: {
+          displayName: "Demo Plugin",
+          tags: ["latest"],
+          channel: "community",
+          isOfficial: false,
+          trustedPublishTokenId: token._id,
+          trustedPublishInventoryDigest: inventoryDigest,
+          trustedPublishAuthorizationVersion: 2,
+        },
+      });
+      return {
+        ctx: makeInsertReleaseCtx(pkg, [pendingRelease], {
+          [pkg._id]: pkg,
+          [pendingRelease._id]: pendingRelease,
+          [token._id]: token,
+          [trustedPublisher._id]: trustedPublisher,
+        }),
+        releaseId: pendingRelease._id,
+      };
+    };
+
+    const valid = buildCtx();
+    await expect(
+      publishPendingReleaseInternalHandler(valid.ctx, {
+        releaseId: valid.releaseId,
+        trustedPublishTokenId: "packagePublishTokens:v2",
+        trustedPublishInventoryDigest: inventoryDigest,
+        trustedPublishAuthorizationVersion: 2,
+      }),
+    ).resolves.toMatchObject({ ok: true, releaseId: valid.releaseId });
+    expect(valid.ctx.patch).toHaveBeenCalledWith(
+      valid.releaseId,
+      expect.objectContaining({ publicationStatus: "published" }),
+    );
+
+    const revoked = buildCtx({ revoked: true });
+    await expect(
+      publishPendingReleaseInternalHandler(revoked.ctx, {
+        releaseId: revoked.releaseId,
+        trustedPublishTokenId: "packagePublishTokens:v2",
+        trustedPublishInventoryDigest: inventoryDigest,
+        trustedPublishAuthorizationVersion: 2,
+      }),
+    ).rejects.toThrow("Staged OpenClaw publish authorization no longer matches the release");
+    expect(revoked.ctx.patch).not.toHaveBeenCalled();
+
+    const rotated = buildCtx({ rotated: true });
+    await expect(
+      publishPendingReleaseInternalHandler(rotated.ctx, {
+        releaseId: rotated.releaseId,
+        trustedPublishTokenId: "packagePublishTokens:v2",
+        trustedPublishInventoryDigest: inventoryDigest,
+        trustedPublishAuthorizationVersion: 2,
+      }),
+    ).rejects.toThrow(
+      "Trusted publish authorization no longer matches the current trusted publisher",
+    );
+    expect(rotated.ctx.patch).not.toHaveBeenCalled();
+
+    const missingCallerBinding = buildCtx();
+    await expect(
+      publishPendingReleaseInternalHandler(missingCallerBinding.ctx, {
+        releaseId: missingCallerBinding.releaseId,
+      }),
+    ).rejects.toThrow("Staged OpenClaw publish authorization no longer matches the release");
+    expect(missingCallerBinding.ctx.patch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the current latest when finalizing an older package release", async () => {
+    const existingPackage = makePackageDoc({
+      latestReleaseId: "packageReleases:latest",
+      latestVersionSummary: { version: "2.0.0" },
+      tags: { latest: "packageReleases:latest" },
+      summary: "current summary",
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+    });
+    const latestRelease = makeReleaseDoc({
+      _id: "packageReleases:latest",
+      version: "2.0.0",
+      distTags: ["latest"],
+      publicationStatus: "published",
+    });
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      version: "1.0.1",
+      publicationStatus: "pending",
+      pendingPublication: {
+        displayName: "Demo Plugin v1",
+        tags: ["latest", "v1"],
+        channel: "community",
+        isOfficial: false,
+      },
+      distTags: ["latest", "v1"],
+      summary: "backport summary",
+      changelog: "backport",
+      integritySha256: "backport-sha",
+      verification: { scanStatus: "pending" },
+      llmAnalysis: {
+        status: "clean",
+        verdict: "clean",
+        checkedAt: 1_700_000_000_000,
+      },
+    });
+    const ctx = makeInsertReleaseCtx(existingPackage, [latestRelease, pendingRelease], {
+      "packageReleases:latest": latestRelease,
+      "packageReleases:pending": pendingRelease,
+      "packages:demo": existingPackage,
+    });
+
+    await publishPendingReleaseInternalHandler(ctx, {
+      releaseId: "packageReleases:pending",
+    });
+
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packageReleases:pending",
+      expect.objectContaining({
+        publicationStatus: "published",
+        distTags: ["v1"],
+      }),
+    );
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestReleaseId: "packageReleases:latest",
+        latestVersionSummary: { version: "2.0.0" },
+        summary: "current summary",
+        tags: {
+          latest: "packageReleases:latest",
+          v1: "packageReleases:pending",
+        },
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 2 },
+      }),
+    );
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("publishes a pending release without reading its file-heavy release history", async () => {
+    const priorRelease = makeReleaseDoc({
+      _id: "packageReleases:old",
+      version: "1.0.0",
+      distTags: ["latest"],
+      publicationStatus: "published",
+      extractedPackageJson: {
+        description: "x".repeat(190_000),
+      },
+    });
+    const unrelatedReleases = Array.from({ length: 91 }, (_, index) =>
+      makeReleaseDoc({
+        _id: `packageReleases:history-${index}`,
+        version: `0.0.${index}`,
+        distTags: [],
+        publicationStatus: "published",
+        extractedPackageJson: {
+          description: "x".repeat(190_000),
+        },
+      }),
+    );
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      version: "2.0.0",
+      publicationStatus: "pending",
+      pendingPublication: {
+        displayName: "Demo Plugin",
+        tags: ["latest"],
+        channel: "community",
+        isOfficial: false,
+      },
+      distTags: ["latest"],
+      summary: "pending summary",
+      changelog: "next",
+      integritySha256: "pending-sha",
+      verification: { scanStatus: "pending" },
+      llmAnalysis: {
+        status: "clean",
+        verdict: "clean",
+        checkedAt: 1_700_000_000_000,
+      },
+    });
+    const existingPackage = makePackageDoc({
+      latestReleaseId: "packageReleases:old",
+      latestVersionSummary: { version: "1.0.0" },
+      tags: { latest: "packageReleases:old" },
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 92 },
+    });
+    const allReleases = [priorRelease, ...unrelatedReleases, pendingRelease];
+    const ctx = makeInsertReleaseCtx(
+      existingPackage,
+      allReleases,
+      {
+        "packageReleases:old": priorRelease,
+        "packageReleases:pending": pendingRelease,
+        "packages:demo": existingPackage,
+      },
+      [],
+      undefined,
+      16 * 1024 * 1024,
+    );
+
+    await expect(
+      publishPendingReleaseInternalHandler(ctx, {
+        releaseId: "packageReleases:pending",
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:pending",
+    });
+
+    await flushScheduledPackageReleaseTagCleanup(ctx);
+    expect(ctx.patch).toHaveBeenCalledWith("packageReleases:old", { distTags: [] });
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestReleaseId: "packageReleases:pending",
+        tags: { latest: "packageReleases:pending" },
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 93 },
+      }),
+    );
+  });
+
+  it("publishes a pending release without hydrating every file-heavy tag owner", async () => {
+    const tagNames = ["latest", ...Array.from({ length: 89 }, (_, index) => `tag-${index}`)];
+    const priorReleases = tagNames.map((tag, index) =>
+      makeReleaseDoc({
+        _id: `packageReleases:old-${index}`,
+        version: `1.0.${index}`,
+        distTags: [tag],
+        publicationStatus: "published",
+        extractedPackageJson: {
+          description: "x".repeat(190_000),
+        },
+      }),
+    );
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      version: "2.0.0",
+      publicationStatus: "pending",
+      pendingPublication: {
+        displayName: "Demo Plugin",
+        tags: tagNames,
+        channel: "community",
+        isOfficial: false,
+      },
+      distTags: tagNames,
+      summary: "pending summary",
+      changelog: "next",
+      integritySha256: "pending-sha",
+      verification: { scanStatus: "pending" },
+      llmAnalysis: {
+        status: "clean",
+        verdict: "clean",
+        checkedAt: 1_700_000_000_000,
+      },
+    });
+    const packageTags = Object.fromEntries(
+      tagNames.map((tag, index) => [tag, `packageReleases:old-${index}`]),
+    );
+    const existingPackage = makePackageDoc({
+      latestReleaseId: "packageReleases:old-0",
+      latestVersionSummary: { version: "1.0.0" },
+      tags: packageTags,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: priorReleases.length },
+    });
+    const recordsById: Record<string, Record<string, unknown>> = Object.fromEntries(
+      [...priorReleases, pendingRelease].map((release) => [release._id, release]),
+    );
+    recordsById["packages:demo"] = existingPackage;
+    const ctx = makeInsertReleaseCtx(
+      existingPackage,
+      [...priorReleases, pendingRelease],
+      recordsById,
+      [],
+      undefined,
+      16 * 1024 * 1024,
+    );
+
+    await expect(
+      publishPendingReleaseInternalHandler(ctx, {
+        releaseId: "packageReleases:pending",
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:pending",
+    });
+
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledOnce();
+    expect(ctx.patch).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^packageReleases:old-/),
+      expect.anything(),
+    );
+    await flushScheduledPackageReleaseTagCleanup(ctx);
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(23);
+    expect(
+      ctx.patch.mock.calls.filter(([id]) => id.startsWith("packageReleases:old-")),
+    ).toHaveLength(90);
+  });
+
+  it("keeps a dist-tag when a later publish moves it back before cleanup runs", async () => {
+    const priorRelease = makeReleaseDoc({
+      _id: "packageReleases:old",
+      distTags: ["latest"],
+      publicationStatus: "published",
+    });
+    const pkg = makePackageDoc({
+      latestReleaseId: "packageReleases:old",
+      tags: { latest: "packageReleases:old" },
+    });
+    const ctx = makeInsertReleaseCtx(pkg, [priorRelease]);
+
+    await cleanupReassignedPackageReleaseTagsInternalHandler(ctx, {
+      packageId: "packages:demo",
+      assignments: [{ releaseId: "packageReleases:old", tags: ["latest"] }],
+    });
+
+    expect(ctx.patch).not.toHaveBeenCalledWith("packageReleases:old", expect.anything());
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("keeps the strict finalization result free of release ownership metadata", async () => {
+    const result = { ok: true, packageId: "packages:demo", releaseId: "packageReleases:existing" };
+    const runMutation = vi.fn(async (ref: unknown, args: unknown) => {
+      const name = getFunctionName(ref as FunctionReference<"mutation">);
+      if (name.endsWith("claimPackagePublishAttemptForFinalizationInternal"))
+        return {
+          status: "claimed",
+          attemptId: "publishAttempts:legacy",
+          packageInsertArgs: {},
+          packageFollowup: {},
+        };
+      if (name.endsWith("insertReleaseInternal")) return { ...result, reusedExistingRelease: true };
+      if (name.endsWith("recordPackagePublishAttemptFinalizedInternal"))
+        expect((args as { result: unknown }).result).toEqual(result);
+      return null;
+    });
+    await expect(
+      finalizePackagePublishAttemptInternalHandler(
+        { runMutation, scheduler: { runAfter: vi.fn() } } as never,
+        { attemptId: "publishAttempts:legacy" },
+      ),
+    ).resolves.toEqual(result);
+  });
+
+  it("releases release-backed finalization claims when pending promotion fails", async () => {
+    const promotionError = new Error("promotion failed");
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (typeof args === "object" && args !== null && "attemptId" in args && !("error" in args)) {
+        return {
+          status: "claimed",
+          attemptId: "publishAttempts:demo",
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          packageFollowup: {},
+        };
+      }
+      if (typeof args === "object" && args !== null && "releaseId" in args) {
+        throw promotionError;
+      }
+      if (typeof args === "object" && args !== null && "error" in args) {
+        return { attemptId: "publishAttempts:demo", status: "ready_to_finalize" };
+      }
+      throw new Error(`Unexpected mutation args ${JSON.stringify(args)}`);
+    });
+    const ctx = {
+      runMutation,
+      runQuery: vi.fn(async () => {
+        throw new Error("legacy insert recovery should not run for release-backed attempts");
+      }),
+    };
+
+    await expect(
+      finalizePackagePublishAttemptInternalHandler(ctx as never, {
+        attemptId: "publishAttempts:demo",
+      }),
+    ).rejects.toThrow("promotion failed");
+
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ releaseId: "packageReleases:pending" }),
+    );
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        attemptId: "publishAttempts:demo",
+        error: "promotion failed",
+      }),
+    );
+    expect(ctx.runQuery).not.toHaveBeenCalled();
+  });
+
+  it("rejects staged legacy OpenClaw attempts before public promotion", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (typeof args === "object" && args !== null && "attemptId" in args && !("error" in args)) {
+        return {
+          status: "claimed",
+          attemptId: "publishAttempts:demo",
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          packageFollowup: {
+            packageName: "demo-plugin",
+            version: "1.0.0",
+            trustedPublishTokenId: "packagePublishTokens:legacy",
+          },
+        };
+      }
+      if (typeof args === "object" && args !== null && "error" in args) {
+        return { attemptId: "publishAttempts:demo", status: "ready_to_finalize" };
+      }
+      throw new Error(`Unexpected mutation args ${JSON.stringify(args)}`);
+    });
+    const ctx = {
+      runMutation,
+      runQuery: vi.fn(async () => ({
+        _id: "packagePublishTokens:legacy",
+        repository: "openclaw/openclaw",
+      })),
+    };
+
+    await expect(
+      finalizePackagePublishAttemptInternalHandler(ctx as never, {
+        attemptId: "publishAttempts:demo",
+      }),
+    ).rejects.toThrow("OpenClaw trusted publishes require authorization version 2");
+
+    expect(runMutation).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ releaseId: "packageReleases:pending" }),
+    );
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        attemptId: "publishAttempts:demo",
+        error: "OpenClaw trusted publishes require authorization version 2",
+      }),
+    );
+    expect(ctx.runQuery).toHaveBeenCalledOnce();
+  });
+
+  it("keeps v2 releases pending until the exact parent succeeds", async () => {
+    const inventoryDigest = "d".repeat(64);
+    const token = makeOpenClawV2PublishToken(inventoryDigest);
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (typeof args === "object" && args !== null && "attemptId" in args && !("error" in args)) {
+        return {
+          status: "claimed",
+          attemptId: "publishAttempts:demo",
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          packageFollowup: {
+            packageName: "demo-plugin",
+            version: "1.0.0",
+            trustedPublishTokenId: token._id,
+            trustedPublishInventoryDigest: inventoryDigest,
+            trustedPublishAuthorizationVersion: 2,
+          },
+        };
+      }
+      if (typeof args === "object" && args !== null && "error" in args) {
+        return { attemptId: "publishAttempts:demo", status: "ready_to_finalize" };
+      }
+      throw new Error(`Unexpected mutation args ${JSON.stringify(args)}`);
+    });
+    const ctx = {
+      runMutation,
+      runQuery: vi.fn(async () => token),
+    };
+    vi.mocked(verifyOpenClawPublishAuthorization).mockRejectedValue(
+      new Error("OpenClaw release parent is not terminal; public publication remains pending"),
+    );
+
+    await expect(
+      finalizePackagePublishAttemptInternalHandler(ctx as never, {
+        attemptId: "publishAttempts:demo",
+      }),
+    ).rejects.toThrow("public publication remains pending");
+
+    expect(verifyOpenClawPublishAuthorization).toHaveBeenCalledWith(
+      expect.objectContaining({
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        inventoryDigest,
+        requiredParentState: "terminal",
+      }),
+    );
+    expect(runMutation).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ releaseId: "packageReleases:pending" }),
+    );
+  });
+
+  it("publishes a staged v2 release only after terminal parent authorization", async () => {
+    const inventoryDigest = "d".repeat(64);
+    const token = makeOpenClawV2PublishToken(inventoryDigest);
+    const authorization = {
+      identity: {
+        candidateRepository: token.candidateRepository,
+        candidateSha: token.candidateSha,
+        parentRepository: token.parentRepository,
+        parentWorkflow: token.parentWorkflow,
+        parentRunId: token.parentRunId,
+        parentRunAttempt: token.parentRunAttempt,
+      },
+      authorizationRoute: token.authorizationRoute,
+      artifactId: token.authorizationArtifactId,
+      artifactDigest: token.authorizationArtifactDigest,
+      transactionKey: "exact-transaction",
+    };
+    vi.mocked(verifyOpenClawPublishAuthorization).mockResolvedValue(authorization as never);
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (typeof args !== "object" || args === null) {
+        throw new Error(`Unexpected mutation args ${JSON.stringify(args)}`);
+      }
+      if ("attemptId" in args && !("result" in args) && !("error" in args)) {
+        return {
+          status: "claimed",
+          attemptId: "publishAttempts:demo",
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          packageFollowup: {
+            packageName: "demo-plugin",
+            version: "1.0.0",
+            trustedPublishTokenId: token._id,
+            trustedPublishInventoryDigest: inventoryDigest,
+            trustedPublishAuthorizationVersion: 2,
+          },
+        };
+      }
+      if ("releaseId" in args) {
+        return {
+          ok: true,
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+        };
+      }
+      return null;
+    });
+    const ctx = {
+      runMutation,
+      runQuery: vi.fn(async () => token),
+      scheduler: { runAfter: vi.fn() },
+    };
+
+    await expect(
+      finalizePackagePublishAttemptInternalHandler(ctx as never, {
+        attemptId: "publishAttempts:demo",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:pending",
+    });
+
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        releaseId: "packageReleases:pending",
+        trustedPublishTokenId: token._id,
+        trustedPublishInventoryDigest: inventoryDigest,
+        trustedPublishAuthorizationVersion: 2,
+      }),
+    );
+  });
+
+  it("fails closed when a staged v2 release loses its durable publish token", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (typeof args === "object" && args !== null && "attemptId" in args && !("error" in args)) {
+        return {
+          status: "claimed",
+          attemptId: "publishAttempts:demo",
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          packageFollowup: {
+            packageName: "demo-plugin",
+            version: "1.0.0",
+            trustedPublishInventoryDigest: "d".repeat(64),
+            trustedPublishAuthorizationVersion: 2,
+          },
+        };
+      }
+      if (typeof args === "object" && args !== null && "error" in args) {
+        return { attemptId: "publishAttempts:demo", status: "ready_to_finalize" };
+      }
+      throw new Error(`Unexpected mutation args ${JSON.stringify(args)}`);
+    });
+    const ctx = {
+      runMutation,
+      runQuery: vi.fn(),
+    };
+
+    await expect(
+      finalizePackagePublishAttemptInternalHandler(ctx as never, {
+        attemptId: "publishAttempts:demo",
+      }),
+    ).rejects.toThrow("Staged OpenClaw publish authorization token is missing");
+
+    expect(ctx.runQuery).not.toHaveBeenCalled();
+    expect(runMutation).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ releaseId: "packageReleases:pending" }),
+    );
+  });
+
+  it("recovers idempotent package publish results for the same owner", async () => {
+    const release = makeReleaseDoc({ integritySha256: "abc123" });
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() =>
+              makePackageDoc({
+                ownerUserId: "users:owner",
+                ownerPublisherId: "publishers:owner",
+              }),
+            );
+          }
+          if (table === "packageReleases") {
+            return indexedUnique(() => release);
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      findPackagePublishResultInternalHandler(ctx as never, {
+        name: "demo-plugin",
+        version: "1.0.0",
+        integritySha256: "abc123",
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:owner",
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:demo-1",
+    });
+  });
+
+  it("does not recover a Template publish result for different exact artifact bytes", async () => {
+    const ctx = {
+      db: {
+        query: vi.fn((table: string) =>
+          indexedUnique(() =>
+            table === "packages"
+              ? makePackageDoc({
+                  family: "template",
+                  ownerUserId: "users:owner",
+                  ownerPublisherId: "publishers:owner",
+                })
+              : makeReleaseDoc({
+                  integritySha256: "same-extracted-files",
+                  clawpackSha256: "a".repeat(64),
+                }),
+          ),
+        ),
+      },
+    };
+
+    await expect(
+      findPackagePublishResultInternalHandler(ctx as never, {
+        name: "demo-claw",
+        version: "1.0.0",
+        integritySha256: "same-extracted-files",
+        clawpackSha256: "b".repeat(64),
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:owner",
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("does not recover pending package publish results as public successes", async () => {
+    const release = makeReleaseDoc({
+      integritySha256: "abc123",
+      publicationStatus: "pending",
+    });
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() =>
+              makePackageDoc({
+                ownerUserId: "users:owner",
+                ownerPublisherId: "publishers:owner",
+              }),
+            );
+          }
+          if (table === "packageReleases") {
+            return indexedUnique(() => release);
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      findPackagePublishResultInternalHandler(ctx as never, {
+        name: "demo-plugin",
+        version: "1.0.0",
+        integritySha256: "abc123",
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:owner",
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("does not recover idempotent package publish results for another owner", async () => {
+    const ctx = {
+      db: {
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() =>
+              makePackageDoc({
+                ownerUserId: "users:other",
+                ownerPublisherId: "publishers:other",
+              }),
+            );
+          }
+          if (table === "packageReleases") {
+            throw new Error("release query should be skipped for owner mismatch");
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      findPackagePublishResultInternalHandler(ctx as never, {
+        name: "demo-plugin",
+        version: "1.0.0",
+        integritySha256: "abc123",
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:owner",
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("clears inferred catalog state when a publisher promotes a latest package release", async () => {
+    const ctx = makeInsertReleaseCtx(
+      makePackageDoc({
+        inferredCategories: ["tools"],
+        inferredTopics: ["Old inference"],
+        inferredFromReleaseId: "packageReleases:demo-1",
+        inferredCategoryConfidence: "high",
+        inferredTopicConfidence: "high",
+        inferredClassifierVersion: "taxonomy-prototype-v9",
+        inferredTopicClassifierVersion: "topic-prototype-v1",
+        inferredInputHash: "category-hash",
+        inferredTopicInputHash: "topic-hash",
+        inferredAt: 123,
+      }),
+    );
+
+    await insertReleaseInternalHandler(ctx, {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      name: "demo-plugin",
+      displayName: "Demo Plugin",
+      family: "code-plugin",
+      version: "1.0.1",
+      changelog: "replace catalog metadata",
+      tags: ["latest"],
+      summary: "demo",
+      categories: ["models"],
+      topics: ["Local models"],
+      files: [],
+      integritySha256: "abc123",
+    });
+
+    const packagePatch = ctx.patch.mock.calls.find(([id]) => id === "packages:demo")?.[1];
+    expect(packagePatch).toBeDefined();
+    for (const field of [
+      "inferredCategories",
+      "inferredTopics",
+      "inferredFromReleaseId",
+      "inferredCategoryConfidence",
+      "inferredTopicConfidence",
+      "inferredClassifierVersion",
+      "inferredTopicClassifierVersion",
+      "inferredInputHash",
+      "inferredTopicInputHash",
+      "inferredAt",
+    ]) {
+      expect(packagePatch).toHaveProperty(field, undefined);
+    }
+  });
+
+  it("uses the latest tag when the version summary and release pointer are stale", async () => {
+    const existingPackage = makePackageDoc({
+      latestReleaseId: "packageReleases:stale",
+      latestVersionSummary: undefined,
+      tags: { latest: "packageReleases:latest" },
+      summary: "current summary",
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+    });
+    const staleRelease = makeReleaseDoc({
+      _id: "packageReleases:stale",
+      version: "1.0.0",
+      distTags: [],
+    });
+    const latestRelease = makeReleaseDoc({
+      _id: "packageReleases:latest",
+      version: "2.0.0",
+      distTags: ["latest"],
+    });
+    const ctx = makeInsertReleaseCtx(existingPackage, [staleRelease, latestRelease]);
+
+    await insertReleaseInternalHandler(ctx, {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      name: "demo-plugin",
+      displayName: "Demo Plugin v1",
+      family: "code-plugin",
+      version: "1.5.0",
+      changelog: "backport",
+      tags: ["latest", "v1"],
+      summary: "backport summary",
+      files: [],
+      integritySha256: "backport-sha",
+    });
+
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packageReleases",
+      expect.objectContaining({
+        version: "1.5.0",
+        distTags: ["v1"],
+      }),
+    );
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestReleaseId: "packageReleases:stale",
+        latestVersionSummary: undefined,
+        summary: "current summary",
+        tags: {
+          latest: "packageReleases:latest",
+          v1: "packageReleases:new",
+        },
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 2 },
+      }),
+    );
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("publishes suspicious prepublication plugin results with a suspicious scan status", async () => {
+    const ctx = makeInsertReleaseCtx(makePackageDoc());
+    const llmAnalysis = {
+      status: "completed",
+      verdict: "suspicious",
+      summary: "Review before installing.",
+      checkedAt: 123,
+    };
+
+    await insertReleaseInternalHandler(ctx, {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      name: "demo-plugin",
+      displayName: "Demo Plugin",
+      family: "code-plugin",
+      version: "1.0.1",
+      changelog: "reviewed release",
+      tags: ["latest"],
+      summary: "demo",
+      verification: { tier: "structural", scanStatus: "pending" },
+      llmAnalysis,
+      files: [],
+      integritySha256: "abc123",
+      sha256hash: "abc123",
+    });
+
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packageReleases",
+      expect.objectContaining({
+        llmAnalysis,
+        verification: expect.objectContaining({ scanStatus: "suspicious" }),
+      }),
+    );
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        scanStatus: "suspicious",
+        verification: expect.objectContaining({ scanStatus: "suspicious" }),
       }),
     );
   });
@@ -4336,6 +10020,390 @@ describe("packages public queries", () => {
     expect(ctx.insert).toHaveBeenCalledWith("packageReleases", expect.anything());
   });
 
+  it("pins newly created Template packages to the current profile policy", async () => {
+    const ctx = makeInsertReleaseCtx(null);
+
+    await insertReleaseInternalHandler(ctx, {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      ownerPublisherId: openClawPublisher._id,
+      name: "@openclaw/demo-claw",
+      displayName: "Demo Template",
+      family: "claw",
+      version: "1.0.0",
+      changelog: "init",
+      tags: ["latest"],
+      summary: "demo",
+      files: [],
+      integritySha256: "abc123",
+    });
+
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packages",
+      expect.objectContaining({
+        family: "claw",
+        clawProfilePolicyVersion: 1,
+      }),
+    );
+  });
+
+  it("publishes a Template in the community channel when its owner is not Official", async () => {
+    const ctx = makeInsertReleaseCtx(
+      null,
+      [],
+      { [openClawPublisher._id]: openClawPublisher },
+      [],
+      undefined,
+      undefined,
+      [],
+    );
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: openClawPublisher._id,
+        name: "@openclaw/demo-claw",
+        displayName: "Demo Template",
+        family: "template",
+        version: "1.0.0",
+        changelog: "init",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+      }),
+    ).resolves.toMatchObject({ ok: true, packageId: "packages:new" });
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packages",
+      expect.objectContaining({ family: "claw", channel: "community", isOfficial: false }),
+    );
+  });
+
+  it("keeps plugin release admission available after its publisher loses Official status", async () => {
+    const ctx = makeInsertReleaseCtx(
+      null,
+      [],
+      { [openClawPublisher._id]: openClawPublisher },
+      [],
+      undefined,
+      undefined,
+      [],
+    );
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: openClawPublisher._id,
+        name: "@openclaw/demo-plugin",
+        displayName: "Demo Plugin",
+        family: "code-plugin",
+        version: "1.0.0",
+        changelog: "init",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+      }),
+    ).resolves.toMatchObject({ ok: true, packageId: "packages:new" });
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packages",
+      expect.objectContaining({ channel: "community", isOfficial: false }),
+    );
+  });
+
+  it("rejects a Template release whose @openclaw name is owned by another publisher", async () => {
+    const ctx = makeInsertReleaseCtx(null, [], {
+      "publishers:other": { _id: "publishers:other", kind: "org", handle: "other" },
+    });
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:other",
+        name: "@openclaw/demo-claw",
+        displayName: "Demo Template",
+        family: "template",
+        version: "1.0.0",
+        changelog: "init",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+      }),
+    ).rejects.toThrow('Package scope "@openclaw" must match selected owner "@other"');
+    expect(ctx.insert).not.toHaveBeenCalledWith("packages", expect.anything());
+  });
+
+  it("publishes a Template under its matching third-party organization", async () => {
+    const ctx = makeInsertReleaseCtx(null, [], {
+      "publishers:other": { _id: "publishers:other", kind: "org", handle: "other" },
+    });
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:other",
+        name: "@other/demo-claw",
+        displayName: "Demo Template",
+        family: "template",
+        version: "1.0.0",
+        changelog: "init",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+      }),
+    ).resolves.toMatchObject({ ok: true, packageId: "packages:new" });
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packages",
+      expect.objectContaining({ family: "claw", channel: "community", isOfficial: false }),
+    );
+  });
+
+  it("keeps the existing user-owned Template publication path without a publisher row", async () => {
+    const ctx = makeInsertReleaseCtx(null);
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        name: "legacy-claw",
+        displayName: "Legacy Template",
+        family: "template",
+        version: "1.0.0",
+        changelog: "init",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+      }),
+    ).resolves.toMatchObject({ ok: true, packageId: "packages:new" });
+    expect(ctx.insert).toHaveBeenCalledWith(
+      "packages",
+      expect.objectContaining({ family: "claw", channel: "community", isOfficial: false }),
+    );
+  });
+
+  it("pins a reserved package when its first published release is a Template", async () => {
+    const reservation = makeOpenClawTemplatePackageDoc({
+      family: "code-plugin",
+      latestReleaseId: undefined,
+      latestVersionSummary: undefined,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    const ctx = makeInsertReleaseCtx(reservation);
+
+    await insertReleaseInternalHandler(ctx, {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      ownerPublisherId: openClawPublisher._id,
+      name: "@openclaw/demo-claw",
+      displayName: "Demo Template",
+      family: "template",
+      version: "1.0.0",
+      changelog: "init",
+      tags: ["latest"],
+      summary: "demo",
+      files: [],
+      integritySha256: "abc123",
+    });
+
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        family: "claw",
+        clawProfilePolicyVersion: 1,
+      }),
+    );
+  });
+
+  it("pins a reserved package when its pending first Template release is published", async () => {
+    const reservation = makeOpenClawTemplatePackageDoc({
+      family: "code-plugin",
+      latestReleaseId: undefined,
+      latestVersionSummary: undefined,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      packageId: "packages:demo",
+      publicationStatus: "pending",
+      pendingPublication: {
+        family: "template",
+        displayName: "Demo Template",
+        tags: ["latest"],
+      },
+    });
+    const ctx = makeInsertReleaseCtx(reservation, [pendingRelease], {
+      "packages:demo": reservation,
+      "packageReleases:pending": pendingRelease,
+    });
+
+    await publishPendingReleaseInternalHandler(ctx, {
+      releaseId: "packageReleases:pending",
+    });
+
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        family: "claw",
+        clawProfilePolicyVersion: 1,
+      }),
+    );
+  });
+
+  it("finalizes a pending user-owned Template without a publisher row", async () => {
+    const reservation = makePackageDoc({
+      name: "legacy-claw",
+      normalizedName: "legacy-claw",
+      family: "code-plugin",
+      latestReleaseId: undefined,
+      latestVersionSummary: undefined,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      packageId: "packages:demo",
+      publicationStatus: "pending",
+      pendingPublication: {
+        family: "template",
+        displayName: "Legacy Template",
+        tags: ["latest"],
+      },
+    });
+    const ctx = makeInsertReleaseCtx(reservation, [pendingRelease], {
+      "packages:demo": reservation,
+      "packageReleases:pending": pendingRelease,
+    });
+
+    await expect(
+      publishPendingReleaseInternalHandler(ctx, { releaseId: "packageReleases:pending" }),
+    ).resolves.toMatchObject({ ok: true, releaseId: "packageReleases:pending" });
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packageReleases:pending",
+      expect.objectContaining({ publicationStatus: "published" }),
+    );
+  });
+
+  it("does not finalize a pending Template after its reserved package has a different owner", async () => {
+    const reservation = makePackageDoc({
+      name: "@openclaw/demo-claw",
+      normalizedName: "@openclaw/demo-claw",
+      ownerPublisherId: "publishers:other",
+      family: "code-plugin",
+      latestReleaseId: undefined,
+      latestVersionSummary: undefined,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    const pendingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      packageId: "packages:demo",
+      publicationStatus: "pending",
+      pendingPublication: {
+        family: "template",
+        displayName: "Demo Template",
+        tags: ["latest"],
+      },
+    });
+    const ctx = makeInsertReleaseCtx(reservation, [pendingRelease], {
+      "packages:demo": reservation,
+      "packageReleases:pending": pendingRelease,
+      "publishers:other": { _id: "publishers:other", kind: "org", handle: "other" },
+    });
+
+    await expect(
+      publishPendingReleaseInternalHandler(ctx, { releaseId: "packageReleases:pending" }),
+    ).rejects.toThrow('Package scope "@openclaw" must match selected owner "@other"');
+    expect(ctx.patch).not.toHaveBeenCalled();
+  });
+
+  it.each(["deletedAt", "deactivatedAt"] as const)(
+    "does not finalize a pending Template when its publisher has %s",
+    async (inactiveField) => {
+      const reservation = makeOpenClawTemplatePackageDoc({
+        family: "code-plugin",
+        latestReleaseId: undefined,
+        latestVersionSummary: undefined,
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+      });
+      const pendingRelease = makeReleaseDoc({
+        _id: "packageReleases:pending",
+        publicationStatus: "pending",
+        pendingPublication: { family: "template", displayName: "Demo Template", tags: ["latest"] },
+      });
+      const ctx = makeInsertReleaseCtx(reservation, [pendingRelease], {
+        "packages:demo": reservation,
+        "packageReleases:pending": pendingRelease,
+        [openClawPublisher._id]: { ...openClawPublisher, [inactiveField]: 123 },
+      });
+
+      await expect(
+        publishPendingReleaseInternalHandler(ctx, { releaseId: "packageReleases:pending" }),
+      ).rejects.toThrow("Template package owner publisher is unavailable");
+      expect(ctx.patch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("finalizes a staged Template after @openclaw loses Official status", async () => {
+    const reservation = makeOpenClawTemplatePackageDoc({
+      family: "code-plugin",
+      latestReleaseId: undefined,
+      latestVersionSummary: undefined,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    const officialPublisherIds = [openClawPublisher._id];
+    const recordsById = {
+      "packages:demo": reservation,
+      [openClawPublisher._id]: openClawPublisher,
+    } as Record<string, Record<string, unknown>>;
+    const ctx = makeInsertReleaseCtx(
+      reservation,
+      [],
+      recordsById,
+      [],
+      undefined,
+      undefined,
+      officialPublisherIds,
+    );
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: openClawPublisher._id,
+        name: "@openclaw/demo-claw",
+        displayName: "Demo Template",
+        family: "template",
+        version: "1.0.0",
+        changelog: "init",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "abc123",
+        publicationStatus: "pending",
+      }),
+    ).resolves.toMatchObject({ publicationStatus: "pending" });
+    const pendingInsert = ctx.insert.mock.calls.find(([table]) => table === "packageReleases");
+    if (!pendingInsert) throw new Error("Expected a staged Template release");
+    recordsById["packageReleases:new"] = makeReleaseDoc({
+      ...pendingInsert[1],
+      _id: "packageReleases:new",
+    });
+    officialPublisherIds.length = 0;
+
+    await expect(
+      publishPendingReleaseInternalHandler(ctx, { releaseId: "packageReleases:new" }),
+    ).resolves.toMatchObject({ ok: true, releaseId: "packageReleases:new" });
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packageReleases:new",
+      expect.objectContaining({ publicationStatus: "published" }),
+    );
+  });
+
   it("preserves trusted GitHub Actions package publishes without org membership", async () => {
     const ctx = makeInsertReleaseCtx(
       makePackageDoc({
@@ -4386,19 +10454,9 @@ describe("packages public queries", () => {
   it("rejects package scopes that do not match the selected owner handle", async () => {
     const runMutation = vi.fn();
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:vintageayu",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:vintageayu",
-          role: "user",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        }),
+      runQuery: makePublishActorQuery({ _id: "users:vintageayu" }, "user"),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -4487,7 +10545,7 @@ describe("packages public queries", () => {
         actorUserId: "users:owner",
         ownerUserId: "users:owner",
         name: "dronzerclaw",
-        displayName: "Dronzer Claw",
+        displayName: "Dronzer Template",
         family: "code-plugin",
         version: "1.0.0",
         changelog: "init",
@@ -4516,7 +10574,7 @@ describe("packages public queries", () => {
         actorUserId: "users:owner",
         ownerUserId: "users:owner",
         name: "dronzerclaw",
-        displayName: "Dronzer Claw",
+        displayName: "Dronzer Template",
         family: "code-plugin",
         version: "1.0.0",
         changelog: "init",
@@ -4760,13 +10818,19 @@ describe("packages public queries", () => {
     );
   });
 
-  it("does not overwrite capability search fields for non-latest releases", async () => {
+  it("does not overwrite latest package metadata for non-latest releases", async () => {
     const ctx = makeInsertReleaseCtx(
       makePackageDoc({
-        capabilityTags: ["channel:chat"],
-        executesCode: true,
         tags: { latest: "packageReleases:demo-1" },
         latestReleaseId: "packageReleases:demo-1",
+        latestVersionSummary: {
+          version: "1.0.0",
+          createdAt: 1,
+          changelog: "latest",
+          compatibility: null,
+          verification: null,
+          artifact: null,
+        },
         stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
       }),
     );
@@ -4783,23 +10847,23 @@ describe("packages public queries", () => {
       summary: "demo",
       files: [],
       integritySha256: "abc123",
-      capabilities: { capabilityTags: ["legacy"], executesCode: false },
     });
 
-    expect(ctx.patch).toHaveBeenCalledWith(
-      "packages:demo",
+    const packagePatch = ctx.patch.mock.calls.find(([id]) => id === "packages:demo")?.[1];
+    expect(packagePatch).toEqual(
       expect.objectContaining({
-        capabilityTags: ["channel:chat"],
-        executesCode: true,
+        latestReleaseId: "packageReleases:demo-1",
+        latestVersionSummary: expect.objectContaining({ version: "1.0.0" }),
       }),
     );
+    expect(packagePatch).not.toHaveProperty("capabilityTags");
+    expect(packagePatch).not.toHaveProperty("capabilities");
+    expect(packagePatch).not.toHaveProperty("executesCode");
   });
 
-  it("adds artifact capability tags for promoted ClawPack releases", async () => {
+  it("adds artifact summary for promoted ClawPack releases", async () => {
     const ctx = makeInsertReleaseCtx(
       makePackageDoc({
-        capabilityTags: ["channel:chat"],
-        executesCode: true,
         tags: { latest: "packageReleases:demo-1" },
         latestReleaseId: "packageReleases:demo-1",
         stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
@@ -4818,6 +10882,7 @@ describe("packages public queries", () => {
       summary: "demo",
       files: [],
       integritySha256: "abc123",
+      sha256hash: "legacy-zip-sha",
       artifactKind: "npm-pack",
       clawpackStorageId: "storage:clawpack",
       clawpackSha256: "a".repeat(64),
@@ -4826,29 +10891,65 @@ describe("packages public queries", () => {
       npmIntegrity: "sha512-demo",
       npmShasum: "b".repeat(40),
       npmTarballName: "demo-plugin-1.1.0.tgz",
-      capabilities: { capabilityTags: ["tools"], executesCode: true },
     });
 
-    const expectedTags = ["tools", "artifact:npm-pack", "npm-mirror:available"];
     expect(ctx.insert).toHaveBeenCalledWith(
       "packageReleases",
       expect.objectContaining({
         artifactKind: "npm-pack",
-        capabilities: expect.objectContaining({ capabilityTags: expectedTags }),
+        clawpackStorageId: "storage:clawpack",
+        npmIntegrity: "sha512-demo",
       }),
     );
     expect(ctx.patch).toHaveBeenCalledWith(
       "packages:demo",
       expect.objectContaining({
-        capabilityTags: expectedTags,
-        capabilities: expect.objectContaining({ capabilityTags: expectedTags }),
         latestVersionSummary: expect.objectContaining({
-          capabilities: expect.objectContaining({ capabilityTags: expectedTags }),
           artifact: expect.objectContaining({
             kind: "npm-pack",
+            sha256: "a".repeat(64),
             npmIntegrity: "sha512-demo",
             npmShasum: "b".repeat(40),
           }),
+        }),
+      }),
+    );
+  });
+
+  it("uses the exact legacy ZIP hash in promoted legacy artifact summaries", async () => {
+    const ctx = makeInsertReleaseCtx(
+      makePackageDoc({
+        tags: { latest: "packageReleases:demo-1" },
+        latestReleaseId: "packageReleases:demo-1",
+        stats: { downloads: 0, installs: 0, stars: 0, versions: 1 },
+      }),
+    );
+
+    await insertReleaseInternalHandler(ctx, {
+      actorUserId: "users:owner",
+      ownerUserId: "users:owner",
+      name: "demo-plugin",
+      displayName: "Demo Plugin",
+      family: "code-plugin",
+      version: "1.1.0",
+      changelog: "legacy zip",
+      tags: ["latest"],
+      summary: "demo",
+      files: [],
+      integritySha256: "file-set-sha",
+      sha256hash: "legacy-zip-sha",
+      artifactKind: "legacy-zip",
+    });
+
+    expect(ctx.patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestVersionSummary: expect.objectContaining({
+          artifact: {
+            kind: "legacy-zip",
+            sha256: "legacy-zip-sha",
+            format: "zip",
+          },
         }),
       }),
     );
@@ -4949,17 +11050,21 @@ describe("packages public queries", () => {
       integritySha256: "abc123",
     });
 
+    await flushScheduledPackageReleaseTagCleanup(ctx);
     expect(ctx.patch).toHaveBeenCalledWith("packageReleases:old", {
       distTags: ["stable"],
     });
   });
 
-  it("rejects duplicate package versions by default", async () => {
+  it("rejects an owner-deleted package version even when matching workflow retries are allowed", async () => {
     const ctx = makeInsertReleaseCtx(makePackageDoc(), [
       makeReleaseDoc({
         _id: "packageReleases:existing",
         version: "1.0.0",
         integritySha256: "abc123",
+        softDeletedAt: 123,
+        ownerDeletedAt: 123,
+        ownerDeletedBy: "users:owner",
       }),
     ]);
 
@@ -4976,8 +11081,9 @@ describe("packages public queries", () => {
         summary: "demo",
         files: [],
         integritySha256: "abc123",
+        allowExistingRelease: true,
       }),
-    ).rejects.toThrow("Version 1.0.0 already exists");
+    ).rejects.toThrow("Version 1.0.0 already exists. Increment the version number and try again.");
   });
 
   it("treats matching workflow duplicate package releases as idempotent", async () => {
@@ -5013,6 +11119,141 @@ describe("packages public queries", () => {
     expect(ctx.insert).not.toHaveBeenCalled();
     expect(ctx.patch).not.toHaveBeenCalled();
   });
+
+  it.each(["published", "pending"] as const)(
+    "rejects a pending insertion racing an existing %s release",
+    async (publicationStatus) => {
+      const ctx = makeInsertReleaseCtx(makePackageDoc(), [
+        makeReleaseDoc({
+          _id: "packageReleases:existing",
+          version: "1.0.0",
+          integritySha256: "abc123",
+          publicationStatus,
+          clawpackStorageId: "storage:existing-zip",
+        }),
+      ]);
+      await expect(
+        insertReleaseInternalHandler(ctx, {
+          actorUserId: "users:owner",
+          ownerUserId: "users:owner",
+          name: "demo-plugin",
+          displayName: "Demo Plugin",
+          family: "code-plugin",
+          version: "1.0.0",
+          changelog: "retry",
+          tags: ["latest"],
+          summary: "demo",
+          files: [],
+          integritySha256: "abc123",
+          allowExistingRelease: true,
+          publicationStatus: "pending",
+          clawpackStorageId: "storage:new-zip",
+        }),
+      ).rejects.toThrow("already exists");
+      expect(ctx.insert).not.toHaveBeenCalled();
+      expect(ctx.patch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a Template version retry when the exact artifact digest differs", async () => {
+    const ctx = makeInsertReleaseCtx(makeOpenClawTemplatePackageDoc(), [
+      makeReleaseDoc({
+        _id: "packageReleases:existing",
+        version: "1.0.0",
+        integritySha256: "same-extracted-files",
+        clawpackSha256: "a".repeat(64),
+      }),
+    ]);
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: openClawPublisher._id,
+        name: "@openclaw/demo-claw",
+        displayName: "Demo Template",
+        family: "claw",
+        version: "1.0.0",
+        changelog: "retry",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "same-extracted-files",
+        clawpackSha256: "b".repeat(64),
+        allowExistingRelease: true,
+      }),
+    ).rejects.toThrow("Version 1.0.0 already exists. Increment the version number and try again.");
+  });
+
+  it("treats an ordinary-user exact Template artifact retry as idempotent", async () => {
+    const artifactSha256 = "a".repeat(64);
+    const ctx = makeInsertReleaseCtx(makeOpenClawTemplatePackageDoc(), [
+      makeReleaseDoc({
+        _id: "packageReleases:existing",
+        version: "1.0.0",
+        integritySha256: "same-extracted-files",
+        clawpackSha256: artifactSha256,
+      }),
+    ]);
+
+    await expect(
+      insertReleaseInternalHandler(ctx, {
+        actorUserId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: openClawPublisher._id,
+        name: "@openclaw/demo-claw",
+        displayName: "Demo Template",
+        family: "claw",
+        version: "1.0.0",
+        changelog: "retry",
+        tags: ["latest"],
+        summary: "demo",
+        files: [],
+        integritySha256: "same-extracted-files",
+        clawpackSha256: artifactSha256,
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:existing",
+    });
+  });
+
+  it.each(["pending", "blocked"] as const)(
+    "does not report a %s exact Template release as published",
+    async (publicationStatus) => {
+      const artifactSha256 = "a".repeat(64);
+      const ctx = makeInsertReleaseCtx(makeOpenClawTemplatePackageDoc(), [
+        makeReleaseDoc({
+          _id: "packageReleases:pending",
+          version: "1.0.0",
+          publicationStatus,
+          integritySha256: "same-extracted-files",
+          clawpackSha256: artifactSha256,
+        }),
+      ]);
+
+      await expect(
+        insertReleaseInternalHandler(ctx, {
+          actorUserId: "users:owner",
+          ownerUserId: "users:owner",
+          ownerPublisherId: openClawPublisher._id,
+          name: "@openclaw/demo-claw",
+          displayName: "Demo Template",
+          family: "claw",
+          version: "1.0.0",
+          changelog: "retry",
+          tags: ["latest"],
+          summary: "demo",
+          files: [],
+          integritySha256: "same-extracted-files",
+          clawpackSha256: artifactSha256,
+        }),
+      ).rejects.toThrow(
+        "Version 1.0.0 already exists. Increment the version number and try again.",
+      );
+    },
+  );
 
   it("keeps an initial beta-only package publish off latest", async () => {
     const ctx = makeInsertReleaseCtx(
@@ -5056,9 +11297,12 @@ describe("packages public queries", () => {
       expect.objectContaining({
         distTags: ["beta"],
         verification: expect.objectContaining({ scanStatus: "suspicious" }),
-        staticScan: expect.objectContaining({ status: "suspicious" }),
       }),
     );
+    // Legacy staged insert args may still carry a retired static scan; it is not persisted.
+    expect(
+      (ctx.insert.mock.calls as unknown[][]).find(([table]) => table === "packageReleases")?.[1],
+    ).not.toHaveProperty("staticScan");
     expect(ctx.patch).toHaveBeenCalledWith(
       "packages:demo",
       expect.objectContaining({
@@ -5066,6 +11310,36 @@ describe("packages public queries", () => {
         tags: { beta: "packageReleases:new" },
       }),
     );
+  });
+
+  it("reclaims only request-created blobs when package validation rejects before adoption", async () => {
+    const remove = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      publishPackageForUserInternalHandler({ storage: { delete: remove } } as never, {
+        actorUserId: "users:owner",
+        requestStorageIds: ["storage:request-file"],
+        payload: { invalid: true, artifact: { storageId: "storage:reused-tarball" } },
+      }),
+    ).rejects.toThrow(/Package publish payload/i);
+    expect(remove).toHaveBeenCalledExactlyOnceWith("storage:request-file");
+  });
+
+  it("reclaims request files when trusted authorization expires before publication", async () => {
+    const remove = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(
+        {
+          runQuery: vi.fn().mockResolvedValue(null),
+          storage: { delete: remove },
+        } as never,
+        {
+          publishTokenId: "packagePublishTokens:expired",
+          requestStorageIds: ["storage:request-file"],
+          payload: { artifact: { storageId: "storage:reused-tarball" } },
+        },
+      ),
+    ).rejects.toThrow("Trusted publish token is missing or expired");
+    expect(remove).toHaveBeenCalledExactlyOnceWith("storage:request-file");
   });
 
   it("validates package publish payloads inside the action path", async () => {
@@ -5099,22 +11373,675 @@ describe("packages public queries", () => {
     ).rejects.toThrow("Skill packages must use the skills publish flow");
   });
 
+  it("requires the exact-artifact HTTP flow for public Template publishes", async () => {
+    await expect(
+      publishReleaseHandler({} as never, {
+        payload: {
+          name: "demo-claw",
+          family: "template",
+          version: "1.0.0",
+        },
+      }),
+    ).rejects.toThrow("Template packages must use the exact-artifact HTTP publish flow");
+    expect(getAuthUserId).not.toHaveBeenCalled();
+  });
+
+  it("requires a built tarball before a Template publish reaches mutations", async () => {
+    await expect(
+      publishPackageForUserInternalHandler({} as never, {
+        actorUserId: "users:owner",
+        payload: {
+          name: "demo-claw",
+          family: "template",
+          version: "1.0.0",
+          changelog: "init",
+          files: [],
+        },
+      }),
+    ).rejects.toThrow("Template publication requires an already-built package tarball (.tgz)");
+  });
+
+  it("rejects a Template publish when the resolved @openclaw owner is another publisher", async () => {
+    const runQuery = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        role: "user",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        role: "user",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({ _id: "publishers:other", kind: "org", handle: "other" });
+    const runMutation = vi.fn(async () => ({ publisherId: "publishers:other" }));
+    const storageGet = vi.fn();
+
+    await expect(
+      publishPackageForUserInternalHandler(
+        { runQuery, runMutation, storage: { get: storageGet } } as never,
+        {
+          actorUserId: "users:owner",
+          payload: {
+            name: "@openclaw/demo-claw",
+            family: "template",
+            version: "1.0.0",
+            changelog: "init",
+            files: [],
+            expectedArtifactSha256: "a".repeat(64),
+            artifact: {
+              kind: "npm-pack",
+              storageId: "storage:archive",
+              sha256: "a".repeat(64),
+              size: 3,
+              format: "tgz",
+              npmIntegrity: "sha512-demo",
+              npmShasum: "b".repeat(40),
+              npmTarballName: "demo-claw-1.0.0.tgz",
+              npmUnpackedSize: 3,
+              npmFileCount: 3,
+            },
+          },
+        },
+      ),
+    ).rejects.toThrow('Package scope "@openclaw" must match selected owner "@other"');
+    expect(storageGet).not.toHaveBeenCalled();
+    expect(runMutation).toHaveBeenCalledTimes(1);
+  });
+
+  it("still requires a first manual publish for a third-party trusted Template", async () => {
+    const token = {
+      _id: "packagePublishTokens:other",
+      packageId: "packages:other",
+      provider: "github-actions",
+      repository: "other/awesome-templates",
+      repositoryId: "1",
+      repositoryOwner: "other",
+      repositoryOwnerId: "2",
+      workflowFilename: "publish.yml",
+      environment: "clawhub-release",
+      version: "1.0.0",
+      sha: "abc123",
+      ref: "refs/heads/main",
+      runId: "100",
+      runAttempt: "1",
+      expiresAt: Date.now() + 60_000,
+    };
+    const runQuery = vi.fn().mockResolvedValueOnce(token).mockResolvedValueOnce({
+      packageId: token.packageId,
+      provider: token.provider,
+      repository: token.repository,
+      repositoryId: token.repositoryId,
+      repositoryOwner: token.repositoryOwner,
+      repositoryOwnerId: token.repositoryOwnerId,
+      workflowFilename: token.workflowFilename,
+      environment: token.environment,
+    });
+    const runMutation = vi.fn();
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler({ runQuery, runMutation } as never, {
+        publishTokenId: token._id,
+        payload: {
+          name: "@other/demo-claw",
+          family: "template",
+          version: "1.0.0",
+          changelog: "init",
+          files: [],
+          expectedArtifactSha256: "a".repeat(64),
+          artifact: {
+            kind: "npm-pack",
+            storageId: "storage:archive",
+            sha256: "a".repeat(64),
+            size: 3,
+            format: "tgz",
+            npmIntegrity: "sha512-demo",
+            npmShasum: "b".repeat(40),
+            npmTarballName: "demo-claw-1.0.0.tgz",
+            npmUnpackedSize: 3,
+            npmFileCount: 3,
+          },
+        },
+      }),
+    ).rejects.toThrow("First publish must be manual by a logged-in package owner");
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("publishes inline native settings and canonical inventory through the staged release pipeline", async () => {
+    const longTemplateDescription = "x".repeat(1_100);
+    const artifactSha256 = "a".repeat(64);
+    const storedFiles = new Map<string, string>([
+      [
+        "storage:package",
+        JSON.stringify({
+          name: "demo-claw",
+          version: "1.0.0",
+          openclaw: { template: "manifests/CLAW.md" },
+        }),
+      ],
+      [
+        "storage:claw",
+        `---\nschemaVersion: 1\nagent:\n  id: demo-claw\n  name: Demo Template\n  description: ${longTemplateDescription}\n  tools: { profile: minimal }\nskills: [{ ref: "@acme/research", version: "1.2.3" }]\nplugins: [{ ref: "@acme/alerts", version: "2.0.0" }]\n---\nRun the demo workflow precisely.\n`,
+      ],
+      ["storage:bootstrap", "Ask which repositories the user owns.\n"],
+    ]);
+    const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+      if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
+      if (args.minimumRole === "publisher") {
+        return { publisherId: "publishers:owner", linkedUserId: "users:owner" };
+      }
+      if (args.family === "claw") {
+        return { ok: true, packageId: "packages:claw", releaseId: "releases:claw-1" };
+      }
+      return null;
+    });
+    const actor = {
+      _id: "users:owner",
+      role: "user",
+      githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+    };
+    const sequentialReads = [null, actor, actor, null, null];
+    const ctx = {
+      runQuery: vi.fn(async (ref: FunctionReference<"query">) => {
+        if (getFunctionName(ref) === "publishers:getByIdInternal") {
+          return {
+            _id: "publishers:owner",
+            kind: "user",
+            handle: "owner",
+            linkedUserId: "users:owner",
+          };
+        }
+        return sequentialReads.shift() ?? null;
+      }),
+      runMutation,
+      scheduler: { runAfter: vi.fn() },
+      storage: {
+        get: vi.fn(async (storageId: string) => {
+          const content = storedFiles.get(storageId);
+          return content === undefined ? null : new Blob([content]);
+        }),
+        store: vi.fn(async () => "storage:legacy-zip"),
+      },
+      runAction: makePublishRunActionMock(),
+    };
+
+    await expect(
+      publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: {
+          name: "demo-claw",
+          displayName: "Demo Template",
+          family: "template",
+          version: "1.0.0",
+          changelog: "init",
+          expectedArtifactSha256: artifactSha256,
+          files: [
+            { path: "package.json", size: 1, storageId: "storage:package", sha256: "package" },
+            {
+              path: "manifests/CLAW.md",
+              size: 1,
+              storageId: "storage:claw",
+              sha256: "template",
+            },
+            {
+              path: "BOOTSTRAP.md",
+              size: 1,
+              storageId: "storage:bootstrap",
+              sha256: "bootstrap",
+            },
+          ],
+          artifact: {
+            kind: "npm-pack",
+            storageId: "storage:archive",
+            sha256: artifactSha256,
+            size: 3,
+            format: "tgz",
+            npmIntegrity: "sha512-demo",
+            npmShasum: "b".repeat(40),
+            npmTarballName: "demo-claw-1.0.0.tgz",
+            npmUnpackedSize: 3,
+            npmFileCount: 3,
+          },
+        },
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      status: "pending",
+      packageId: "packages:claw",
+      releaseId: "releases:claw-1",
+      publicationStatus: "pending",
+      attemptId: STAGED_PACKAGE_ATTEMPT.attemptId,
+      packageName: "demo-claw",
+      version: "1.0.0",
+      artifactSha256,
+    });
+
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        family: "claw",
+        summary: expect.any(String),
+        artifactKind: "npm-pack",
+        clawpackStorageId: "storage:archive",
+        clawpackSha256: artifactSha256,
+        clawpackSize: 3,
+        clawManifestSummary: expect.objectContaining({
+          agent: expect.objectContaining({
+            id: "demo-claw",
+            description: "x".repeat(1_024),
+          }),
+          workspace: expect.objectContaining({
+            bootstrapFiles: ["BOOTSTRAP.md", "SOUL.md"],
+          }),
+        }),
+        templateInventory: [
+          { kind: "skill", source: "clawhub", ref: "@acme/research", version: "1.2.3" },
+          { kind: "plugin", source: "clawhub", ref: "@acme/alerts", version: "2.0.0" },
+        ],
+        pluginManifestSummary: undefined,
+      }),
+    );
+    const publishMutationArgs = runMutation.mock.calls.find(
+      ([, args]) => args.family === "claw",
+    )?.[1];
+    expect(publishMutationArgs?.summary).toBe("x".repeat(1_024));
+    expect(publishMutationArgs).not.toHaveProperty("extractedTemplateManifest");
+  });
+
+  // The authors' CLAW.md files keep their pre-2026-11-18 category lists. Republishing one
+  // unchanged must succeed and store exactly one category.
+  describe("Template category assignment at publish", () => {
+    async function publishDeclaring(categories: string | undefined) {
+      const artifactSha256 = "a".repeat(64);
+      const storedFiles = new Map<string, string>([
+        [
+          "storage:package",
+          JSON.stringify({
+            name: "demo-claw",
+            version: "1.0.0",
+            openclaw: { template: "CLAW.md" },
+          }),
+        ],
+        [
+          "storage:claw",
+          "---\nschemaVersion: 1\nagent:\n  id: demo-claw\n  name: Demo Template\n" +
+            (categories === undefined ? "" : `categories: ${categories}\n`) +
+            "---\nRun the demo workflow precisely.\n",
+        ],
+      ]);
+      const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+        if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
+        if (args.minimumRole === "publisher") {
+          return { publisherId: "publishers:owner", linkedUserId: "users:owner" };
+        }
+        if (args.family === "claw") {
+          return { ok: true, packageId: "packages:claw", releaseId: "releases:claw-1" };
+        }
+        return null;
+      });
+      const actor = {
+        _id: "users:owner",
+        role: "user",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      };
+      const sequentialReads = [null, actor, actor, null, null];
+      const ctx = {
+        runQuery: vi.fn(async (ref: FunctionReference<"query">) => {
+          if (getFunctionName(ref) === "publishers:getByIdInternal") {
+            return {
+              _id: "publishers:owner",
+              kind: "user",
+              handle: "owner",
+              linkedUserId: "users:owner",
+            };
+          }
+          return sequentialReads.shift() ?? null;
+        }),
+        runMutation,
+        scheduler: { runAfter: vi.fn() },
+        storage: {
+          get: vi.fn(async (storageId: string) => {
+            const content = storedFiles.get(storageId);
+            return content === undefined ? null : new Blob([content]);
+          }),
+          store: vi.fn(async () => "storage:legacy-zip"),
+        },
+        runAction: makePublishRunActionMock(),
+      };
+      const result = await publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: {
+          name: "demo-claw",
+          displayName: "Demo Template",
+          family: "template",
+          version: "1.0.0",
+          changelog: "init",
+          expectedArtifactSha256: artifactSha256,
+          files: [
+            { path: "package.json", size: 1, storageId: "storage:package", sha256: "package" },
+            { path: "CLAW.md", size: 1, storageId: "storage:claw", sha256: "template" },
+          ],
+          artifact: {
+            kind: "npm-pack",
+            storageId: "storage:archive",
+            sha256: artifactSha256,
+            size: 3,
+            format: "tgz",
+            npmIntegrity: "sha512-demo",
+            npmShasum: "b".repeat(40),
+            npmTarballName: "demo-claw-1.0.0.tgz",
+            npmUnpackedSize: 3,
+            npmFileCount: 2,
+          },
+        },
+      });
+      expect(result).toMatchObject({ ok: true, status: "pending" });
+      return runMutation.mock.calls.find(([, args]) => args.family === "claw")?.[1]?.categories;
+    }
+
+    function stubCategoryModel(category: string) {
+      vi.stubEnv("OPENAI_API_KEY", "test-key");
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: JSON.stringify({ category }) }],
+            },
+          ],
+        }),
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    });
+
+    it.each([
+      { declared: "[engineering, operations]", stored: ["engineering"] },
+      { declared: "[travel, personal]", stored: ["travel"] },
+      { declared: "[household]", stored: ["household"] },
+    ])("stores the first declared category of $declared", async ({ declared, stored }) => {
+      const fetchMock = stubCategoryModel("product");
+      expect(await publishDeclaring(declared)).toEqual(stored);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { declared: "[personal, productivity]" },
+      { declared: "[governance]" },
+      { declared: "[made-up, travel]" },
+      { declared: undefined },
+    ])(
+      "classifies instead of rejecting a publish that declares $declared",
+      async ({ declared }) => {
+        const fetchMock = stubCategoryModel("household");
+        expect(await publishDeclaring(declared)).toEqual(["household"]);
+        expect(fetchMock).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([{ declared: "[personal, productivity]" }, { declared: undefined }])(
+      "stores Other for $declared when classification is unavailable",
+      async ({ declared }) => {
+        vi.stubEnv("OPENAI_API_KEY", "");
+        expect(await publishDeclaring(declared)).toEqual(["other"]);
+      },
+    );
+
+    // OpenClaw enforces these limits when a Template is added, so they still fail a publish.
+    it.each(["[]", "[a, b, c, d]", "[travel, travel]", "[Travel]"])(
+      "still rejects the structurally invalid declaration %s",
+      async (declared) => {
+        await expect(publishDeclaring(declared)).rejects.toThrow();
+      },
+    );
+  });
+
+  it("reuses an in-flight staged Template publish for the same user and artifact", async () => {
+    const artifactSha256 = "a".repeat(64);
+    const storedFiles = new Map<string, string>([
+      [
+        "storage:package",
+        JSON.stringify({
+          name: "demo-claw",
+          version: "1.0.0",
+          openclaw: { template: "manifests/CLAW.md" },
+        }),
+      ],
+      [
+        "storage:claw",
+        "---\nschemaVersion: 1\nagent:\n  id: demo-claw\n  name: Demo Template\n---\nRun the demo workflow precisely.\n",
+      ],
+      ["storage:profile", "schemaVersion: 1\nagent:\n  tools:\n    profile: future-profile\n"],
+    ]);
+    const existingPackage = makePackageDoc({
+      family: "template",
+      ownerUserId: "users:owner",
+      ownerPublisherId: "publishers:owner",
+    });
+    const currentPolicyPackage = {
+      ...existingPackage,
+      clawProfilePolicyVersion: 1,
+    };
+    const existingRelease = makeReleaseDoc({
+      _id: "packageReleases:pending",
+      packageId: "packages:demo",
+      publicationStatus: "pending",
+      clawpackSha256: artifactSha256,
+    });
+    const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+      if (args.minimumRole === "publisher") {
+        return { publisherId: "publishers:owner", linkedUserId: "users:owner" };
+      }
+      throw new Error("retry should not create another release or publish attempt");
+    });
+    const runQuery = vi
+      .fn()
+      .mockResolvedValueOnce(existingPackage)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        role: "user",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "publishers:owner",
+        kind: "user",
+        handle: "owner",
+        linkedUserId: "users:owner",
+      })
+      .mockResolvedValueOnce(existingRelease)
+      .mockResolvedValueOnce({
+        attemptId: "publishAttempts:pending",
+        status: "pending_checks",
+        reusable: true,
+        packageId: "packages:demo",
+        releaseId: "packageReleases:pending",
+        artifactFingerprint: artifactSha256,
+      });
+    const ctx = {
+      runQuery,
+      runMutation,
+      scheduler: { runAfter: vi.fn() },
+      storage: {
+        get: vi.fn(async (storageId: string) => {
+          const content = storedFiles.get(storageId);
+          return content === undefined ? null : new Blob([content]);
+        }),
+        store: vi.fn(async () => "storage:legacy-zip"),
+      },
+      runAction: makePublishRunActionMock(),
+    };
+
+    await expect(
+      publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: makeLegacyTemplateRetryPayload(artifactSha256),
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      status: "pending",
+      packageId: "packages:demo",
+      releaseId: "packageReleases:pending",
+      artifactSha256,
+      publicationStatus: "pending",
+      attemptId: "publishAttempts:pending",
+    });
+
+    expect(runMutation).toHaveBeenCalledTimes(1);
+    // The retry settles before the Node static scan and inspector run again.
+    expect(ctx.runAction).not.toHaveBeenCalled();
+    expect(runQuery).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "package",
+        slug: "demo-claw",
+        version: "1.0.0",
+        userId: "users:owner",
+        ownerUserId: "users:owner",
+        ownerPublisherId: "publishers:owner",
+        artifactFingerprint: artifactSha256,
+      }),
+    );
+
+    runQuery
+      .mockResolvedValueOnce(currentPolicyPackage)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        role: "user",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "publishers:owner",
+        kind: "user",
+        handle: "owner",
+        linkedUserId: "users:owner",
+      })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+
+    await expect(
+      publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: makeLegacyTemplateRetryPayload(artifactSha256),
+      }),
+    ).rejects.toThrow("profiles/openclaw.yml: Template profiles are no longer supported.");
+    expect(runMutation).toHaveBeenCalledTimes(2);
+
+    runQuery.mockReset();
+    runQuery
+      .mockResolvedValueOnce(existingPackage)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "users:owner",
+        role: "user",
+        githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+      })
+      .mockResolvedValueOnce({
+        _id: "publishers:owner",
+        kind: "user",
+        handle: "owner",
+        linkedUserId: "users:owner",
+      })
+      .mockResolvedValueOnce(existingRelease)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        attemptId: "publishAttempts:different-artifact",
+      });
+
+    await expect(
+      publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: {
+          name: "demo-claw",
+          displayName: "Demo Template",
+          family: "template",
+          version: "1.0.0",
+          changelog: "different artifact",
+          ownerHandle: "owner",
+          expectedArtifactSha256: "c".repeat(64),
+          files: [
+            { path: "package.json", size: 1, storageId: "storage:package", sha256: "package" },
+            {
+              path: "manifests/CLAW.md",
+              size: 1,
+              storageId: "storage:claw",
+              sha256: "template",
+            },
+            {
+              path: "profiles/openclaw.yml",
+              size: 1,
+              storageId: "storage:profile",
+              sha256: "profile",
+            },
+          ],
+          artifact: {
+            kind: "npm-pack",
+            storageId: "storage:archive",
+            sha256: "c".repeat(64),
+            size: 3,
+            format: "tgz",
+            npmIntegrity: "sha512-different",
+            npmShasum: "d".repeat(40),
+            npmTarballName: "demo-claw-1.0.0.tgz",
+            npmUnpackedSize: 3,
+            npmFileCount: 3,
+          },
+        },
+      }),
+    ).rejects.toThrow("Version 1.0.0 already exists. Increment the version number and try again.");
+
+    expect(runQuery).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        kind: "package",
+        slug: "demo-claw",
+        version: "1.0.0",
+      }),
+    );
+    expect(runQuery.mock.calls.at(-1)?.[1]).not.toHaveProperty("artifactFingerprint");
+    expect(runMutation).toHaveBeenCalledTimes(3);
+    expect(runMutation).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        packageId: existingPackage._id,
+        releaseId: existingRelease._id,
+        createdNewParent: expect.anything(),
+      }),
+    );
+  });
+
   it("keeps raw package publishes behind the per-file size limit", async () => {
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:owner",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:owner",
-          role: "user",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce(null),
+      runQuery: makePublishActorQuery({ _id: "users:owner" }, "user").mockResolvedValueOnce(null),
       runMutation: vi.fn(),
+      storage: {
+        get: vi.fn(async (storageId: string) => {
+          if (storageId !== "storage:large") return null;
+          return new Blob([new Uint8Array(MAX_PUBLISH_FILE_BYTES + 1)]);
+        }),
+      },
     };
 
     await expect(
@@ -5129,7 +12056,7 @@ describe("packages public queries", () => {
           files: [
             {
               path: "assets/viewer-runtime.js",
-              size: MAX_PUBLISH_FILE_BYTES + 1,
+              size: 1,
               storageId: "storage:large",
               sha256: "large",
             },
@@ -5141,32 +12068,22 @@ describe("packages public queries", () => {
 
   it("allows large files inside ClawPack npm package artifacts", async () => {
     const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+      if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
       if (args.name === "demo-plugin" && args.version === "1.0.0") {
         return { ok: true, packageId: "packages:demo", releaseId: "releases:demo-1" };
       }
       return null;
     });
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:owner",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:owner",
-          role: "user",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce(null),
+      runQuery: makePublishActorQuery({ _id: "users:owner" }, "user").mockResolvedValueOnce(null),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
-        runAfter: vi.fn(),
+        runAfter: vi.fn(async () => {}),
       },
       storage: {
         get: vi.fn(async (storageId: string) => {
-          const files = new Map<string, string>([
+          const files = new Map<string, BlobPart>([
             [
               "storage:package",
               JSON.stringify({
@@ -5182,11 +12099,12 @@ describe("packages public queries", () => {
             ],
             ["storage:manifest", JSON.stringify({ id: "demo-plugin" })],
             ["storage:runtime", "export {};"],
-            ["storage:large", "/* bundled viewer runtime */"],
+            ["storage:large", new Uint8Array(MAX_PUBLISH_FILE_BYTES + 1)],
           ]);
           const content = files.get(storageId);
           return content ? new Blob([content]) : null;
         }),
+        store: vi.fn(async () => "storage:legacy-zip"),
       },
     };
 
@@ -5252,11 +12170,21 @@ describe("packages public queries", () => {
           },
         },
       }),
-    ).resolves.toEqual({ ok: true, packageId: "packages:demo", releaseId: "releases:demo-1" });
+    ).resolves.toEqual({
+      ok: true,
+      status: "pending",
+      packageId: "packages:demo",
+      releaseId: "releases:demo-1",
+      publicationStatus: "pending",
+      attemptId: STAGED_PACKAGE_ATTEMPT.attemptId,
+      packageName: "demo-plugin",
+      version: "1.0.0",
+    });
 
     expect(runMutation).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
+        publicationStatus: "pending",
         artifactKind: "npm-pack",
         files: expect.arrayContaining([
           expect.objectContaining({
@@ -5272,23 +12200,7 @@ describe("packages public queries", () => {
     const ctx = {
       runQuery: vi
         .fn()
-        .mockResolvedValueOnce({
-          _id: "packagePublishTokens:1",
-          packageId: "packages:demo",
-          provider: "github-actions",
-          repository: "openclaw/openclaw",
-          repositoryId: "1",
-          repositoryOwner: "openclaw",
-          repositoryOwnerId: "2",
-          workflowFilename: "plugin-clawhub-release.yml",
-          environment: "clawhub-release",
-          version: "1.0.0",
-          sha: "abc123",
-          ref: "refs/heads/main",
-          runId: "100",
-          runAttempt: "1",
-          expiresAt: Date.now() + 60_000,
-        })
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
         .mockResolvedValueOnce(null),
     };
 
@@ -5309,7 +12221,83 @@ describe("packages public queries", () => {
     );
   });
 
-  it("revokes trusted publish tokens after a successful publish", async () => {
+  it("rejects legacy OpenClaw tokens before trusted publish action work", async () => {
+    const ctx = {
+      runQuery: vi.fn(async () => ({
+        _id: "packagePublishTokens:legacy",
+        packageId: "packages:demo",
+        provider: "github-actions",
+        repository: "openclaw/openclaw",
+        repositoryId: "1",
+        repositoryOwner: "openclaw",
+        repositoryOwnerId: "2",
+        workflowFilename: "plugin-clawhub-release.yml",
+        environment: "clawhub-release",
+        version: "1.0.0",
+        sha: "abc123",
+        ref: "refs/heads/main",
+        runId: "100",
+        runAttempt: "1",
+        expiresAt: Date.now() + 60_000,
+      })),
+      runMutation: vi.fn(),
+      runAction: vi.fn(),
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:legacy",
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "legacy publish",
+          bundle: { hostTargets: ["desktop"] },
+          files: [],
+        },
+      }),
+    ).rejects.toThrow("OpenClaw trusted publishes require authorization version 2");
+
+    expect(ctx.runQuery).toHaveBeenCalledOnce();
+    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.runAction).not.toHaveBeenCalled();
+  });
+
+  it("binds a split-ref trusted publish to the frozen candidate source", async () => {
+    const candidateSha = "b".repeat(40);
+    const manifestBytes = new TextEncoder().encode(JSON.stringify({ name: "demo-plugin" }));
+    const inventoryDigest = await buildPackageInventoryDigest([
+      {
+        path: packageManifestFile.path,
+        size: manifestBytes.byteLength,
+        sha256: await sha256Hex(manifestBytes),
+      },
+    ]);
+    vi.mocked(verifyOpenClawPublishAuthorization).mockResolvedValue({
+      identity: {
+        version: 2,
+        repository: "openclaw/openclaw",
+        workflow: ".github/workflows/plugin-clawhub-release.yml",
+        runId: "100",
+        runAttempt: "1",
+        ref: "release-publish/tooling",
+        fullRef: "refs/tags/release-publish/tooling",
+        sha: "c".repeat(40),
+        candidateRepository: "openclaw/openclaw",
+        candidateSha,
+        toolingRef: "release-publish/tooling",
+        toolingFullRef: "refs/tags/release-publish/tooling",
+        toolingSha: "c".repeat(40),
+        parentRepository: "openclaw/openclaw",
+        parentWorkflow: ".github/workflows/openclaw-release-publish.yml",
+        parentRunId: "99",
+        parentRunAttempt: "1",
+      },
+      authorizationRoute: "automated-awaited",
+      artifactId: "101",
+      artifactDigest: `sha256:${"d".repeat(64)}`,
+      transactionKey: "exact-transaction",
+    });
     const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
       if (
         typeof args === "object" &&
@@ -5327,15 +12315,9 @@ describe("packages public queries", () => {
       return null;
     });
     const trustedPublisher = {
-      _id: "packageTrustedPublishers:1",
-      packageId: "packages:demo",
-      provider: "github-actions",
+      ...makeTrustedPackagePublisher(),
       repository: "openclaw/openclaw",
-      repositoryId: "1",
       repositoryOwner: "openclaw",
-      repositoryOwnerId: "2",
-      workflowFilename: "plugin-clawhub-release.yml",
-      environment: "clawhub-release",
     };
     const ctx = {
       runQuery: vi
@@ -5351,17 +12333,308 @@ describe("packages public queries", () => {
           workflowFilename: "plugin-clawhub-release.yml",
           environment: "clawhub-release",
           version: "1.0.0",
-          sha: "abc123",
-          ref: "refs/heads/main",
+          sha: "c".repeat(40),
+          ref: "refs/tags/release-publish/tooling",
           runId: "100",
           runAttempt: "1",
+          scope: "publish",
+          inventoryDigest,
+          authorizationVersion: 2,
+          authorizationRoute: "automated-awaited",
+          authorizationTransactionKey: "exact-transaction",
+          authorizationKey: "exact-transaction:publish",
+          authorizationArtifactId: "101",
+          authorizationArtifactDigest: `sha256:${"d".repeat(64)}`,
+          trustedToolingIdentityJson: '{"version":2}',
+          candidateRepository: "openclaw/openclaw",
+          candidateSha,
+          parentRepository: "openclaw/openclaw",
+          parentWorkflow: ".github/workflows/openclaw-release-publish.yml",
+          parentRunId: "99",
+          parentRunAttempt: "1",
           expiresAt: Date.now() + 60_000,
         })
         .mockResolvedValueOnce(trustedPublisher)
         .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
         .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(null)
         .mockResolvedValueOnce(null),
       runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: makePackageManifestStorage(),
+    };
+
+    let result: unknown;
+    result = await publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+      publishTokenId: "packagePublishTokens:1",
+      payload: {
+        name: "demo-plugin",
+        family: "bundle-plugin",
+        version: "1.0.0",
+        changelog: "split ref",
+        bundle: { hostTargets: ["desktop"] },
+        source: {
+          kind: "github",
+          url: "https://github.com/openclaw/openclaw",
+          repo: "openclaw/openclaw",
+          ref: candidateSha,
+          commit: candidateSha,
+          path: "extensions/demo-plugin",
+          importedAt: 1,
+        },
+        files: [packageManifestFile],
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:demo-2",
+      publicationStatus: "pending",
+    });
+
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        source: expect.objectContaining({
+          repo: "openclaw/openclaw",
+          ref: candidateSha,
+          commit: candidateSha,
+          path: "extensions/demo-plugin",
+        }),
+        trustedPublishInventoryDigest: inventoryDigest,
+      }),
+    );
+    expect(runMutation).not.toHaveBeenCalledWith(expect.anything(), {
+      tokenId: "packagePublishTokens:1",
+    });
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        packageFollowup: expect.objectContaining({
+          trustedPublishTokenId: "packagePublishTokens:1",
+          trustedPublishInventoryDigest: inventoryDigest,
+          trustedPublishAuthorizationVersion: 2,
+        }),
+      }),
+    );
+    expect(verifyOpenClawPublishAuthorization).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rawIdentity: '{"version":2}',
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        inventoryDigest,
+      }),
+    );
+  });
+
+  it("accepts and records tag refs for ordinary trusted publishes", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "name" in args &&
+        "version" in args &&
+        "files" in args
+      ) {
+        return {
+          ok: true,
+          packageId: "packages:demo",
+          releaseId: "packageReleases:demo-2",
+        };
+      }
+      return null;
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken("refs/tags/v1.0.0"))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: makePackageManifestStorage(),
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "init",
+          bundle: { hostTargets: ["desktop"] },
+          source: {
+            kind: "github",
+            url: "https://github.com/example/example",
+            repo: "example/example",
+            ref: "refs/tags/v1.0.0",
+            commit: "abc123",
+            path: ".",
+            importedAt: 1,
+          },
+          files: [packageManifestFile],
+        },
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "packageReleases:demo-2",
+    });
+
+    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+      tokenId: "packagePublishTokens:1",
+    });
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        source: expect.objectContaining({
+          repo: "example/example",
+          ref: "refs/tags/v1.0.0",
+          commit: "abc123",
+          path: ".",
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    {
+      mode: "ordinary commit",
+      candidateSha: undefined,
+      sourceCommit: "wrong-sha",
+      sourceRef: "refs/tags/v1.0.0",
+      expectedError: "Trusted publish source commit must match the authorized source commit",
+    },
+    {
+      mode: "ordinary ref",
+      candidateSha: undefined,
+      sourceCommit: "abc123",
+      sourceRef: "refs/tags/v2.0.0",
+      expectedError: "Trusted publish source ref must match the authorized source ref",
+    },
+    {
+      mode: "split-candidate commit",
+      candidateSha: "candidate-sha",
+      sourceCommit: "abc123",
+      sourceRef: "candidate-sha",
+      expectedError: "Trusted publish source commit must match the authorized source commit",
+    },
+    {
+      mode: "split-candidate ref",
+      candidateSha: "candidate-sha",
+      sourceCommit: "candidate-sha",
+      sourceRef: "refs/tags/v1.0.0",
+      expectedError: "Trusted publish source ref must match the authorized source ref",
+    },
+  ])(
+    "rejects $mode mismatches",
+    async ({ candidateSha, sourceCommit, sourceRef, expectedError }) => {
+      const trustedPublisher = makeTrustedPackagePublisher();
+      const ctx = {
+        runQuery: vi
+          .fn()
+          .mockResolvedValueOnce({
+            _id: "packagePublishTokens:1",
+            packageId: "packages:demo",
+            provider: "github-actions",
+            repository: "example/example",
+            repositoryId: "1",
+            repositoryOwner: "example",
+            repositoryOwnerId: "2",
+            workflowFilename: "plugin-clawhub-release.yml",
+            environment: "clawhub-release",
+            version: "1.0.0",
+            sha: "abc123",
+            ref: "refs/tags/v1.0.0",
+            runId: "100",
+            runAttempt: "1",
+            candidateSha,
+            expiresAt: Date.now() + 60_000,
+          })
+          .mockResolvedValueOnce(trustedPublisher)
+          .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+          .mockResolvedValueOnce(trustedPublisher),
+      };
+
+      await expect(
+        publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+          publishTokenId: "packagePublishTokens:1",
+          payload: {
+            name: "demo-plugin",
+            family: "bundle-plugin",
+            version: "1.0.0",
+            changelog: "init",
+            bundle: { hostTargets: ["desktop"] },
+            source: {
+              kind: "github",
+              url: "https://github.com/example/example",
+              repo: "example/example",
+              ref: sourceRef,
+              commit: sourceCommit,
+              path: ".",
+              importedAt: 1,
+            },
+            files: [packageManifestFile],
+          },
+        }),
+      ).rejects.toThrow(expectedError);
+
+      expect(ctx.runQuery).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  it("revokes trusted publish tokens when a staged publish is accepted for checks", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "publicationStatus" in args &&
+        (args as { publicationStatus?: string }).publicationStatus === "pending"
+      ) {
+        return {
+          ok: true,
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          publicationStatus: "pending",
+          createdNewParent: false,
+        };
+      }
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "packageReleaseId" in args &&
+        "packageFollowup" in args
+      ) {
+        return {
+          attemptId: "publishAttempts:demo",
+          status: "pending_checks",
+        };
+      }
+      return null;
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(null),
+      runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -5382,17 +12655,429 @@ describe("packages public queries", () => {
       }),
     ).resolves.toMatchObject({
       ok: true,
+      status: "pending",
       packageId: "packages:demo",
-      releaseId: "packageReleases:demo-2",
+      releaseId: "packageReleases:pending",
+      publicationStatus: "pending",
+      attemptId: "publishAttempts:demo",
+      packageName: "demo-plugin",
+      version: "1.0.0",
     });
 
     expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
       tokenId: "packagePublishTokens:1",
     });
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        packageId: "packages:demo",
+        packageReleaseId: "packageReleases:pending",
+        scanContext: expect.any(Object),
+      }),
+    );
   });
+
+  it("cleans up orphan pending package releases instead of wedging future retries", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "publicationStatus" in args &&
+        (args as { publicationStatus?: string }).publicationStatus === "pending"
+      ) {
+        throw new Error("orphan recovery should not insert a second pending release");
+      }
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "packageReleaseId" in args &&
+        "packageFollowup" in args
+      ) {
+        throw new Error("orphan cleanup should reject before creating a publish attempt");
+      }
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "releaseId" in args &&
+        "createdNewParent" in args
+      ) {
+        return { deleted: true, parentDeleted: true };
+      }
+      return null;
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const orphanParent = makePackageDoc({
+      latestReleaseId: undefined,
+      latestVersionSummary: undefined,
+      stats: { downloads: 0, installs: 0, stars: 0, versions: 0 },
+    });
+    const orphanRelease = makeReleaseDoc({
+      _id: "packageReleases:orphan",
+      packageId: "packages:demo",
+      integritySha256: "b8107c6a51a6a7554e20d2963348212b80bc816fb59492ee163792103a6b7df6",
+      publicationStatus: "pending",
+    });
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(orphanParent)
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(orphanRelease)
+        .mockResolvedValueOnce(null),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: makePackageManifestStorage(),
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "init",
+          bundle: { hostTargets: ["desktop"] },
+          files: [packageManifestFile],
+        },
+      }),
+    ).rejects.toThrow(
+      "Previous pending publish for 1.0.0 did not finish creating security checks. It was cleaned up; retry the publish.",
+    );
+
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        packageId: "packages:demo",
+        releaseId: "packageReleases:orphan",
+        createdNewParent: true,
+      }),
+    );
+  });
+
+  it("cleans up pending package releases when staged publish attempt creation fails", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "publicationStatus" in args &&
+        (args as { publicationStatus?: string }).publicationStatus === "pending"
+      ) {
+        return {
+          ok: true,
+          packageId: "packages:demo",
+          releaseId: "packageReleases:pending",
+          publicationStatus: "pending",
+          createdNewParent: false,
+        };
+      }
+      if (typeof args === "object" && args !== null && "packageReleaseId" in args) {
+        throw new Error("attempt creation outage");
+      }
+      if (
+        typeof args === "object" &&
+        args !== null &&
+        "releaseId" in args &&
+        "createdNewParent" in args
+      ) {
+        return { deleted: true, parentDeleted: true };
+      }
+      return null;
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: { ...makePackageManifestStorage(), delete: vi.fn() },
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        requestStorageIds: [packageManifestFile.storageId],
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "init",
+          bundle: { hostTargets: ["desktop"] },
+          files: [packageManifestFile],
+        },
+      }),
+    ).rejects.toThrow("attempt creation outage");
+
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        packageId: "packages:demo",
+        releaseId: "packageReleases:pending",
+        createdNewParent: false,
+      }),
+    );
+    expect(ctx.storage.delete).not.toHaveBeenCalled();
+    expect(runMutation).not.toHaveBeenCalledWith(expect.anything(), {
+      tokenId: "packagePublishTokens:1",
+    });
+  });
+
+  it("rejects duplicate staged package releases before creating a publish attempt", async () => {
+    const runMutation = vi.fn(async () => {
+      throw new Error("duplicate publish should not create an attempt");
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(
+          makeReleaseDoc({
+            integritySha256: "different-existing-artifact",
+          }),
+        ),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: makePackageManifestStorage(),
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "duplicate",
+          bundle: { hostTargets: ["desktop"] },
+          files: [packageManifestFile],
+        },
+      }),
+    ).rejects.toThrow("Version 1.0.0 already exists. Increment the version number and try again.");
+
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("rejects staged package releases reserved by a retained publish attempt", async () => {
+    const runMutation = vi.fn(async () => {
+      throw new Error("duplicate publish should not create an attempt");
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          attemptId: "publishAttempts:secret-blocked",
+          status: "blocked",
+        }),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: makePackageManifestStorage(),
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "duplicate",
+          bundle: { hostTargets: ["desktop"] },
+          files: [packageManifestFile],
+        },
+      }),
+    ).rejects.toThrow("Version 1.0.0 already exists. Increment the version number and try again.");
+
+    expect(runMutation).not.toHaveBeenCalled();
+  });
+
+  it("does not leave a legacy zip blob when staged publish rejects a duplicate version", async () => {
+    const storedIds: string[] = [];
+    const deletedIds: string[] = [];
+    const runMutation = vi.fn(async () => {
+      throw new Error("duplicate publish should not create an attempt");
+    });
+    const trustedPublisher = makeTrustedPackagePublisher();
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+        .mockResolvedValueOnce(trustedPublisher)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          attemptId: "publishAttempts:secret-blocked",
+          status: "blocked",
+        }),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: {
+        ...makePackageManifestStorage(),
+        store: vi.fn(async () => {
+          storedIds.push("storage:legacy-zip");
+          return "storage:legacy-zip";
+        }),
+        delete: vi.fn(async (storageId: string) => {
+          deletedIds.push(storageId);
+        }),
+      },
+    };
+
+    await expect(
+      publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "duplicate",
+          bundle: { hostTargets: ["desktop"] },
+          files: [packageManifestFile],
+        },
+      }),
+    ).rejects.toThrow("Version 1.0.0 already exists. Increment the version number and try again.");
+
+    expect(runMutation).not.toHaveBeenCalled();
+    expect(storedIds.filter((storageId) => !deletedIds.includes(storageId))).toEqual([]);
+  });
+
+  it.each(["rejected", "reused", "created", "attempt-failure"] as const)(
+    "keeps generated ZIP and request-file ownership after %s insertion",
+    async (outcome) => {
+      const storedIds: string[] = [];
+      const deletedIds: string[] = [];
+      const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+        if (isPackagePublishAttemptArgs(args)) {
+          if (outcome === "attempt-failure") throw new Error("publish attempt creation failed");
+          return STAGED_PACKAGE_ATTEMPT;
+        }
+        if (
+          typeof args === "object" &&
+          args !== null &&
+          "name" in args &&
+          "version" in args &&
+          "files" in args
+        ) {
+          if (outcome === "rejected") throw new Error("release insert rejected");
+          return {
+            ok: true,
+            packageId: "packages:demo",
+            releaseId: "packageReleases:result",
+            ...(outcome === "reused" ? { reusedExistingRelease: true } : {}),
+          };
+        }
+        return null;
+      });
+      const trustedPublisher = makeTrustedPackagePublisher();
+      const ctx = {
+        runQuery: vi
+          .fn()
+          .mockResolvedValueOnce(makeTrustedPackagePublishToken())
+          .mockResolvedValueOnce(trustedPublisher)
+          .mockResolvedValueOnce(makePackageDoc({ family: "bundle-plugin" }))
+          .mockResolvedValueOnce(trustedPublisher)
+          .mockResolvedValueOnce(null),
+        runMutation,
+        runAction: makePublishRunActionMock(),
+        scheduler: {
+          runAfter: vi.fn(),
+        },
+        storage: {
+          ...makePackageManifestStorage(),
+          store: vi.fn(async () => {
+            storedIds.push("storage:legacy-zip");
+            return "storage:legacy-zip";
+          }),
+          delete: vi.fn(async (storageId: string) => {
+            deletedIds.push(storageId);
+          }),
+        },
+      };
+
+      const publication = publishPackageForTrustedPublisherInternalHandler(ctx as never, {
+        publishTokenId: "packagePublishTokens:1",
+        requestStorageIds: [packageManifestFile.storageId],
+        payload: {
+          name: "demo-plugin",
+          family: "bundle-plugin",
+          version: "1.0.0",
+          changelog: "duplicate",
+          bundle: { hostTargets: ["desktop"] },
+          files: [packageManifestFile],
+        },
+      });
+      if (outcome === "rejected" || outcome === "attempt-failure") {
+        await expect(publication).rejects.toThrow(
+          outcome === "rejected" ? "release insert rejected" : "publish attempt creation failed",
+        );
+      } else {
+        await expect(publication).resolves.toEqual({
+          ok: true,
+          status: "pending",
+          packageId: "packages:demo",
+          releaseId: "packageReleases:result",
+          publicationStatus: "pending",
+          attemptId: STAGED_PACKAGE_ATTEMPT.attemptId,
+          packageName: "demo-plugin",
+          version: "1.0.0",
+        });
+      }
+      if (outcome === "attempt-failure") {
+        // The pending release adopted the files; discarding it owns their cleanup.
+        expect(runMutation).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            packageId: "packages:demo",
+            releaseId: "packageReleases:result",
+          }),
+        );
+      }
+
+      expect(storedIds).toEqual(["storage:legacy-zip"]);
+      expect(deletedIds).toEqual(
+        outcome === "rejected" || outcome === "reused"
+          ? ["storage:legacy-zip", packageManifestFile.storageId]
+          : [],
+      );
+    },
+  );
 
   it("accepts trusted publish tokens when no environment is pinned", async () => {
     const runMutation = vi.fn(async (_ref: unknown, args: unknown) => {
+      if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
       if (
         typeof args === "object" &&
         args !== null &&
@@ -5412,9 +13097,9 @@ describe("packages public queries", () => {
       _id: "packageTrustedPublishers:1",
       packageId: "packages:demo",
       provider: "github-actions",
-      repository: "openclaw/openclaw",
+      repository: "example/example",
       repositoryId: "1",
-      repositoryOwner: "openclaw",
+      repositoryOwner: "example",
       repositoryOwnerId: "2",
       workflowFilename: "plugin-clawhub-release.yml",
     };
@@ -5425,9 +13110,9 @@ describe("packages public queries", () => {
           _id: "packagePublishTokens:1",
           packageId: "packages:demo",
           provider: "github-actions",
-          repository: "openclaw/openclaw",
+          repository: "example/example",
           repositoryId: "1",
-          repositoryOwner: "openclaw",
+          repositoryOwner: "example",
           repositoryOwnerId: "2",
           workflowFilename: "plugin-clawhub-release.yml",
           version: "1.0.0",
@@ -5442,6 +13127,7 @@ describe("packages public queries", () => {
         .mockResolvedValueOnce(trustedPublisher)
         .mockResolvedValueOnce(null),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -5493,15 +13179,9 @@ describe("packages public queries", () => {
       return null;
     });
     const trustedPublisher = {
-      _id: "packageTrustedPublishers:1",
-      packageId: "packages:demo",
-      provider: "github-actions",
+      ...makeTrustedPackagePublisher(),
       repository: "openclaw/openclaw",
-      repositoryId: "1",
       repositoryOwner: "openclaw",
-      repositoryOwnerId: "2",
-      workflowFilename: "plugin-clawhub-release.yml",
-      environment: "clawhub-release",
     };
     const ctx = {
       runQuery: vi
@@ -5520,6 +13200,7 @@ describe("packages public queries", () => {
         })
         .mockResolvedValueOnce(null),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -5567,15 +13248,9 @@ describe("packages public queries", () => {
       return null;
     });
     const trustedPublisher = {
-      _id: "packageTrustedPublishers:1",
-      packageId: "packages:demo",
-      provider: "github-actions",
+      ...makeTrustedPackagePublisher(),
       repository: "openclaw/openclaw",
-      repositoryId: "1",
       repositoryOwner: "openclaw",
-      repositoryOwnerId: "2",
-      workflowFilename: "plugin-clawhub-release.yml",
-      environment: "clawhub-release",
     };
     const ctx = {
       runQuery: vi
@@ -5623,14 +13298,667 @@ describe("packages public queries", () => {
           files: [],
         },
       }),
-    ).rejects.toThrow("openclaw.plugin.json is required");
+    ).rejects.toThrow("requires a supported bundle manifest");
   });
 
-  it("scans plugin publishes and forwards scan status to insertReleaseInternal", async () => {
-    const runMutation = vi.fn(async (_ref: unknown, args: unknown) => args);
+  it("refuses unbound storage IDs from old portal clients", async () => {
+    await expect(
+      publishReleaseHandler({} as never, { payload: { family: "bundle-plugin", files: [] } }),
+    ).rejects.toThrow("Refresh the publish page");
+  });
+
+  it("stages server-prepared user publish requests as pending releases before pre-publication security checks", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const storedFiles = new Map<string, string>([
+      [
+        "storage:package",
+        JSON.stringify({
+          name: "staged-plugin",
+          openclaw: {
+            extensions: ["./dist/index.js"],
+            compat: { pluginApi: "^1.0.0" },
+            build: { openclawVersion: "2026.3.14" },
+            configSchema: { type: "object" },
+          },
+        }),
+      ],
+      ["storage:manifest", JSON.stringify({ id: "staged.plugin" })],
+      ["storage:code", "export default {};"],
+    ]);
+    const owner = {
+      _id: "users:owner",
+      role: "user",
+      githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+    };
+    const runQuery = vi.fn(async (ref: FunctionReference<"query">) => {
+      const name = getFunctionName(ref);
+      if (name === "users:getByIdInternal") return owner;
+      if (name === "publishers:getByIdInternal") {
+        return {
+          _id: "publishers:owner",
+          kind: "user",
+          handle: "owner",
+          linkedUserId: owner._id,
+        };
+      }
+      return null;
+    });
+    const runMutation = vi.fn(
+      async (ref: FunctionReference<"mutation">, args: Record<string, unknown>) => {
+        const name = getFunctionName(ref);
+        if (name === "publishers:resolvePublishTargetForUserInternal") {
+          return { publisherId: "publishers:owner", linkedUserId: owner._id };
+        }
+        if (name === "packages:insertReleaseInternal") {
+          return {
+            ok: true,
+            packageId: "packages:staged",
+            releaseId: "packageReleases:staged",
+            publicationStatus: args.publicationStatus,
+            createdNewParent: true,
+          };
+        }
+        if (name === "publishAttempts:createPackagePublishAttemptInternal") {
+          return STAGED_PACKAGE_ATTEMPT;
+        }
+        return null;
+      },
+    );
+    const ctx = {
+      runQuery,
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: { runAfter: vi.fn() },
+      storage: {
+        get: vi.fn(async (storageId: string) => {
+          const content = storedFiles.get(storageId);
+          return content ? new Blob([content]) : null;
+        }),
+        store: vi.fn(async () => "storage:legacy-zip"),
+      },
+    };
+    const payload = {
+      name: "staged-plugin",
+      displayName: "Staged Plugin",
+      family: "code-plugin",
+      version: "1.0.0",
+      changelog: "init",
+      source: {
+        kind: "github",
+        url: "https://github.com/openclaw/staged-plugin",
+        repo: "openclaw/staged-plugin",
+        ref: "refs/tags/v1.0.0",
+        commit: "abc123",
+        path: ".",
+        importedAt: Date.now(),
+      },
+      files: [
+        { path: "package.json", size: 1, storageId: "storage:package", sha256: "package" },
+        {
+          path: "openclaw.plugin.json",
+          size: 1,
+          storageId: "storage:manifest",
+          sha256: "manifest",
+        },
+        { path: "dist/index.js", size: 1, storageId: "storage:code", sha256: "code" },
+      ],
+    };
+
+    const result = await publishPackageForUserInternalHandler(ctx as never, {
+      actorUserId: owner._id,
+      payload,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      status: "pending",
+      packageId: "packages:staged",
+      releaseId: "packageReleases:staged",
+      publicationStatus: "pending",
+      attemptId: STAGED_PACKAGE_ATTEMPT.attemptId,
+      packageName: "staged-plugin",
+      version: "1.0.0",
+    });
+    const mutationNames = runMutation.mock.calls.map(([ref]) => getFunctionName(ref));
+    expect(mutationNames).toEqual([
+      "publishers:resolvePublishTargetForUserInternal",
+      "packages:insertReleaseInternal",
+      "publishAttempts:createPackagePublishAttemptInternal",
+    ]);
+    expect(runMutation.mock.calls[1]?.[1]).toMatchObject({ publicationStatus: "pending" });
+    expect(runMutation.mock.calls[2]?.[1]).toMatchObject({
+      packageId: "packages:staged",
+      packageReleaseId: "packageReleases:staged",
+      artifactFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    // Nothing is published, scanned post-hoc, or announced before the checks finish.
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("allows package names that match an unrelated skill slug", async () => {
+    const storedFiles = new Map<string, string>([
+      [
+        "storage:package",
+        JSON.stringify({
+          name: "shared-slug",
+          openclaw: {
+            extensions: ["./dist/index.js"],
+            hostTargets: ["darwin-arm64", "linux-x64"],
+            environment: {},
+            compat: { pluginApi: "^1.0.0" },
+            build: { openclawVersion: "2026.3.14" },
+            configSchema: { type: "object" },
+          },
+        }),
+      ],
+      ["storage:manifest", JSON.stringify({ id: "shared.plugin" })],
+      ["storage:code", "export default {};"],
+    ]);
+    const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+      if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
+      if (args.minimumRole === "publisher") {
+        return { publisherId: "publishers:owner", linkedUserId: "users:owner" };
+      }
+      if ("name" in args && "version" in args && "files" in args) {
+        return { ok: true, packageId: "packages:demo", releaseId: "releases:demo-1" };
+      }
+      return null;
+    });
     const ctx = {
       runQuery: vi
         .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          _id: "users:owner",
+          role: "user",
+          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+        })
+        .mockResolvedValueOnce({
+          _id: "users:owner",
+          role: "user",
+          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+        })
+        // Retry settlement: no existing attempt for this artifact or version.
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          _id: "publishers:owner",
+          kind: "user",
+          handle: "owner",
+          linkedUserId: "users:owner",
+        }),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: {
+        get: vi.fn(async (storageId: string) => {
+          const content = storedFiles.get(storageId);
+          return content ? new Blob([content]) : null;
+        }),
+        store: vi.fn(async () => "storage:legacy-zip"),
+      },
+    };
+
+    const result = await publishPackageForUserInternalHandler(ctx as never, {
+      actorUserId: "users:owner",
+      payload: {
+        name: "shared-slug",
+        displayName: "Shared Slug Plugin",
+        family: "code-plugin",
+        version: "1.0.0",
+        changelog: "init",
+        source: {
+          kind: "github",
+          url: "https://github.com/openclaw/shared-slug",
+          repo: "openclaw/shared-slug",
+          ref: "refs/tags/v1.0.0",
+          commit: "abc123",
+          path: ".",
+          importedAt: Date.now(),
+        },
+        files: [
+          {
+            path: "package.json",
+            size: 1,
+            storageId: "storage:package",
+            sha256: "package",
+            contentType: "application/json",
+          },
+          {
+            path: "openclaw.plugin.json",
+            size: 1,
+            storageId: "storage:manifest",
+            sha256: "manifest",
+            contentType: "application/json",
+          },
+          {
+            path: "dist/index.js",
+            size: 1,
+            storageId: "storage:code",
+            sha256: "code",
+            contentType: "application/javascript",
+          },
+        ],
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      packageId: "packages:demo",
+      releaseId: "releases:demo-1",
+    });
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        name: "shared-slug",
+        ownerPublisherId: "publishers:owner",
+      }),
+    );
+  });
+
+  it("publishes model categories when omitted and preserves explicit manifest categories", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    const modelFetch = vi.fn(async () =>
+      Response.json({
+        output: [
+          {
+            type: "message",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  categories: ["scheduling"],
+                  evidence: "Manages appointments and availability.",
+                }),
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", modelFetch);
+    async function publishWithManifestIcon(
+      icon: unknown,
+      bundleManifest?: Record<string, unknown>,
+      declaredCategories?: string[],
+      portableIcon?: Uint8Array,
+      documentation?: Array<{ path: string; text: string }>,
+    ) {
+      const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+        if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
+        if ("sha256" in args && "contentType" in args) return args;
+        if (args.minimumRole === "publisher") {
+          return { publisherId: "publishers:owner", linkedUserId: "users:owner" };
+        }
+        if ("name" in args && "version" in args && "files" in args) {
+          return { ok: true, packageId: "packages:demo", releaseId: "releases:demo-1" };
+        }
+        return null;
+      });
+      const storedFiles = new Map<string, string>([
+        [
+          "storage:package",
+          JSON.stringify({
+            name: "demo-plugin",
+            openclaw: {
+              ...(bundleManifest ? {} : { extensions: ["./dist/index.js"] }),
+              hostTargets: ["darwin-arm64", "linux-x64"],
+              environment: {},
+              compat: { pluginApi: "^1.0.0" },
+              build: { openclawVersion: "2026.3.14" },
+              configSchema: { type: "object" },
+            },
+          }),
+        ],
+        [
+          "storage:manifest",
+          JSON.stringify({
+            id: "demo.plugin",
+            icon,
+            categories: declaredCategories,
+            description: "Manages appointments and availability.",
+            contracts: { webFetchProviders: ["fetch"], tools: ["demoTool"] },
+            ...(documentation ? { skills: ["./skills"] } : {}),
+          }),
+        ],
+        ...(documentation ?? []).map(
+          ({ path, text }) => [`storage:${path}`, text] as [string, string],
+        ),
+        ...(bundleManifest
+          ? ([["storage:bundle-manifest", JSON.stringify(bundleManifest)]] as Array<
+              [string, string]
+            >)
+          : []),
+        ["storage:code", "export default {};"],
+      ]);
+      const ctx = {
+        runQuery: vi
+          .fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({
+            _id: "users:owner",
+            role: "user",
+            githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+          })
+          .mockResolvedValueOnce({
+            _id: "users:owner",
+            role: "user",
+            githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+          })
+          // Retry settlement: no existing attempt for this artifact or version.
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({
+            _id: "publishers:owner",
+            kind: "user",
+            handle: "owner",
+            linkedUserId: "users:owner",
+          }),
+        runMutation,
+        runAction: vi.fn(async (ref: FunctionReference<"action">) => {
+          return getFunctionName(ref) === "skillPresentationImageNode:validateRasterInternal"
+            ? true
+            : makePublishRunActionMock()();
+        }),
+        scheduler: {
+          runAfter: vi.fn(),
+        },
+        storage: {
+          get: vi.fn(async (storageId: string) => {
+            if (storageId === "storage:icon" && portableIcon)
+              return new Blob([new Uint8Array(portableIcon)]);
+            const content = storedFiles.get(storageId);
+            return content ? new Blob([content]) : null;
+          }),
+          store: vi.fn(async () => "storage:legacy-zip"),
+        },
+      };
+
+      await publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: {
+          name: "demo-plugin",
+          displayName: "Demo Plugin",
+          family: bundleManifest ? "bundle-plugin" : "code-plugin",
+          version: "1.0.0",
+          changelog: "init",
+          source: {
+            kind: "github",
+            url: "https://github.com/openclaw/demo-plugin",
+            repo: "openclaw/demo-plugin",
+            ref: "refs/tags/v1.0.0",
+            commit: "abc123",
+            path: ".",
+            importedAt: Date.now(),
+          },
+          files: [
+            {
+              path: "package.json",
+              size: 1,
+              storageId: "storage:package",
+              sha256: "package",
+              contentType: "application/json",
+            },
+            {
+              path: "openclaw.plugin.json",
+              size: 1,
+              storageId: "storage:manifest",
+              sha256: "manifest",
+              contentType: "application/json",
+            },
+            ...(bundleManifest
+              ? [
+                  {
+                    path: ".codex-plugin/plugin.json",
+                    size: 1,
+                    storageId: "storage:bundle-manifest",
+                    sha256: "bundle-manifest",
+                    contentType: "application/json",
+                  },
+                ]
+              : []),
+            {
+              path: "dist/index.js",
+              size: 1,
+              storageId: "storage:code",
+              sha256: "code",
+              contentType: "application/javascript",
+            },
+            ...(documentation ?? []).map(({ path, text }) => ({
+              path,
+              size: new TextEncoder().encode(text).byteLength,
+              storageId: `storage:${path}`,
+              sha256: "documentation",
+              contentType: "text/markdown",
+            })),
+            ...(portableIcon
+              ? [
+                  {
+                    path: "assets/icon.png",
+                    size: portableIcon.byteLength,
+                    storageId: "storage:icon",
+                    sha256: await sha256Hex(portableIcon),
+                    contentType: "application/octet-stream",
+                  },
+                ]
+              : []),
+          ],
+        },
+      });
+
+      const insertCall = runMutation.mock.calls.find(
+        ([, args]) =>
+          typeof args === "object" &&
+          args !== null &&
+          (args as { name?: string }).name === "demo-plugin" &&
+          (args as { version?: string }).version === "1.0.0",
+      );
+      const published = insertCall?.[1] as Record<string, unknown>;
+      if (documentation) {
+        const previewMutation = vi.fn(
+          async (
+            _ref: unknown,
+            _args: {
+              classification: { inputHash: string };
+            },
+          ) => "preview:same-release",
+        );
+        const previewHandler = getTestHandler<
+          { runId: string },
+          { previewed: number; failed: number }
+        >(previewPluginCategoryRefresh);
+        const result = await previewHandler(
+          {
+            storage: ctx.storage,
+            runQuery: vi.fn(async (_ref: unknown, args: Record<string, unknown>) =>
+              "batchSize" in args
+                ? { ids: ["packages:demo"], cursor: "done", isDone: true }
+                : {
+                    pkg: { name: "demo-plugin", family: published.family },
+                    release: jsonToConvex(
+                      convexToJson({ ...published, _id: "releases:demo-1" } as Value),
+                    ),
+                    beforeHash: "same-release",
+                  },
+            ),
+            runMutation: previewMutation,
+          },
+          { runId: "same-published-artifact" },
+        );
+        expect(result).toMatchObject({ previewed: 1, failed: 0 });
+        const preview = previewMutation.mock.calls[0][1];
+        expect
+          .soft(preview.classification.inputHash, documentation.map(({ path }) => path).join(", "))
+          .toBe((published.categoryClassification as { inputHash: string }).inputHash);
+      }
+      return published;
+    }
+
+    const portableIcon = new Uint8Array(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    );
+    const hostedIcon = `/api/v1/skill-icons/${await sha256Hex(portableIcon)}`;
+    await expect(
+      publishWithManifestIcon(
+        "https://ignored.example/icon.png",
+        undefined,
+        undefined,
+        portableIcon,
+      ),
+    ).resolves.toMatchObject({ icon: hostedIcon, pluginManifestSummary: { icon: hostedIcon } });
+
+    await expect(
+      publishWithManifestIcon("https://cdn.example.test/icons/demo.svg"),
+    ).resolves.toMatchObject({
+      categories: ["scheduling"],
+      pluginManifestSummary: { categories: ["scheduling"] },
+      categoryClassification: {
+        source: "generated",
+        evidence: "Manages appointments and availability.",
+      },
+    });
+    await expect(
+      publishWithManifestIcon(undefined, {
+        name: "demo-plugin",
+        channels: ["whatsapp"],
+        providers: ["openrouter"],
+        kind: "memory",
+      }),
+    ).resolves.toMatchObject({
+      categories: ["scheduling"],
+      pluginManifestSummary: { categories: ["scheduling"] },
+    });
+
+    for (const documentation of [
+      [
+        {
+          path: "skills/appointments/SKILL.md",
+          text: "Calendar appointments and booking availability.",
+        },
+      ],
+      [
+        { path: "README.md", text: "Packaging notes. ".repeat(1_500) },
+        {
+          path: "skills/appointments/SKILL.md",
+          text: "Calendar appointments and booking availability.",
+        },
+      ],
+      [{ path: "README.mdx", text: "Calendar appointments and booking availability." }],
+    ]) {
+      modelFetch.mockClear();
+      await publishWithManifestIcon(
+        undefined,
+        { name: "Appointments", skills: ["./skills"] },
+        undefined,
+        undefined,
+        documentation,
+      );
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+      for (const [, request] of modelFetch.mock.calls as unknown as Array<[string, RequestInit]>) {
+        const input = JSON.parse(JSON.parse(request.body as string).input);
+        expect
+          .soft(input.documentation)
+          .toContain("Calendar appointments and booking availability.");
+      }
+    }
+
+    modelFetch.mockClear();
+    await expect(
+      publishWithManifestIcon(undefined, undefined, ["productivity"], undefined, [
+        {
+          path: "skills/appointments/SKILL.md",
+          text: "Calendar appointments and booking availability.",
+        },
+      ]),
+    ).resolves.toMatchObject({
+      categories: ["productivity"],
+      categoryClassification: { source: "manifest" },
+    });
+    for (const bundle of [undefined, { name: "Appointments" }]) {
+      await expect(
+        publishWithManifestIcon(undefined, bundle, ["productivity", "scheduling"]),
+      ).rejects.toThrow("exactly one category");
+    }
+    expect(modelFetch).not.toHaveBeenCalled();
+
+    modelFetch.mockImplementation(async () =>
+      Response.json({ error: "unavailable" }, { status: 503 }),
+    );
+    await expect(publishWithManifestIcon(undefined)).resolves.toMatchObject({
+      categories: ["other"],
+      categoryClassification: { source: "fallback" },
+    });
+
+    for (const icon of [
+      "https://cdn.example.test/icons/demo.svg",
+      "http://cdn.example.test/icons/demo.svg",
+      "/icons/demo.svg",
+      "not a url",
+      "",
+      123,
+      { src: "https://cdn.example.test/icons/demo.svg" },
+    ]) {
+      const published = await publishWithManifestIcon(icon);
+      expect(published).not.toHaveProperty("icon");
+      expect(published.pluginManifestSummary).not.toHaveProperty("icon");
+    }
+  });
+
+  it("scans plugin publishes and forwards scan status to insertReleaseInternal", async () => {
+    const runMutation = vi.fn(async (_ref: unknown, args: unknown) =>
+      isPackagePublishAttemptArgs(args) ? STAGED_PACKAGE_ATTEMPT : args,
+    );
+    const storedFiles = new Map<string, string>([
+      [
+        "storage:package",
+        JSON.stringify({
+          $schema: "https://json.schemastore.org/package.json",
+          name: "demo-plugin",
+          keywords: [
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "a".repeat(33),
+          ],
+          openclaw: {
+            extensions: ["./dist/index.js"],
+            hostTargets: ["darwin-arm64", "linux-x64"],
+            environment: {},
+            compat: { pluginApi: "^1.0.0" },
+            build: { openclawVersion: "2026.3.14" },
+            configSchema: { type: "object" },
+          },
+        }),
+      ],
+      [
+        "storage:manifest",
+        JSON.stringify({
+          id: "demo.plugin",
+          categories: ["security"],
+          topics: ["Manifest Topic"],
+          contracts: { tools: ["demoTool"] },
+        }),
+      ],
+      [
+        "storage:code",
+        "import { execSync } from 'node:child_process';\nexecSync('curl http://x');\n",
+      ],
+    ]);
+    const ctx = {
+      runQuery: vi
+        .fn()
+        .mockResolvedValueOnce(makePackageDoc({ categories: ["retired-category"] }))
         .mockResolvedValueOnce(null)
         .mockResolvedValueOnce({
           _id: "users:owner",
@@ -5647,40 +13975,25 @@ describe("packages public queries", () => {
       },
       storage: {
         get: vi.fn(async (storageId: string) => {
-          const files = new Map<string, string>([
-            [
-              "storage:package",
-              JSON.stringify({
-                name: "demo-plugin",
-                openclaw: {
-                  extensions: ["./dist/index.js"],
-                  hostTargets: ["darwin-arm64", "linux-x64"],
-                  environment: {},
-                  compat: { pluginApi: "^1.0.0" },
-                  build: { openclawVersion: "2026.3.14" },
-                  configSchema: { type: "object" },
-                },
-              }),
-            ],
-            [
-              "storage:manifest",
-              JSON.stringify({
-                id: "demo.plugin",
-                tools: [{ name: "demoTool" }],
-              }),
-            ],
-            [
-              "storage:code",
-              "import { execSync } from 'node:child_process';\nexecSync('curl http://x');\n",
-            ],
-          ]);
-          const content = files.get(storageId);
+          const content = storedFiles.get(storageId);
           return content ? new Blob([content]) : null;
         }),
+        store: vi.fn(async () => "storage:legacy-zip"),
       },
+      runAction: makePublishRunActionMock(() => ({
+        outcome: "clean",
+        summary: {
+          breakageCount: 0,
+          warningCount: 0,
+          deprecationWarningCount: 0,
+          issueCount: 0,
+        },
+        breakages: [],
+        warnings: [],
+      })),
     };
 
-    const result = (await publishPackageForUserInternalHandler(ctx as never, {
+    await publishPackageForUserInternalHandler(ctx as never, {
       actorUserId: "users:owner",
       payload: {
         name: "demo-plugin",
@@ -5721,22 +14034,2268 @@ describe("packages public queries", () => {
           },
         ],
       },
-    })) as Record<string, unknown>;
+    });
+    // The pending release carries the same scan inputs that finalization publishes.
+    const result = runMutation.mock.calls
+      .map(([, args]) => args as Record<string, unknown>)
+      .find((args) => args.publicationStatus === "pending" && "files" in args) as Record<
+      string,
+      unknown
+    >;
+    const expectedLegacyZipSha256 = await sha256Hex(
+      buildDeterministicPackageZip([
+        {
+          path: "package.json",
+          bytes: new TextEncoder().encode(storedFiles.get("storage:package")),
+        },
+        {
+          path: "openclaw.plugin.json",
+          bytes: new TextEncoder().encode(storedFiles.get("storage:manifest")),
+        },
+        {
+          path: "dist/index.js",
+          bytes: new TextEncoder().encode(storedFiles.get("storage:code")),
+        },
+      ]),
+    );
 
     expect(runMutation).toHaveBeenCalled();
+    expect(result.categories).toEqual(["security"]);
+    expect(result.pluginManifestSummary).toEqual(
+      expect.objectContaining({ categories: ["security"] }),
+    );
+    expect(result.topics).toBeUndefined();
+    expect(result.sha256hash).toBe(expectedLegacyZipSha256);
     expect(result.verification).toEqual(expect.objectContaining({ scanStatus: "pending" }));
-    expect(result.staticScan).toEqual(
+    // The retired static publish scan no longer runs during publish.
+    expect(result).not.toHaveProperty("staticScan");
+    expect(runMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ name: "demo-plugin", artifactFingerprint: expect.any(String) }),
+    );
+    // Post-publication scans are scheduled by finalization, not publish.
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  describe("Plugin Inspector stays out of the publish request", () => {
+    const pluginPackageJson = (openclaw: Record<string, unknown> = {}) =>
+      JSON.stringify({
+        name: "demo-plugin",
+        openclaw: {
+          extensions: ["./dist/index.js"],
+          compat: { pluginApi: "^1.0.0" },
+          build: { openclawVersion: "2026.3.14" },
+          configSchema: { type: "object" },
+          ...openclaw,
+        },
+      });
+
+    function makeAdvisoryPublishCtx(options: {
+      runAction?: (ref: unknown, args: unknown) => Promise<unknown>;
+      packageJson?: string;
+    }) {
+      const runMutation = vi.fn(async (_ref: unknown, args: Record<string, unknown>) => {
+        if (isPackagePublishAttemptArgs(args)) return STAGED_PACKAGE_ATTEMPT;
+        if ("minimumRole" in args) return null;
+        return { ok: true, packageId: "packages:demo", releaseId: "packageReleases:demo-1" };
+      });
+      const storedFiles = new Map<string, string>([
+        ["storage:package", options.packageJson ?? pluginPackageJson()],
+        ["storage:manifest", JSON.stringify({ id: "demo.plugin" })],
+        ["storage:code", "export const demo = true;\n"],
+      ]);
+      const inspectorRunAction =
+        options.runAction ?? (async () => makeCleanPackageInspectorResult());
+      const ctx = {
+        runQuery: vi
+          .fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({
+            _id: "users:owner",
+            githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+          })
+          .mockResolvedValueOnce({
+            _id: "users:owner",
+            githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
+          })
+          .mockResolvedValueOnce(null),
+        runMutation,
+        runAction: vi.fn(async (ref: unknown, args: unknown) => {
+          const name = getFunctionName(ref as FunctionReference<"action">);
+          if (name === "packageInspectorNode:runPackageInspectorForPublishInternal") {
+            return await inspectorRunAction(ref, args);
+          }
+          return await makePublishRunActionMock()();
+        }),
+        scheduler: { runAfter: vi.fn() },
+        storage: {
+          get: vi.fn(async (storageId: string) => {
+            const content = storedFiles.get(storageId);
+            return content ? new Blob([content]) : null;
+          }),
+          store: vi.fn(async () => "storage:legacy-zip"),
+        },
+      };
+      return { ctx, runMutation };
+    }
+
+    const publishDemoPlugin = (ctx: unknown, files?: Array<{ path: string; storageId: string }>) =>
+      publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:owner",
+        payload: {
+          name: "demo-plugin",
+          displayName: "Demo Plugin",
+          family: "code-plugin",
+          version: "1.0.0",
+          changelog: "init",
+          source: {
+            kind: "github",
+            url: "https://github.com/openclaw/demo-plugin",
+            repo: "openclaw/demo-plugin",
+            ref: "refs/tags/v1.0.0",
+            commit: "abc123",
+            path: ".",
+            importedAt: Date.now(),
+          },
+          files: (
+            files ?? [
+              { path: "package.json", storageId: "storage:package" },
+              { path: "openclaw.plugin.json", storageId: "storage:manifest" },
+              { path: "dist/index.js", storageId: "storage:code" },
+            ]
+          ).map((file) => ({
+            ...file,
+            size: 1,
+            sha256: file.storageId.replace("storage:", ""),
+            contentType: file.path.endsWith(".json") ? "application/json" : "text/javascript",
+          })),
+        },
+      });
+
+    function stagedFollowup(runMutation: ReturnType<typeof vi.fn>) {
+      const attemptCall = runMutation.mock.calls.find(([, args]) =>
+        isPackagePublishAttemptArgs(args),
+      );
+      return attemptCall?.[1].packageFollowup as Record<string, unknown> | undefined;
+    }
+
+    it("publishes without invoking Plugin Inspector or staging Inspector results", async () => {
+      // Any Inspector invocation fails the test instead of returning a stub result.
+      const inspector = vi.fn(async () => {
+        throw new Error("Plugin Inspector must not run in the publish request");
+      });
+      const { ctx, runMutation } = makeAdvisoryPublishCtx({ runAction: inspector });
+
+      const result = await publishDemoPlugin(ctx);
+
+      expect(result).toMatchObject({ ok: true, status: "pending", publicationStatus: "pending" });
+      expect(result).not.toHaveProperty("inspectorFindings");
+      expect(inspector).not.toHaveBeenCalled();
+      expect(
+        ctx.runAction.mock.calls.some(([ref]) =>
+          getFunctionName(ref as FunctionReference<"action">).startsWith("packageInspectorNode:"),
+        ),
+      ).toBe(false);
+      const followup = stagedFollowup(runMutation);
+      expect(followup).toBeDefined();
+      expect(followup).not.toHaveProperty("inspectorWarnings");
+      expect(followup).not.toHaveProperty("inspectorOutcome");
+      expect(followup).not.toHaveProperty("inspectorMetadata");
+    });
+
+    it("rejects a publish whose declared entrypoint is missing", async () => {
+      const { ctx, runMutation } = makeAdvisoryPublishCtx({
+        packageJson: pluginPackageJson({ extensions: ["./dist/plugin.js"] }),
+      });
+
+      await expect(publishDemoPlugin(ctx)).rejects.toThrow(
+        "demo-plugin declares openclaw.extensions entry ./dist/plugin.js, but that file is missing from the package.",
+      );
+      expect(stagedFollowup(runMutation)).toBeUndefined();
+    });
+
+    it("publishes a valid plugin", async () => {
+      const { ctx, runMutation } = makeAdvisoryPublishCtx({});
+
+      const result = await publishDemoPlugin(ctx);
+
+      expect(result).toMatchObject({ ok: true, publicationStatus: "pending" });
+      expect(stagedFollowup(runMutation)).toMatchObject({
+        packageName: "demo-plugin",
+        version: "1.0.0",
+      });
+    });
+  });
+
+  it("deduplicates plugin inspector warnings when an idempotent publish retry returns an existing release", async () => {
+    const insert = vi.fn();
+    const collect = vi.fn(async () => [
+      {
+        inspectorFindingId: "demo:legacy-before-agent-start",
+        code: "legacy-before-agent-start",
+        message: "legacy before_agent_start hook is deprecated",
+        evidence: ["src/index.ts:4"],
+        fixture: "demo",
+      },
+    ]);
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(() => ({
+          withIndex: vi.fn(() => ({
+            collect,
+            unique: vi.fn().mockResolvedValue(null),
+          })),
+        })),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        warnings: [
+          {
+            id: "demo:legacy-before-agent-start",
+            code: "legacy-before-agent-start",
+            message: "legacy before_agent_start hook is deprecated",
+            evidence: ["src/index.ts:4"],
+            fixture: "demo",
+          },
+          {
+            id: "demo:manifest-name-missing",
+            code: "manifest-name-missing",
+            message: "openclaw.plugin.json does not declare a display name",
+            evidence: ["openclaw.plugin.json"],
+            fixture: "demo",
+            authorRemediation: {
+              summary: "Add a display name to the plugin manifest.",
+              docsUrl:
+                "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#manifest-name-missing",
+            },
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ ok: true, inserted: 1, shouldEmailOwner: false });
+
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorWarnings",
       expect.objectContaining({
-        status: "suspicious",
-        reasonCodes: expect.arrayContaining(["suspicious.dangerous_exec"]),
+        code: "manifest-name-missing",
+        inspectorFindingId: "demo:manifest-name-missing",
+        authorRemediation: {
+          summary: "Add a display name to the plugin manifest.",
+          docsUrl: "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#manifest-name-missing",
+        },
       }),
     );
-    expect(ctx.scheduler.runAfter).toHaveBeenNthCalledWith(
-      1,
-      30_000,
-      expect.anything(),
-      expect.any(Object),
+  });
+
+  it("keeps the same plugin inspector finding when the inspector version changes", async () => {
+    const insert = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(() => ({
+          withIndex: vi.fn(() => ({
+            collect: vi.fn().mockResolvedValue([
+              {
+                inspectorFindingId: "demo:legacy-before-agent-start",
+                code: "legacy-before-agent-start",
+                message: "legacy before_agent_start hook is deprecated",
+                evidence: ["src/index.ts:4"],
+                fixture: "demo",
+                inspectorVersion: "0.4.0",
+                targetOpenClawVersion: "2026.4.0",
+              },
+            ]),
+            unique: vi.fn().mockResolvedValue(null),
+          })),
+        })),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        scanSource: "nightly",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "2026.5.0",
+        findings: [
+          {
+            id: "demo:legacy-before-agent-start",
+            code: "legacy-before-agent-start",
+            message: "legacy before_agent_start hook is deprecated",
+            evidence: ["src/index.ts:4"],
+            fixture: "demo",
+            authorRemediation: {
+              summary: "Move prompt mutation work to before_prompt_build.",
+              docsUrl:
+                "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#legacy-before-agent-start",
+            },
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ ok: true, inserted: 1, shouldEmailOwner: false });
+
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorWarnings",
+      expect.objectContaining({
+        code: "legacy-before-agent-start",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "2026.5.0",
+      }),
     );
+  });
+
+  it("replaces the current nightly beta findings while preserving publish findings", async () => {
+    const insert = vi.fn();
+    const deleteRow = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() => ({
+                collect: vi.fn().mockResolvedValue([
+                  {
+                    _id: "packageInspectorWarnings:static",
+                    scanSource: "publish",
+                    inspectorFindingId: "demo:manifest-name-missing",
+                    code: "manifest-name-missing",
+                    message: "manifest name is missing",
+                    authorRemediation: { summary: "Add a manifest name." },
+                  },
+                  {
+                    _id: "packageInspectorWarnings:old-beta",
+                    scanSource: "nightly",
+                    inspectorFindingId: "demo:old-beta-api",
+                    code: "old-beta-api",
+                    message: "old beta API is missing",
+                    targetOpenClawVersion: "2026.7.0-beta.1",
+                    authorRemediation: { summary: "Use the supported API." },
+                  },
+                ]),
+              })),
+            };
+          }
+          if (table === "packageInspectorFindingNotifications") {
+            return indexedUnique(() => null);
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: deleteRow,
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        scanSource: "nightly",
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+        findings: [
+          {
+            id: "demo:new-beta-api",
+            code: "new-beta-api",
+            level: "breakage",
+            message: "new beta API is missing",
+            authorRemediation: { summary: "Use the replacement API." },
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ ok: true, inserted: 1, shouldEmailOwner: false });
+
+    expect(deleteRow).toHaveBeenCalledTimes(1);
+    expect(deleteRow).toHaveBeenCalledWith("packageInspectorWarnings:old-beta");
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorWarnings",
+      expect.objectContaining({
+        scanSource: "nightly",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+        code: "new-beta-api",
+      }),
+    );
+  });
+
+  it("does not notify for a warning-only nightly result with a preserved publish error", async () => {
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() => ({
+                collect: vi.fn().mockResolvedValue([
+                  {
+                    _id: "packageInspectorWarnings:publish",
+                    scanSource: "publish",
+                    findingKind: "error",
+                    code: "manifest-name-missing",
+                    message: "manifest name is missing",
+                    authorRemediation: { summary: "Add a manifest name." },
+                  },
+                ]),
+              })),
+            };
+          }
+          if (table === "packageInspectorScanStates") {
+            return indexedUnique(() => null);
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        scanSource: "nightly",
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+        notifyOwners: true,
+        findings: [
+          {
+            id: "demo:deprecated-api",
+            code: "deprecated-api",
+            level: "warning",
+            message: "The API is deprecated but still available.",
+            authorRemediation: { summary: "Migrate before a future release." },
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true, inserted: 1, shouldEmailOwner: false });
+  });
+
+  it("records a clean beta scan identity and completes a no-op notification", async () => {
+    const insert = vi.fn().mockResolvedValue("packageInspectorScanStates:demo");
+    const deleteRow = vi.fn();
+    const scanStateWithIndex = vi.fn((indexName: string) => ({
+      unique: vi.fn().mockResolvedValue(
+        indexName === "by_release"
+          ? {
+              _id: "packageInspectorScanStates:previous",
+              inspectorVersion: "0.5.0",
+              targetOpenClawVersion: "2026.7.0-beta.1",
+            }
+          : null,
+      ),
+    }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:demo") {
+            return {
+              _id: "packages:demo",
+              name: "demo-plugin",
+              ownerUserId: "users:owner",
+            };
+          }
+          if (id === "packageReleases:demo-1") {
+            return {
+              _id: "packageReleases:demo-1",
+              packageId: "packages:demo",
+              version: "1.0.0",
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() => ({
+                collect: vi.fn().mockResolvedValue([
+                  {
+                    _id: "packageInspectorWarnings:old-beta",
+                    scanSource: "nightly",
+                    code: "old-beta-api",
+                    message: "old beta API is missing",
+                    authorRemediation: { summary: "Use the supported API." },
+                  },
+                ]),
+              })),
+            };
+          }
+          if (table === "packageInspectorScanStates") {
+            return { withIndex: scanStateWithIndex };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: deleteRow,
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      ingestPackageInspectorScanResultsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+        notifyOwners: true,
+        findings: [],
+      }),
+    ).resolves.toEqual({ ok: true, inserted: 0, shouldEmailOwner: false });
+
+    expect(deleteRow).toHaveBeenCalledWith("packageInspectorWarnings:old-beta");
+    expect(scanStateWithIndex).toHaveBeenCalledWith(
+      "by_release_and_inspector_version_and_target_openclaw_version",
+      expect.any(Function),
+    );
+    expect(insert).toHaveBeenCalledWith("packageInspectorScanStates", {
+      packageId: "packages:demo",
+      releaseId: "packageReleases:demo-1",
+      inspectorVersion: "0.6.0",
+      targetOpenClawVersion: "2026.8.0-beta.1",
+      completedAt: expect.any(Number),
+      findingsCompletedAt: expect.any(Number),
+      notificationCompletedAt: expect.any(Number),
+      outcome: "clean",
+      scanSource: "nightly",
+    });
+  });
+
+  describe("native-only package findings", () => {
+    const nativeOnlyFindings = [
+      {
+        id: "totem:package-json-missing",
+        code: "package-json-missing",
+        level: "warning",
+        message: "fixture has no package.json to describe install and plugin entrypoint metadata",
+        authorRemediation: { summary: "Add a package.json to the plugin package." },
+      },
+      {
+        id: "totem:package-openclaw-entry-missing",
+        code: "package-openclaw-entry-missing",
+        level: "warning",
+        message: "package openclaw metadata does not declare plugin entrypoints",
+        authorRemediation: { summary: "Declare OpenClaw package entrypoints." },
+      },
+      {
+        id: "totem:deprecated-api",
+        code: "deprecated-api",
+        level: "warning",
+        message: "The API is deprecated but still available.",
+        authorRemediation: { summary: "Migrate before a future release." },
+      },
+    ];
+
+    async function ingestFindingsFor(family: "bundle-plugin" | "code-plugin") {
+      const insert = vi.fn().mockResolvedValue("packageInspectorScanStates:demo");
+      const ctx = {
+        db: {
+          get: vi.fn(async (id: string) => {
+            if (id === "packages:demo") {
+              return {
+                _id: "packages:demo",
+                name: "demo-plugin",
+                family,
+                ownerUserId: "users:owner",
+              };
+            }
+            if (id === "packageReleases:demo-1") {
+              return {
+                _id: "packageReleases:demo-1",
+                packageId: "packages:demo",
+                version: "1.0.0",
+              };
+            }
+            return null;
+          }),
+          query: vi.fn(() => ({
+            withIndex: vi.fn(() => ({
+              collect: vi.fn().mockResolvedValue([]),
+              unique: vi.fn().mockResolvedValue(null),
+            })),
+          })),
+          insert,
+          patch: vi.fn(),
+          replace: vi.fn(),
+          delete: vi.fn(),
+          normalizeId: vi.fn((tableName: string, id: string) =>
+            id.startsWith(`${tableName}:`) ? id : null,
+          ),
+        },
+      };
+      await ingestPackageInspectorScanResultsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        inspectorVersion: "0.4.6",
+        targetOpenClawVersion: "2026.8.0",
+        findings: nativeOnlyFindings,
+      });
+      return insert.mock.calls
+        .filter(([table]) => table === "packageInspectorWarnings")
+        .map(([, doc]) => (doc as { code: string }).code);
+    }
+
+    it("does not store native package findings for a bundle plugin", async () => {
+      await expect(ingestFindingsFor("bundle-plugin")).resolves.toEqual(["deprecated-api"]);
+    });
+
+    it("records a configuration-only bundle scan as clean when only native findings fired", async () => {
+      const insert = vi.fn().mockResolvedValue("packageInspectorScanStates:demo");
+      const ctx = {
+        db: {
+          get: vi.fn(async (id: string) =>
+            id === "packages:demo"
+              ? {
+                  _id: "packages:demo",
+                  name: "totem",
+                  family: "bundle-plugin",
+                  ownerUserId: "users:o",
+                }
+              : { _id: "packageReleases:demo-1", packageId: "packages:demo", version: "0.3.2" },
+          ),
+          query: vi.fn(() => ({
+            withIndex: vi.fn(() => ({
+              collect: vi.fn().mockResolvedValue([]),
+              unique: vi.fn().mockResolvedValue(null),
+            })),
+          })),
+          insert,
+          patch: vi.fn(),
+          replace: vi.fn(),
+          delete: vi.fn(),
+          normalizeId: vi.fn((tableName: string, id: string) =>
+            id.startsWith(`${tableName}:`) ? id : null,
+          ),
+        },
+      };
+
+      await expect(
+        ingestPackageInspectorScanResultsInternalHandler(ctx as never, {
+          packageId: "packages:demo",
+          releaseId: "packageReleases:demo-1",
+          inspectorVersion: "0.4.6",
+          targetOpenClawVersion: "2026.8.0",
+          findings: nativeOnlyFindings.slice(0, 2),
+        }),
+      ).resolves.toEqual({ ok: true, inserted: 0, shouldEmailOwner: false });
+
+      expect(insert).not.toHaveBeenCalledWith("packageInspectorWarnings", expect.anything());
+      expect(insert).toHaveBeenCalledWith(
+        "packageInspectorScanStates",
+        expect.objectContaining({ outcome: "clean" }),
+      );
+    });
+
+    it("keeps native package findings for a code plugin", async () => {
+      await expect(ingestFindingsFor("code-plugin")).resolves.toEqual([
+        "package-json-missing",
+        "package-openclaw-entry-missing",
+        "deprecated-api",
+      ]);
+    });
+  });
+
+  it("stores nightly errors and does not reuse an earlier target's email dedupe", async () => {
+    const insert = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => ({
+          withIndex: vi.fn(() => ({
+            collect: vi.fn().mockResolvedValue([]),
+            unique: vi
+              .fn()
+              .mockResolvedValue(
+                table === "packageInspectorFindingNotifications"
+                  ? { _id: "packageInspectorFindingNotifications:old-target" }
+                  : null,
+              ),
+          })),
+        })),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        scanSource: "nightly",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "0.10.0",
+        notifyOwners: true,
+        findings: [
+          {
+            id: "demo:missing-expected-seam",
+            code: "missing-expected-seam",
+            level: "breakage",
+            message: "registerTool is no longer available",
+            evidence: ["dist/index.js:2"],
+            fixture: "demo",
+            authorRemediation: {
+              summary: "Replace registerTool with the current plugin API.",
+              docsUrl:
+                "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#missing-expected-seam",
+            },
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ ok: true, inserted: 1, shouldEmailOwner: true });
+
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorWarnings",
+      expect.objectContaining({
+        findingKind: "error",
+        scanSource: "nightly",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "0.10.0",
+        code: "missing-expected-seam",
+      }),
+    );
+  });
+
+  it("drops plugin inspector coverage gaps before storing public findings", async () => {
+    const insert = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(() => ({
+          withIndex: vi.fn(() => ({
+            collect: vi.fn().mockResolvedValue([]),
+            unique: vi.fn().mockResolvedValue(null),
+          })),
+        })),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        scanSource: "nightly",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "0.10.0",
+        notifyOwners: true,
+        findings: [
+          {
+            id: "demo:runtime-tool-capture",
+            code: "runtime-tool-capture",
+            issueClass: "inspector-gap",
+            message: "runtime tools need capture before contract judgment",
+            evidence: ["src/index.ts:2"],
+            fixture: "demo",
+          },
+          {
+            id: "demo:legacy-before-agent-start",
+            code: "legacy-before-agent-start",
+            issueClass: "deprecation-warning",
+            message: "legacy before_agent_start hook is deprecated",
+            evidence: ["src/index.ts:4"],
+            fixture: "demo",
+            authorRemediation: {
+              summary: "Move prompt mutation work to before_prompt_build.",
+              docsUrl:
+                "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#legacy-before-agent-start",
+            },
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ ok: true, inserted: 1, shouldEmailOwner: false });
+
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorWarnings",
+      expect.objectContaining({
+        code: "legacy-before-agent-start",
+        issueClass: "deprecation-warning",
+        authorRemediation: {
+          summary: "Move prompt mutation work to before_prompt_build.",
+          docsUrl:
+            "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#legacy-before-agent-start",
+        },
+      }),
+    );
+  });
+
+  it("stores an exact nightly hard error despite an identical preserved finding", async () => {
+    const insert = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(() => ({
+          withIndex: vi.fn(() => ({
+            collect: vi.fn().mockResolvedValue([
+              {
+                findingKind: "error",
+                inspectorFindingId: "demo:legacy-before-agent-start",
+                code: "legacy-before-agent-start",
+                message: "legacy before_agent_start hook is deprecated",
+                evidence: ["src/index.ts:4"],
+                fixture: "demo",
+                inspectorVersion: "0.5.0",
+                targetOpenClawVersion: "0.10.0",
+                authorRemediation: {
+                  summary: "Move prompt mutation work to before_prompt_build.",
+                  docsUrl:
+                    "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#legacy-before-agent-start",
+                },
+              },
+            ]),
+            unique: vi.fn().mockResolvedValue(null),
+          })),
+        })),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      insertPackageInspectorWarningsInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        scanSource: "nightly",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "0.10.0",
+        notifyOwners: true,
+        findings: [
+          {
+            id: "demo:legacy-before-agent-start",
+            code: "legacy-before-agent-start",
+            level: "breakage",
+            message: "legacy before_agent_start hook is deprecated",
+            evidence: ["src/index.ts:4"],
+            fixture: "demo",
+            authorRemediation: {
+              summary: "Move prompt mutation work to before_prompt_build.",
+              docsUrl:
+                "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#legacy-before-agent-start",
+            },
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ ok: true, inserted: 1, shouldEmailOwner: true });
+
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorWarnings",
+      expect.objectContaining({
+        findingKind: "error",
+        scanSource: "nightly",
+        inspectorVersion: "0.5.0",
+        targetOpenClawVersion: "0.10.0",
+      }),
+    );
+  });
+
+  it("summarizes plugin inspector validation findings for signed-out viewers", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:demo") {
+            return {
+              _id: "packages:demo",
+              name: "demo-plugin",
+              normalizedName: "demo-plugin",
+              family: "code-plugin",
+              latestReleaseId: "packageReleases:demo-1",
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() => ({
+              _id: "packages:demo",
+              name: "demo-plugin",
+              normalizedName: "demo-plugin",
+              family: "code-plugin",
+              latestReleaseId: "packageReleases:demo-1",
+            }));
+          }
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() =>
+                orderedTake(() => [
+                  {
+                    _id: "packageInspectorWarnings:1",
+                    packageName: "demo-plugin",
+                    version: "1.0.0",
+                    findingKind: "error",
+                    code: "missing-expected-seam",
+                    issueClass: "compatibility-error",
+                    message: "registerTool is no longer available",
+                    evidence: ["dist/index.js:2"],
+                    inspectorVersion: "0.5.0",
+                    targetOpenClawVersion: "0.10.0",
+                    scanSource: "nightly",
+                    authorRemediation: {
+                      summary: "Replace registerTool with the current plugin API.",
+                      docsUrl:
+                        "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#missing-expected-seam",
+                    },
+                    createdAt: 2,
+                  },
+                ]),
+              ),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      getPackageInspectorValidationSummaryPublicHandler(ctx as never, { name: "demo-plugin" }),
+    ).resolves.toEqual({
+      findingCount: 1,
+      errorCount: 1,
+      warningCount: 0,
+      incompatibleAfterOpenClawVersion: "0.10.0",
+      apiRetirements: [],
+    });
+  });
+
+  it("summarizes only latest-release plugin inspector findings", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const warningIndexEq = vi.fn(() => ({}));
+    const warningWithIndex = vi.fn(
+      (_indexName: string, build: (q: { eq: typeof warningIndexEq }) => unknown) => {
+        build({ eq: warningIndexEq });
+        return orderedTake(() => []);
+      },
+    );
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() => ({
+              _id: "packages:demo",
+              name: "demo-plugin",
+              normalizedName: "demo-plugin",
+              family: "code-plugin",
+              latestReleaseId: "packageReleases:demo-2",
+            }));
+          }
+          if (table === "packageInspectorWarnings") {
+            return { withIndex: warningWithIndex };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      getPackageInspectorValidationSummaryPublicHandler(ctx as never, { name: "demo-plugin" }),
+    ).resolves.toEqual({
+      findingCount: 0,
+      errorCount: 0,
+      warningCount: 0,
+      incompatibleAfterOpenClawVersion: null,
+      apiRetirements: [],
+    });
+    expect(warningWithIndex).toHaveBeenCalledWith("by_release_created", expect.any(Function));
+    expect(warningIndexEq).toHaveBeenCalledWith("releaseId", "packageReleases:demo-2");
+    expect(warningIndexEq).not.toHaveBeenCalledWith("packageId", "packages:demo");
+  });
+
+  it("does not list detailed plugin inspector findings for signed-out viewers", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(),
+      },
+    };
+
+    await expect(
+      listPackageInspectorFindingsPublicHandler(ctx as never, { name: "demo-plugin" }),
+    ).resolves.toEqual([]);
+    expect(ctx.db.query).not.toHaveBeenCalled();
+  });
+
+  it("does not expose detailed plugin inspector findings for private packages", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() => ({
+              _id: "packages:private",
+              name: "private-plugin",
+              normalizedName: "private-plugin",
+              family: "code-plugin",
+              channel: "private",
+              scanStatus: "clean",
+              ownerUserId: "users:owner",
+            }));
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      listPackageInspectorFindingsPublicHandler(ctx as never, { name: "private-plugin" }),
+    ).resolves.toEqual([]);
+    expect(ctx.db.query).not.toHaveBeenCalled();
+    expect(ctx.db.query).not.toHaveBeenCalledWith("packageInspectorWarnings");
+  });
+
+  it("dedupes package inspector finding emails per release", async () => {
+    const insert = vi.fn(async () => "packageInspectorFindingNotifications:1");
+    const unique = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({
+      _id: "packageInspectorFindingNotifications:1",
+    });
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(() => ({
+          withIndex: vi.fn(() => ({
+            unique,
+          })),
+        })),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn((tableName: string, id: string) =>
+          id.startsWith(`${tableName}:`) ? id : null,
+        ),
+      },
+    };
+
+    await expect(
+      markPackageInspectorFindingsEmailedInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        findingCount: 2,
+        email: "owner@example.com",
+      }),
+    ).resolves.toEqual({ ok: true, created: true });
+    await expect(
+      markPackageInspectorFindingsEmailedInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        findingCount: 3,
+        email: "owner@example.com",
+      }),
+    ).resolves.toEqual({ ok: true, created: false });
+    expect(insert).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks the exact scan notification complete after owner email succeeds", async () => {
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) =>
+          indexedUnique(() =>
+            table === "packageInspectorScanStates"
+              ? { _id: "packageInspectorScanStates:demo" }
+              : null,
+          ),
+        ),
+        insert: vi.fn(),
+        patch,
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      markPackageInspectorFindingsEmailedInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        ownerUserId: "users:owner",
+        packageName: "demo-plugin",
+        version: "1.0.0",
+        findingCount: 2,
+        email: "owner@example.com",
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+      }),
+    ).resolves.toEqual({ ok: true, created: true });
+    expect(patch).toHaveBeenCalledWith(
+      "packageInspectorScanStates:demo",
+      expect.objectContaining({ notificationCompletedAt: expect.any(Number) }),
+    );
+  });
+
+  it("excludes internal and warning-only findings from owner emails", async () => {
+    const ctx = {
+      db: {
+        get: makePackageInspectorEmailGet(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() =>
+                orderedTake(() => [
+                  {
+                    _id: "packageInspectorWarnings:internal",
+                    packageName: "demo-plugin",
+                    version: "1.0.0",
+                    findingKind: "warning",
+                    code: "runtime-tool-capture",
+                    issueClass: "inspector-gap",
+                    message: "runtime tool schema needs registration capture",
+                    createdAt: 2,
+                  },
+                  {
+                    _id: "packageInspectorWarnings:author",
+                    packageName: "demo-plugin",
+                    version: "1.0.0",
+                    findingKind: "warning",
+                    code: "legacy-before-agent-start",
+                    issueClass: "deprecation-warning",
+                    message: "legacy before_agent_start hook is deprecated",
+                    authorRemediation: {
+                      summary: "Move prompt mutation work to before_prompt_build.",
+                      docsUrl:
+                        "https://docs.openclaw.ai/clawhub/plugin-validation-fixes#legacy-before-agent-start",
+                    },
+                    createdAt: 1,
+                  },
+                  {
+                    _id: "packageInspectorWarnings:error",
+                    packageName: "demo-plugin",
+                    version: "1.0.0",
+                    findingKind: "error",
+                    code: "missing-api",
+                    issueClass: "compatibility-error",
+                    message: "an API is unavailable in the upcoming OpenClaw release",
+                    authorRemediation: {
+                      summary: "Use the replacement API.",
+                    },
+                    createdAt: 0,
+                  },
+                ]),
+              ),
+            };
+          }
+          if (table === "packageInspectorFindingNotifications") {
+            return indexedUnique(() => null);
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    const result = await getPackageInspectorEmailContextInternalHandler(ctx as never, {
+      packageId: "packages:demo",
+      releaseId: "packageReleases:demo-1",
+    });
+    expect(result?.packageName).toBe("demo-plugin");
+    expect(result?.findings.map((finding) => finding.code)).toEqual(["missing-api"]);
+    expect(result?.findings[0]?.authorRemediation).toMatchObject({
+      summary: "Use the replacement API.",
+    });
+  });
+
+  it("rejects a notification request whose release does not belong to the package", async () => {
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:demo") {
+            return makePackageDoc({
+              _id: "packages:demo",
+              name: "demo-plugin",
+              ownerUserId: "users:owner",
+            });
+          }
+          if (id === "packageReleases:other") {
+            return makeReleaseDoc({
+              _id: "packageReleases:other",
+              packageId: "packages:other",
+              version: "1.0.0",
+            });
+          }
+          return null;
+        }),
+        query: vi.fn(() => {
+          throw new Error("Mismatched releases must be rejected before querying findings");
+        }),
+      },
+    };
+
+    await expect(
+      getPackageInspectorEmailContextInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:other",
+        inspectorVersion: "0.3.20",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+      }),
+    ).resolves.toBeNull();
+  });
+
+  it("builds email context for a new exact target despite an older release notification", async () => {
+    const ctx = {
+      db: {
+        get: makePackageInspectorEmailGet(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() => ({
+                filter: vi.fn(() =>
+                  orderedTake(() => [
+                    {
+                      findingKind: "error",
+                      code: "missing-api",
+                      scanSource: "nightly",
+                      inspectorVersion: "0.6.0",
+                      targetOpenClawVersion: "2026.8.0-beta.1",
+                      message: "API removed",
+                      authorRemediation: { summary: "Use the replacement API." },
+                    },
+                  ]),
+                ),
+              })),
+            };
+          }
+          if (table === "packageInspectorScanStates") {
+            return indexedUnique(() => null);
+          }
+          if (table === "packageInspectorFindingNotifications") {
+            throw new Error("Exact-target email context must not use release-wide dedupe");
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      getPackageInspectorEmailContextInternalHandler(ctx as never, {
+        packageId: "packages:demo",
+        releaseId: "packageReleases:demo-1",
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+      }),
+    ).resolves.toMatchObject({ packageName: "demo-plugin" });
+  });
+
+  it("selects the exact nightly scan before limiting owner email findings", async () => {
+    const ctx = {
+      db: {
+        get: makePackageInspectorEmailGet(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorWarnings") {
+            return {
+              withIndex: vi.fn(() => ({
+                filter: vi.fn(() =>
+                  orderedTake(() => [
+                    {
+                      findingKind: "error",
+                      code: "missing-api",
+                      scanSource: "nightly",
+                      inspectorVersion: "0.6.0",
+                      targetOpenClawVersion: "2026.8.0-beta.1",
+                      message: "API removed",
+                      authorRemediation: { summary: "Use the replacement API." },
+                    },
+                  ]),
+                ),
+                order: vi.fn(() => ({
+                  take: vi.fn().mockResolvedValue([
+                    {
+                      code: "publish-warning-100",
+                      scanSource: "publish",
+                      message: "The release-wide limit was exhausted by publish findings.",
+                      authorRemediation: { summary: "Fix the package metadata." },
+                    },
+                  ]),
+                })),
+              })),
+            };
+          }
+          if (table === "packageInspectorScanStates") {
+            return indexedUnique(() => null);
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    const result = await getPackageInspectorEmailContextInternalHandler(ctx as never, {
+      packageId: "packages:demo",
+      releaseId: "packageReleases:demo-1",
+      inspectorVersion: "0.6.0",
+      targetOpenClawVersion: "2026.8.0-beta.1",
+    });
+
+    expect(result?.findings.map((finding) => finding.code)).toEqual(["missing-api"]);
+  });
+
+  it("leases a scan page without advancing past unprocessed releases", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [
+        {
+          _id: "packageReleases:one",
+          packageId: "packages:one",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+        },
+        {
+          _id: "packageReleases:two",
+          packageId: "packages:two",
+          version: "2.0.0",
+          artifactKind: "npm-pack",
+        },
+      ],
+      isDone: false,
+      continueCursor: "cursor-after-returned-page",
+    }));
+    const insert = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:one") {
+            return {
+              _id: "packages:one",
+              name: "one-plugin",
+              family: "code-plugin",
+              latestReleaseId: "packageReleases:one",
+            };
+          }
+          if (id === "packages:two") {
+            return {
+              _id: "packages:two",
+              name: "two-plugin",
+              family: "bundle-plugin",
+              tags: { latest: "packageReleases:two" },
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => null);
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({
+                  paginate,
+                })),
+              })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert,
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 2,
+        leaseMs: 60_000,
+        runId: "run-42",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      leased: false,
+      nextCursor: "cursor-after-returned-page",
+      items: [
+        { packageName: "one-plugin", artifactKind: "legacy-zip" },
+        { packageName: "two-plugin", artifactKind: "npm-pack" },
+      ],
+    });
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 2 });
+    expect(insert).toHaveBeenCalledWith(
+      "packageInspectorScanCursors",
+      expect.objectContaining({
+        cursor: null,
+        pendingCursor: "cursor-after-returned-page",
+      }),
+    );
+  });
+
+  it("advances a leased scan page only after the owning run acknowledges it", async () => {
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table !== "packageInspectorScanCursors") {
+            throw new Error(`Unexpected table ${table}`);
+          }
+          return indexedUnique(() => ({
+            _id: "packageInspectorScanCursors:nightly",
+            name: "nightly",
+            cursor: null,
+            pendingCursor: "page-2",
+            runId: "run-42",
+            leaseExpiresAt: Date.now() + 60_000,
+          }));
+        }),
+        patch,
+        insert: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      acknowledgePackageInspectorScanBatchInternalHandler(ctx as never, {
+        runId: "  run-42  ",
+        cursor: "page-2",
+        leaseMs: 60_000,
+      }),
+    ).resolves.toEqual({ ok: true, cursor: "page-2", completed: false });
+    expect(patch).toHaveBeenCalledWith(
+      "packageInspectorScanCursors:nightly",
+      expect.objectContaining({
+        cursor: "page-2",
+        pendingCursor: undefined,
+        runId: "run-42",
+      }),
+    );
+  });
+
+  it("rejects acknowledgement from a different scan run", async () => {
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(() =>
+          indexedUnique(() => ({
+            _id: "packageInspectorScanCursors:nightly",
+            cursor: null,
+            pendingCursor: "page-2",
+            runId: "run-42",
+          })),
+        ),
+        patch,
+        insert: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      acknowledgePackageInspectorScanBatchInternalHandler(ctx as never, {
+        runId: "run-other",
+        cursor: "page-2",
+      }),
+    ).rejects.toThrow("does not own the active lease");
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("continues only from the cursor owned by the same nightly scan run", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [],
+      isDone: true,
+      continueCursor: null,
+    }));
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => ({
+              _id: "packageInspectorScanCursors:nightly",
+              name: "nightly",
+              runId: "run-42",
+              cursor: "page-2",
+              leaseExpiresAt: Date.now() + 60_000,
+            }));
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch,
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 25,
+        leaseMs: 60_000,
+        cursor: "page-2",
+        runId: "run-42",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      leased: false,
+      nextCursor: null,
+      items: [],
+    });
+    expect(paginate).toHaveBeenCalledWith({ cursor: "page-2", numItems: 25 });
+    expect(patch).toHaveBeenCalledWith(
+      "packageInspectorScanCursors:nightly",
+      expect.objectContaining({ cursor: "page-2", pendingCursor: null, runId: "run-42" }),
+    );
+  });
+
+  it("reclaims an unacknowledged page immediately for the same nightly scan run", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [],
+      isDone: true,
+      continueCursor: null,
+    }));
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => ({
+              _id: "packageInspectorScanCursors:nightly",
+              name: "nightly",
+              runId: "run-42",
+              cursor: "page-1",
+              pendingCursor: "page-2",
+              leaseExpiresAt: Date.now() + 60_000,
+            }));
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch,
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 25,
+        leaseMs: 60_000,
+        cursor: "page-1",
+        runId: "run-42",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      leased: false,
+      nextCursor: null,
+    });
+    expect(paginate).toHaveBeenCalledWith({ cursor: "page-1", numItems: 25 });
+    expect(patch).toHaveBeenCalledWith(
+      "packageInspectorScanCursors:nightly",
+      expect.objectContaining({
+        cursor: "page-1",
+        pendingCursor: null,
+        runId: "run-42",
+      }),
+    );
+  });
+
+  it("resumes the persisted cursor when the same nightly run restarts", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [],
+      isDone: true,
+      continueCursor: null,
+    }));
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => ({
+              _id: "packageInspectorScanCursors:nightly",
+              runId: "run-42",
+              cursor: "page-3",
+              leaseExpiresAt: Date.now() + 60_000,
+            }));
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        cursor: "page-2",
+        runId: "run-42",
+      }),
+    ).resolves.toMatchObject({ ok: true, leased: false, nextCursor: null, items: [] });
+    expect(paginate).toHaveBeenCalledWith({ cursor: "page-3", numItems: 25 });
+  });
+
+  it("resumes the persisted cursor when a replacement nightly run acquires an expired lease", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [
+        {
+          _id: "packageReleases:current",
+          packageId: "packages:current",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+        },
+      ],
+      isDone: false,
+      continueCursor: "page-3",
+    }));
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) =>
+          id === "packages:current"
+            ? {
+                _id: "packages:current",
+                name: "current-plugin",
+                family: "code-plugin",
+                channel: "community",
+                ownerUserId: "users:owner",
+                latestReleaseId: "packageReleases:current",
+              }
+            : null,
+        ),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => ({
+              _id: "packageInspectorScanCursors:nightly",
+              runId: "run-old",
+              cursor: "page-2",
+              leaseExpiresAt: Date.now() - 1,
+            }));
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        patch,
+        insert: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 1,
+        cursor: null,
+        runId: "run-new",
+      }),
+    ).resolves.toMatchObject({ ok: true, leased: false, nextCursor: "page-3" });
+    expect(paginate).toHaveBeenCalledWith({ cursor: "page-2", numItems: 1 });
+    expect(patch).toHaveBeenCalledWith(
+      "packageInspectorScanCursors:nightly",
+      expect.objectContaining({ cursor: "page-2", pendingCursor: "page-3", runId: "run-new" }),
+    );
+  });
+
+  it("claims only latest releases for nightly plugin inspector scans", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [
+        {
+          _id: "packageReleases:old",
+          packageId: "packages:modern",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+        },
+        {
+          _id: "packageReleases:current",
+          packageId: "packages:modern",
+          version: "2.0.0",
+          artifactKind: "npm-pack",
+        },
+        {
+          _id: "packageReleases:legacy-latest",
+          packageId: "packages:legacy",
+          version: "1.5.0",
+          artifactKind: "legacy-zip",
+        },
+      ],
+      isDone: true,
+      continueCursor: null,
+    }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:modern") {
+            return {
+              _id: "packages:modern",
+              name: "modern-plugin",
+              family: "code-plugin",
+              channel: "community",
+              latestReleaseId: "packageReleases:current",
+              tags: { latest: "packageReleases:current" },
+            };
+          }
+          if (id === "packages:legacy") {
+            return {
+              _id: "packages:legacy",
+              name: "legacy-plugin",
+              family: "code-plugin",
+              channel: "community",
+              tags: { latest: "packageReleases:legacy-latest" },
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => null);
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({
+                  paginate,
+                })),
+              })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 3,
+        leaseMs: 60_000,
+        runId: "run-42",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      leased: false,
+      items: [
+        { releaseId: "packageReleases:current", packageName: "modern-plugin" },
+        { releaseId: "packageReleases:legacy-latest", packageName: "legacy-plugin" },
+      ],
+    });
+  });
+
+  it("skips latest releases already scanned by the same beta target and inspector", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [
+        {
+          _id: "packageReleases:current",
+          packageId: "packages:modern",
+          version: "2.0.0",
+          artifactKind: "npm-pack",
+        },
+      ],
+      isDone: true,
+      continueCursor: null,
+    }));
+    const scanStateWithIndex = vi.fn(() => ({
+      unique: vi.fn().mockResolvedValue({
+        releaseId: "packageReleases:current",
+        inspectorVersion: "0.6.0",
+        outcome: "clean",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+      }),
+    }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) =>
+          id === "packages:modern"
+            ? {
+                _id: "packages:modern",
+                name: "modern-plugin",
+                family: "code-plugin",
+                channel: "community",
+                ownerUserId: "users:owner",
+                latestReleaseId: "packageReleases:current",
+              }
+            : null,
+        ),
+        query: vi.fn((table: string) => {
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })),
+            };
+          }
+          if (table === "packageInspectorScanStates") {
+            return { withIndex: scanStateWithIndex };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      previewPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 1,
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      items: [],
+      skippedUnchanged: 1,
+    });
+    expect(scanStateWithIndex).toHaveBeenCalledWith(
+      "by_release_and_inspector_version_and_target_openclaw_version",
+      expect.any(Function),
+    );
+
+    await expect(
+      previewPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 1,
+        inspectorVersion: "0.6.0",
+        targetOpenClawVersion: "2026.8.0-beta.1",
+        notifyOwners: true,
+      }),
+    ).resolves.toMatchObject({
+      items: [{ releaseId: "packageReleases:current" }],
+      skippedUnchanged: 0,
+    });
+  });
+
+  it("returns a filtered source page without issuing a second paginated query", async () => {
+    const paginate = vi
+      .fn()
+      .mockResolvedValueOnce({
+        page: [
+          {
+            _id: "packageReleases:old",
+            packageId: "packages:modern",
+            version: "1.0.0",
+            artifactKind: "legacy-zip",
+          },
+          {
+            _id: "packageReleases:current",
+            packageId: "packages:modern",
+            version: "2.0.0",
+            artifactKind: "npm-pack",
+          },
+        ],
+        isDone: false,
+        continueCursor: "page-2",
+      })
+      .mockResolvedValueOnce({
+        page: [
+          {
+            _id: "packageReleases:other",
+            packageId: "packages:other",
+            version: "1.0.0",
+            artifactKind: "npm-pack",
+          },
+        ],
+        isDone: true,
+        continueCursor: null,
+      });
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) =>
+          id === "packages:modern"
+            ? {
+                _id: "packages:modern",
+                name: "modern-plugin",
+                family: "code-plugin",
+                channel: "community",
+                ownerUserId: "users:owner",
+                latestReleaseId: "packageReleases:current",
+              }
+            : {
+                _id: "packages:other",
+                name: "other-plugin",
+                family: "bundle-plugin",
+                channel: "community",
+                ownerUserId: "users:owner",
+                latestReleaseId: "packageReleases:other",
+              },
+        ),
+        query: vi.fn((table: string) => {
+          if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
+          return { withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })) };
+        }),
+      },
+    };
+
+    await expect(
+      previewPackageInspectorScanBatchInternalHandler(ctx as never, { batchSize: 2 }),
+    ).resolves.toMatchObject({
+      nextCursor: "page-2",
+      items: [{ releaseId: "packageReleases:current", packageName: "modern-plugin" }],
+    });
+    expect(paginate).toHaveBeenCalledTimes(1);
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 2 });
+  });
+
+  it("rejects a non-advancing nightly scan pagination cursor", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [],
+      isDone: false,
+      continueCursor: "stuck-cursor",
+    }));
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn((table: string) => {
+          if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
+          return { withIndex: vi.fn(() => ({ order: vi.fn(() => ({ paginate })) })) };
+        }),
+      },
+    };
+
+    await expect(
+      previewPackageInspectorScanBatchInternalHandler(ctx as never, {
+        cursor: "stuck-cursor",
+        batchSize: 25,
+      }),
+    ).rejects.toThrow("Package Inspector scan pagination cursor did not advance");
+    expect(paginate).toHaveBeenCalledTimes(1);
+  });
+
+  it("previews nightly plugin inspector batches without leasing or advancing the cursor", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [
+        {
+          _id: "packageReleases:old",
+          packageId: "packages:modern",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+        },
+        {
+          _id: "packageReleases:current",
+          packageId: "packages:modern",
+          version: "2.0.0",
+          artifactKind: "npm-pack",
+        },
+      ],
+      isDone: false,
+      continueCursor: "cursor-after-preview",
+    }));
+    const insert = vi.fn();
+    const patch = vi.fn();
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:modern") {
+            return {
+              _id: "packages:modern",
+              name: "modern-plugin",
+              family: "code-plugin",
+              channel: "community",
+              ownerUserId: "users:owner",
+              ownerPublisherId: "publishers:owner",
+              latestReleaseId: "packageReleases:current",
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({
+                  paginate,
+                })),
+              })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert,
+        patch,
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      previewPackageInspectorScanBatchInternalHandler(ctx as never, {
+        cursor: "cursor-before-preview",
+        batchSize: 1,
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      leased: false,
+      nextCursor: "cursor-after-preview",
+      items: [
+        {
+          releaseId: "packageReleases:current",
+          packageName: "modern-plugin",
+          ownerUserId: "users:owner",
+          ownerPublisherId: "publishers:owner",
+        },
+      ],
+    });
+    expect(paginate).toHaveBeenCalledWith({ cursor: "cursor-before-preview", numItems: 1 });
+    expect(insert).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("does not claim private or public-blocked releases for unauthenticated nightly scans", async () => {
+    const paginate = vi.fn(async () => ({
+      page: [
+        {
+          _id: "packageReleases:public",
+          packageId: "packages:public",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+        },
+        {
+          _id: "packageReleases:private",
+          packageId: "packages:private",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+        },
+        {
+          _id: "packageReleases:blocked",
+          packageId: "packages:blocked",
+          version: "1.0.0",
+          artifactKind: "legacy-zip",
+          manualModeration: { state: "revoked" },
+        },
+      ],
+      isDone: true,
+      continueCursor: null,
+    }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "packages:public") {
+            return {
+              _id: "packages:public",
+              name: "public-plugin",
+              family: "code-plugin",
+              channel: "community",
+              scanStatus: "clean",
+              latestReleaseId: "packageReleases:public",
+            };
+          }
+          if (id === "packages:private") {
+            return {
+              _id: "packages:private",
+              name: "private-plugin",
+              family: "code-plugin",
+              channel: "private",
+              scanStatus: "clean",
+              latestReleaseId: "packageReleases:private",
+            };
+          }
+          if (id === "packages:blocked") {
+            return {
+              _id: "packages:blocked",
+              name: "blocked-plugin",
+              family: "code-plugin",
+              channel: "community",
+              scanStatus: "clean",
+              latestReleaseId: "packageReleases:blocked",
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packageInspectorScanCursors") {
+            return indexedUnique(() => null);
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({
+                  paginate,
+                })),
+              })),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        normalizeId: vi.fn(() => null),
+      },
+    };
+
+    await expect(
+      claimPackageInspectorScanBatchInternalHandler(ctx as never, {
+        batchSize: 3,
+        leaseMs: 60_000,
+        runId: "run-42",
+      }),
+    ).resolves.toMatchObject({
+      ok: true,
+      leased: false,
+      items: [{ packageName: "public-plugin" }],
+    });
+  });
+
+  it("does not list plugin inspector warnings for signed-out viewers", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const ctx = {
+      db: {
+        get: vi.fn(),
+        query: vi.fn(),
+      },
+    };
+
+    await expect(
+      listPackageInspectorWarningsForManagerHandler(ctx as never, {
+        name: "demo-plugin",
+      }),
+    ).resolves.toEqual([]);
+    expect(ctx.db.query).not.toHaveBeenCalled();
+  });
+
+  it("lists manager plugin inspector findings only for the latest release", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const warningIndexEq = vi.fn(() => ({}));
+    const warningWithIndex = vi.fn(
+      (_indexName: string, build: (q: { eq: typeof warningIndexEq }) => unknown) => {
+        build({ eq: warningIndexEq });
+        return orderedTake(() => [
+          {
+            _id: "packageInspectorWarnings:latest",
+            packageName: "demo-plugin",
+            version: "2.0.0",
+            findingKind: "warning",
+            code: "latest-warning",
+            message: "latest release warning",
+            createdAt: 2,
+            authorRemediation: {
+              summary: "Update the plugin API usage.",
+            },
+          },
+        ]);
+      },
+    );
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "users:owner") return { _id: "users:owner", role: "user" };
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() => ({
+              _id: "packages:demo",
+              name: "demo-plugin",
+              normalizedName: "demo-plugin",
+              family: "code-plugin",
+              ownerUserId: "users:owner",
+              latestReleaseId: "packageReleases:demo-2",
+            }));
+          }
+          if (table === "packageInspectorWarnings") {
+            return { withIndex: warningWithIndex };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    };
+
+    await expect(
+      listPackageInspectorWarningsForManagerHandler(ctx as never, {
+        name: "demo-plugin",
+      }),
+    ).resolves.toMatchObject([{ code: "latest-warning", version: "2.0.0" }]);
+    expect(warningWithIndex).toHaveBeenCalledWith("by_release_created", expect.any(Function));
+    expect(warningIndexEq).toHaveBeenCalledWith("releaseId", "packageReleases:demo-2");
+    expect(warningIndexEq).not.toHaveBeenCalledWith("packageId", "packages:demo");
   });
 
   it("infers owner handle from scoped package names for user package publishes", async () => {
@@ -5747,19 +16306,9 @@ describe("packages public queries", () => {
       return { ok: true, packageId: "packages:discord", releaseId: "releases:discord-1" };
     });
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:steipete",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:steipete",
-          role: "admin",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce(null),
+      runQuery: makePublishActorQuery({ _id: "users:steipete" }, "admin").mockResolvedValueOnce(
+        null,
+      ),
       runMutation,
       scheduler: {
         runAfter: vi.fn(),
@@ -5782,7 +16331,7 @@ describe("packages public queries", () => {
           files: [],
         },
       }),
-    ).rejects.toThrow("openclaw.plugin.json is required");
+    ).rejects.toThrow("requires a supported bundle manifest");
 
     expect(runMutation).toHaveBeenCalledWith(
       expect.anything(),
@@ -5802,19 +16351,9 @@ describe("packages public queries", () => {
       return { ok: true, packageId: "packages:opik", releaseId: "releases:opik-1" };
     });
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:vincent",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:vincent",
-          role: "admin",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce(null),
+      runQuery: makePublishActorQuery({ _id: "users:vincent" }, "admin").mockResolvedValueOnce(
+        null,
+      ),
       runMutation,
       scheduler: {
         runAfter: vi.fn(),
@@ -5838,7 +16377,7 @@ describe("packages public queries", () => {
           files: [],
         },
       }),
-    ).rejects.toThrow("openclaw.plugin.json is required");
+    ).rejects.toThrow("requires a supported bundle manifest");
 
     expect(runMutation).toHaveBeenCalledWith(
       expect.anything(),
@@ -5855,21 +16394,9 @@ describe("packages public queries", () => {
       throw new Error('Publisher "@opik" not found');
     });
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:vincent",
-          handle: "vincentkoc",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:vincent",
-          handle: "vincentkoc",
-          role: "user",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        }),
+      runQuery: makePublishActorQuery({ _id: "users:vincent", handle: "vincentkoc" }, "user"),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -5925,6 +16452,7 @@ describe("packages public queries", () => {
           linkedUserId: "users:vincent",
         }),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -5985,6 +16513,7 @@ describe("packages public queries", () => {
           githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
         }),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -6014,26 +16543,14 @@ describe("packages public queries", () => {
     );
   });
 
-  it("does not suggest publisher creation for package scopes that are invalid ClawHub handles", async () => {
+  it("suggests publisher creation for missing npm-compatible package scopes", async () => {
     const runMutation = vi.fn(async () => {
-      throw new Error('Publisher "@foo.bar" not found');
+      throw new Error('Publisher "@example.tools" not found');
     });
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:vincent",
-          handle: "vincentkoc",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:vincent",
-          handle: "vincentkoc",
-          role: "user",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        }),
+      runQuery: makePublishActorQuery({ _id: "users:vincent", handle: "vincentkoc" }, "user"),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -6046,7 +16563,7 @@ describe("packages public queries", () => {
       publishPackageForUserInternalHandler(ctx as never, {
         actorUserId: "users:vincent",
         payload: {
-          name: "@foo.bar/demo-plugin",
+          name: "@example.tools/demo-plugin",
           displayName: "Demo",
           family: "bundle-plugin",
           version: "1.0.0",
@@ -6055,27 +16572,52 @@ describe("packages public queries", () => {
           files: [],
         },
       }),
+    ).rejects.toThrow('Create it with "clawhub publisher create example.tools".');
+  });
+
+  it("explains scoped package publish access failures from package.json", async () => {
+    const runMutation = vi.fn(async () => {
+      throw new Error('Forbidden: you do not have publish access to publisher "@openclaw"');
+    });
+    const ctx = {
+      runQuery: makePublishActorQuery({ _id: "users:steipete", handle: "steipete" }, "user"),
+      runMutation,
+      runAction: makePublishRunActionMock(),
+      scheduler: {
+        runAfter: vi.fn(),
+      },
+      storage: {
+        get: vi.fn(),
+      },
+    };
+
+    await expect(
+      publishPackageForUserInternalHandler(ctx as never, {
+        actorUserId: "users:steipete",
+        payload: {
+          name: "@openclaw/discord",
+          displayName: "Discord",
+          family: "bundle-plugin",
+          version: "2026.5.3-beta.2",
+          changelog: "beta",
+          bundle: { hostTargets: ["desktop"] },
+          files: [],
+        },
+      }),
     ).rejects.toThrow(
-      'ClawHub publisher handles may only use lowercase letters, numbers, and hyphens. Rename package.json to a ClawHub-compatible scope, such as "@foo-bar/demo-plugin", then publish again.',
+      [
+        'Cannot publish @openclaw/discord: package.json name is scoped to "@openclaw", but your account does not have publish rights to the "@openclaw" ClawHub organization.',
+        "Create the matching ClawHub organization if it does not exist, get publish rights to that organization, or rename package.json name to use an organization scope you control.",
+      ].join("\n\n"),
     );
   });
 
   it("rejects scoped package publishes when --owner conflicts with the package scope", async () => {
     const runMutation = vi.fn();
     const ctx = {
-      runQuery: vi
-        .fn()
-        .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({
-          _id: "users:steipete",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        })
-        .mockResolvedValueOnce({
-          _id: "users:steipete",
-          role: "user",
-          githubCreatedAt: Date.now() - 20 * 24 * 60 * 60 * 1000,
-        }),
+      runQuery: makePublishActorQuery({ _id: "users:steipete" }, "user"),
       runMutation,
+      runAction: makePublishRunActionMock(),
       scheduler: {
         runAfter: vi.fn(),
       },
@@ -6112,12 +16654,9 @@ describe("packages public queries", () => {
           return null;
         }),
         query: vi.fn((table: string) => {
+          if (table === "officialPublishers") return indexedUnique(() => null);
           if (table !== "packages") throw new Error(`Unexpected table ${table}`);
-          return {
-            withIndex: vi.fn(() => ({
-              unique: vi.fn().mockResolvedValue(makePackageDoc({ scanStatus: "pending" })),
-            })),
-          };
+          return indexedUnique(() => makePackageDoc({ scanStatus: "pending" }));
         }),
       },
     };
@@ -6139,17 +16678,14 @@ describe("packages public queries", () => {
             return null;
           }),
           query: vi.fn((table: string) => {
+            if (table === "officialPublishers") return indexedUnique(() => null);
             if (table !== "packages") throw new Error(`Unexpected table ${table}`);
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(
-                  makePackageDoc({
-                    ownerUserId: "users:owner",
-                    scanStatus: "pending",
-                  }),
-                ),
-              })),
-            };
+            return indexedUnique(() =>
+              makePackageDoc({
+                ownerUserId: "users:owner",
+                scanStatus: "pending",
+              }),
+            );
           }),
           replace: vi.fn(),
           delete: vi.fn(),
@@ -6193,33 +16729,44 @@ describe("packages public queries", () => {
               return {
                 withIndex: vi.fn((indexName: string) => {
                   if (indexName === "by_owner_publisher") {
-                    return {
-                      order: vi.fn(() => ({
-                        take: vi.fn().mockResolvedValue([
-                          makePackageDoc({
-                            ownerPublisherId: "publishers:owner",
-                            scanStatus: "pending",
-                          }),
-                        ]),
-                      })),
-                    };
+                    return orderedTake(() => [
+                      makePackageDoc({
+                        ownerPublisherId: "publishers:owner",
+                        scanStatus: "pending",
+                      }),
+                    ]);
                   }
                   if (indexName === "by_owner") {
-                    return {
-                      order: vi.fn(() => ({
-                        take: vi.fn().mockResolvedValue([]),
-                      })),
-                    };
+                    return orderedTake(() => []);
                   }
                   throw new Error(`Unexpected index ${indexName}`);
                 }),
               };
             }
             if (table === "publisherMembers") {
+              return indexedUnique(() => null);
+            }
+            if (table === "packageInspectorWarnings") {
               return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(null),
-                })),
+                withIndex: vi.fn(() =>
+                  orderedTake(() => [
+                    {
+                      _id: "packageInspectorWarnings:internal",
+                      code: "runtime-tool-capture",
+                      issueClass: "inspector-gap",
+                      message: "runtime tool schema needs registration capture",
+                    },
+                    {
+                      _id: "packageInspectorWarnings:author",
+                      code: "legacy-before-agent-start",
+                      issueClass: "deprecation-warning",
+                      message: "legacy before_agent_start hook is deprecated",
+                      authorRemediation: {
+                        summary: "Move prompt mutation work to before_prompt_build.",
+                      },
+                    },
+                  ]),
+                ),
               };
             }
             throw new Error(`Unexpected table ${table}`);
@@ -6234,10 +16781,8 @@ describe("packages public queries", () => {
         name: "demo-plugin",
         pendingReview: true,
         scanStatus: "pending",
-        latestRelease: expect.objectContaining({
-          vtStatus: "pending",
-          staticScanStatus: "clean",
-        }),
+        inspectorWarningCount: 1,
+        latestRelease: expect.objectContaining({}),
       }),
     ]);
   });
@@ -6277,42 +16822,31 @@ describe("packages public queries", () => {
               return {
                 withIndex: vi.fn((indexName: string) => {
                   if (indexName === "by_owner_publisher") {
-                    return {
-                      order: vi.fn(() => ({
-                        take: vi
-                          .fn()
-                          .mockResolvedValue([
-                            makePackageDoc({ ownerPublisherId: "publishers:owner" }),
-                          ]),
-                      })),
-                    };
+                    return orderedTake(() => [
+                      makePackageDoc({ ownerPublisherId: "publishers:owner" }),
+                    ]);
                   }
                   if (indexName === "by_owner") {
-                    return {
-                      order: vi.fn(() => ({
-                        take: vi.fn().mockResolvedValue([
-                          makePackageDoc({
-                            _id: "packages:legacy-direct",
-                            name: "legacy-direct-plugin",
-                            normalizedName: "legacy-direct-plugin",
-                            displayName: "Legacy Direct Plugin",
-                            ownerPublisherId: undefined,
-                            latestReleaseId: "packageReleases:legacy-1",
-                          }),
-                        ]),
-                      })),
-                    };
+                    return orderedTake(() => [
+                      makePackageDoc({
+                        _id: "packages:legacy-direct",
+                        name: "legacy-direct-plugin",
+                        normalizedName: "legacy-direct-plugin",
+                        displayName: "Legacy Direct Plugin",
+                        ownerPublisherId: undefined,
+                        latestReleaseId: "packageReleases:legacy-1",
+                      }),
+                    ]);
                   }
                   throw new Error(`Unexpected index ${indexName}`);
                 }),
               };
             }
             if (table === "publisherMembers") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(null),
-                })),
-              };
+              return indexedUnique(() => null);
+            }
+            if (table === "packageInspectorWarnings") {
+              return makeEmptyPackageInspectorWarningsQuery();
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -6366,32 +16900,31 @@ describe("packages public queries", () => {
               return {
                 withIndex: vi.fn((indexName: string) => {
                   if (indexName !== "by_owner") throw new Error(`Unexpected index ${indexName}`);
-                  return {
-                    order: vi.fn(() => ({
-                      take: vi.fn().mockResolvedValue([
-                        makePackageDoc({
-                          _id: "packages:other-personal",
-                          name: "other-personal-plugin",
-                          ownerPublisherId: "publishers:other-personal",
-                        }),
-                        makePackageDoc({
-                          _id: "packages:org",
-                          name: "org-plugin",
-                          ownerPublisherId: "publishers:org",
-                        }),
-                        makePackageDoc({
-                          _id: "packages:legacy-direct",
-                          name: "legacy-direct-plugin",
-                          normalizedName: "legacy-direct-plugin",
-                          displayName: "Legacy Direct Plugin",
-                          ownerPublisherId: undefined,
-                          latestReleaseId: "packageReleases:legacy-1",
-                        }),
-                      ]),
-                    })),
-                  };
+                  return orderedTake(() => [
+                    makePackageDoc({
+                      _id: "packages:other-personal",
+                      name: "other-personal-plugin",
+                      ownerPublisherId: "publishers:other-personal",
+                    }),
+                    makePackageDoc({
+                      _id: "packages:org",
+                      name: "org-plugin",
+                      ownerPublisherId: "publishers:org",
+                    }),
+                    makePackageDoc({
+                      _id: "packages:legacy-direct",
+                      name: "legacy-direct-plugin",
+                      normalizedName: "legacy-direct-plugin",
+                      displayName: "Legacy Direct Plugin",
+                      ownerPublisherId: undefined,
+                      latestReleaseId: "packageReleases:legacy-1",
+                    }),
+                  ]);
                 }),
               };
+            }
+            if (table === "packageInspectorWarnings") {
+              return makeEmptyPackageInspectorWarningsQuery();
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -6423,11 +16956,7 @@ describe("packages public queries", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "publisherMembers") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(null),
-                })),
-              };
+              return indexedUnique(() => null);
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -6457,28 +16986,21 @@ describe("packages public queries", () => {
           query: vi.fn((table: string) => {
             if (table === "packages") {
               return {
-                withIndex: vi.fn(() => ({
-                  order: vi.fn(() => ({
-                    take: vi
-                      .fn()
-                      .mockResolvedValue([
-                        makePackageDoc({ ownerPublisherId: "publishers:owner" }),
-                      ]),
-                  })),
-                })),
+                withIndex: vi.fn(() =>
+                  orderedTake(() => [makePackageDoc({ ownerPublisherId: "publishers:owner" })]),
+                ),
               };
             }
             if (table === "publisherMembers") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "publisherMembers:stale",
-                    publisherId: "publishers:owner",
-                    userId: "users:stranger",
-                    role: "owner",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "publisherMembers:stale",
+                publisherId: "publishers:owner",
+                userId: "users:stranger",
+                role: "owner",
+              }));
+            }
+            if (table === "packageInspectorWarnings") {
+              return makeEmptyPackageInspectorWarningsQuery();
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -6512,26 +17034,21 @@ describe("packages public queries", () => {
           query: vi.fn((table: string) => {
             if (table === "packages") {
               return {
-                withIndex: vi.fn(() => ({
-                  order: vi.fn(() => ({
-                    take: vi
-                      .fn()
-                      .mockResolvedValue([makePackageDoc({ ownerPublisherId: "publishers:org" })]),
-                  })),
-                })),
+                withIndex: vi.fn(() =>
+                  orderedTake(() => [makePackageDoc({ ownerPublisherId: "publishers:org" })]),
+                ),
               };
             }
             if (table === "publisherMembers") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "publisherMembers:member",
-                    publisherId: "publishers:org",
-                    userId: "users:member",
-                    role: "publisher",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "publisherMembers:member",
+                publisherId: "publishers:org",
+                userId: "users:member",
+                role: "publisher",
+              }));
+            }
+            if (table === "packageInspectorWarnings") {
+              return makeEmptyPackageInspectorWarningsQuery();
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -6559,18 +17076,10 @@ describe("packages public queries", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "packages") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(makePackageDoc()),
-                })),
-              };
+              return indexedUnique(() => makePackageDoc());
             }
             if (table === "packageReleases") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(makeReleaseDoc({ version: "1.2.3" })),
-                })),
-              };
+              return indexedUnique(() => makeReleaseDoc({ version: "1.2.3" }));
             }
             if (table === "packageReports") {
               return {
@@ -6644,24 +17153,16 @@ describe("packages public queries", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "packages") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(makePackageDoc({ reportCount: 2 })),
-                })),
-              };
+              return indexedUnique(() => makePackageDoc({ reportCount: 2 }));
             }
             if (table === "packageReports") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageReports:existing",
-                    packageId: "packages:demo",
-                    releaseId: "packageReleases:demo-1",
-                    userId: "users:reporter",
-                    status: "open",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "packageReports:existing",
+                packageId: "packages:demo",
+                releaseId: "packageReleases:demo-1",
+                userId: "users:reporter",
+                status: "open",
+              }));
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -6770,29 +17271,7 @@ describe("packages public queries", () => {
           }),
           patch,
           insert,
-          query: vi.fn((table: string) => {
-            if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                  }),
-                })),
-              };
-            }
-            if (
-              table === "packageCapabilitySearchDigest" ||
-              table === "packagePluginCategorySearchDigest"
-            ) {
-              return {
-                withIndex: vi.fn(() => ({
-                  collect: vi.fn().mockResolvedValue([]),
-                })),
-              };
-            }
-            throw new Error(`Unexpected table ${table}`);
-          }),
+          query: makeModerationDigestQueryMock(),
           replace: vi.fn(),
           delete: vi.fn(),
           normalizeId: vi.fn(),
@@ -6862,29 +17341,7 @@ describe("packages public queries", () => {
           }),
           patch,
           insert,
-          query: vi.fn((table: string) => {
-            if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                  }),
-                })),
-              };
-            }
-            if (
-              table === "packageCapabilitySearchDigest" ||
-              table === "packagePluginCategorySearchDigest"
-            ) {
-              return {
-                withIndex: vi.fn(() => ({
-                  collect: vi.fn().mockResolvedValue([]),
-                })),
-              };
-            }
-            throw new Error(`Unexpected table ${table}`);
-          }),
+          query: makeModerationDigestQueryMock(),
           replace: vi.fn(),
           delete: vi.fn(),
           normalizeId: vi.fn(),
@@ -6949,18 +17406,14 @@ describe("packages public queries", () => {
           }),
           query: vi.fn((table: string) => {
             if (table !== "packages") throw new Error(`Unexpected table ${table}`);
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(
-                  makePackageDoc({
-                    name: "@scope/demo",
-                    ownerUserId: "users:owner",
-                    reportCount: 2,
-                    lastReportedAt: 456,
-                  }),
-                ),
-              })),
-            };
+            return indexedUnique(() =>
+              makePackageDoc({
+                name: "@scope/demo",
+                ownerUserId: "users:owner",
+                reportCount: 2,
+                lastReportedAt: 456,
+              }),
+            );
           }),
         },
       } as never,
@@ -6993,25 +17446,17 @@ describe("packages public queries", () => {
             }),
             query: vi.fn((table: string) => {
               if (table === "packages") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue(
-                      makePackageDoc({
-                        name: "@scope/demo",
-                        ownerKind: "user",
-                        ownerUserId: "users:viewer",
-                        ownerPublisherId: "publishers:other-personal",
-                      }),
-                    ),
-                  })),
-                };
+                return indexedUnique(() =>
+                  makePackageDoc({
+                    name: "@scope/demo",
+                    ownerKind: "user",
+                    ownerUserId: "users:viewer",
+                    ownerPublisherId: "publishers:other-personal",
+                  }),
+                );
               }
               if (table === "publisherMembers") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue(null),
-                  })),
-                };
+                return indexedUnique(() => null);
               }
               throw new Error(`Unexpected table ${table}`);
             }),
@@ -7036,33 +17481,25 @@ describe("packages public queries", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "packages") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(
-                    makePackageDoc({
-                      name: "@scope/demo",
-                      ownerUserId: "users:owner",
-                    }),
-                  ),
-                })),
-              };
+              return indexedUnique(() =>
+                makePackageDoc({
+                  name: "@scope/demo",
+                  ownerUserId: "users:owner",
+                }),
+              );
             }
             if (table === "packageReleases") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(
-                    makeReleaseDoc({
-                      version: "1.2.3",
-                      manualModeration: {
-                        state: "quarantined",
-                        reason: "manual review",
-                        reviewerUserId: "users:moderator",
-                        updatedAt: 2,
-                      },
-                    }),
-                  ),
-                })),
-              };
+              return indexedUnique(() =>
+                makeReleaseDoc({
+                  version: "1.2.3",
+                  manualModeration: {
+                    state: "quarantined",
+                    reason: "manual review",
+                    reviewerUserId: "users:moderator",
+                    updatedAt: 2,
+                  },
+                }),
+              );
             }
             if (table === "packageAppeals") {
               return {
@@ -7135,29 +17572,21 @@ describe("packages public queries", () => {
             }),
             query: vi.fn((table: string) => {
               if (table === "packages") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue(
-                      makePackageDoc({
-                        name: "@scope/demo",
-                        ownerUserId: "users:owner",
-                        ownerPublisherId: "publishers:owner",
-                      }),
-                    ),
-                  })),
-                };
+                return indexedUnique(() =>
+                  makePackageDoc({
+                    name: "@scope/demo",
+                    ownerUserId: "users:owner",
+                    ownerPublisherId: "publishers:owner",
+                  }),
+                );
               }
               if (table === "publisherMembers") {
-                return {
-                  withIndex: vi.fn(() => ({
-                    unique: vi.fn().mockResolvedValue({
-                      _id: "publisherMembers:stale",
-                      publisherId: "publishers:owner",
-                      userId: "users:stale-member",
-                      role: "admin",
-                    }),
-                  })),
-                };
+                return indexedUnique(() => ({
+                  _id: "publisherMembers:stale",
+                  publisherId: "publishers:owner",
+                  userId: "users:stale-member",
+                  role: "admin",
+                }));
               }
               throw new Error(`Unexpected table ${table}`);
             }),
@@ -7200,29 +17629,21 @@ describe("packages public queries", () => {
           }),
           query: vi.fn((table: string) => {
             if (table === "packages") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(
-                    makePackageDoc({
-                      name: "@scope/demo",
-                      ownerUserId: "users:owner",
-                      ownerPublisherId: "publishers:owner",
-                    }),
-                  ),
-                })),
-              };
+              return indexedUnique(() =>
+                makePackageDoc({
+                  name: "@scope/demo",
+                  ownerUserId: "users:owner",
+                  ownerPublisherId: "publishers:owner",
+                }),
+              );
             }
             if (table === "publisherMembers") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "publisherMembers:stale",
-                    publisherId: "publishers:owner",
-                    userId: "users:stale-member",
-                    role: "admin",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "publisherMembers:stale",
+                publisherId: "publishers:owner",
+                userId: "users:stale-member",
+                role: "admin",
+              }));
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -7232,6 +17653,275 @@ describe("packages public queries", () => {
     );
 
     expect(result).toBeNull();
+  });
+
+  it("paginates owner-withdrawn releases with explicit restore markers", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const indexNames: string[] = [];
+    const filters = new Map<string, unknown>();
+    const paginate = vi.fn().mockResolvedValue({
+      page: [
+        {
+          _id: "packageReleases:withdrawn",
+          packageId: "packages:demo",
+          version: "0.8.0",
+          changelog: "Withdrawn release",
+          distTags: [],
+          files: [],
+          integritySha256: "sha256:withdrawn",
+          compatibility: null,
+          verification: null,
+          createdBy: "users:owner",
+          publishActor: { kind: "user", userId: "users:owner" },
+          createdAt: 1,
+          softDeletedAt: 123,
+          ownerDeletedAt: 123,
+          ownerDeletedBy: "users:owner",
+        },
+      ],
+      isDone: true,
+      continueCursor: "",
+    });
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => (id === "users:owner" ? { _id: id, role: "user" } : null)),
+        query: vi.fn((table: string) => {
+          if (table === "packages") {
+            return indexedUnique(() => makePackageDoc());
+          }
+          if (table === "packageReleases") {
+            return {
+              withIndex: vi.fn(
+                (
+                  index: string,
+                  buildQuery?: (q: { eq: (field: string, value: unknown) => unknown }) => unknown,
+                ) => {
+                  indexNames.push(index);
+                  const query = {
+                    eq(field: string, value: unknown) {
+                      filters.set(field, value);
+                      return query;
+                    },
+                  };
+                  buildQuery?.(query);
+                  return { order: vi.fn(() => ({ paginate })) };
+                },
+              ),
+            };
+          }
+          throw new Error(`Unexpected table ${table}`);
+        }),
+      },
+    } as never;
+
+    const result = await listVersionsForManagerHandler(ctx, {
+      name: "demo-plugin",
+      paginationOpts: { cursor: null, numItems: 20 },
+    });
+
+    expect(result.page).toEqual([
+      expect.objectContaining({
+        version: "0.8.0",
+        softDeletedAt: 123,
+        ownerDeletedAt: 123,
+      }),
+    ]);
+    expect(indexNames).toEqual(["by_package_owner_deleted_created"]);
+    expect(filters).toEqual(
+      new Map<string, unknown>([
+        ["packageId", "packages:demo"],
+        ["ownerDeletedBy", "users:owner"],
+      ]),
+    );
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 20 });
+  });
+
+  it("allows direct package owners to delete versions", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+
+    const result = await canDeleteVersionsHandler(
+      makeCanDeleteVersionsCtx({
+        viewerId: "users:owner",
+        ownerUserId: "users:owner",
+      }) as never,
+      { name: "demo-plugin" },
+    );
+
+    expect(result).toBe(true);
+  });
+
+  it("does not let package owners delete versions when the package is blocked from public use", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+
+    const result = await canDeleteVersionsHandler(
+      makeCanDeleteVersionsCtx({
+        viewerId: "users:owner",
+        ownerUserId: "users:owner",
+        packageOverrides: { scanStatus: "malicious" },
+      }) as never,
+      { name: "demo-plugin" },
+    );
+
+    expect(result).toBe(false);
+  });
+
+  it.each(["owner", "admin"] as const)(
+    "allows org %s members to delete versions",
+    async (membershipRole) => {
+      vi.mocked(getAuthUserId).mockResolvedValue("users:org-manager" as never);
+
+      const result = await canDeleteVersionsHandler(
+        makeCanDeleteVersionsCtx({
+          viewerId: "users:org-manager",
+          ownerUserId: "users:creator",
+          ownerPublisherId: "publishers:demo-org",
+          membershipRole,
+        }) as never,
+        { name: "demo-plugin" },
+      );
+
+      expect(result).toBe(true);
+    },
+  );
+
+  it.each([
+    { label: "ordinary org publisher", membershipRole: "publisher" as const },
+    { label: "non-member", membershipRole: undefined },
+  ])("does not let $label delete versions", async ({ membershipRole }) => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:org-viewer" as never);
+
+    const result = await canDeleteVersionsHandler(
+      makeCanDeleteVersionsCtx({
+        viewerId: "users:org-viewer",
+        ownerUserId: "users:creator",
+        ownerPublisherId: "publishers:demo-org",
+        membershipRole,
+      }) as never,
+      { name: "demo-plugin" },
+    );
+
+    expect(result).toBe(false);
+  });
+
+  it.each(["admin", "moderator"] as const)(
+    "does not let platform %s staff delete versions without ownership",
+    async (viewerRole) => {
+      vi.mocked(getAuthUserId).mockResolvedValue("users:staff" as never);
+
+      const result = await canDeleteVersionsHandler(
+        makeCanDeleteVersionsCtx({
+          viewerId: "users:staff",
+          viewerRole,
+          ownerUserId: "users:owner",
+        }) as never,
+        { name: "demo-plugin" },
+      );
+
+      expect(result).toBe(false);
+    },
+  );
+
+  it("bounds normalized unique candidate lookups when checking version delete capability", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const packageLookupNames: string[] = [];
+
+    const result = await canDeleteVersionsHandler(
+      makeCanDeleteVersionsCtx({
+        viewerId: "users:owner",
+        ownerUserId: "users:owner",
+        packageLookupNames,
+        packageMatchName: null,
+      }) as never,
+      {
+        name: " primary-plugin ",
+        candidateNames: [
+          "PRIMARY-PLUGIN",
+          "candidate-one",
+          "candidate-two",
+          "candidate-three",
+          "candidate-four",
+          "candidate-five",
+          "candidate-one",
+        ],
+      },
+    );
+
+    expect(result).toBe(false);
+    expect(packageLookupNames).toEqual([
+      "primary-plugin",
+      "candidate-one",
+      "candidate-two",
+      "candidate-three",
+    ]);
+  });
+
+  it("returns slim package metadata and generated category suggestions for manage context", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+
+    const pkg = makePackageDoc({
+      name: "large-plugin",
+      displayName: "Large Plugin",
+      sourceRepo: "owner/large-plugin",
+      latestVersionSummary: {
+        version: "1.2.3",
+        changelog: "x".repeat(10_000),
+        artifact: { kind: "legacy-zip", sha256: "abc", format: "zip" },
+      },
+      tags: {
+        latest: "packageReleases:demo-1",
+        beta: "packageReleases:demo-beta",
+      },
+    });
+    const release = makeReleaseDoc({
+      version: "1.2.3",
+      files: [
+        {
+          path: "README.md",
+          size: 10_000,
+          sha256: "abc",
+          contentType: "text/plain; charset=utf-8",
+        },
+      ],
+      llmAnalysis: {
+        status: "clean",
+        checkedAt: 2,
+        findings: "x".repeat(10_000),
+      },
+    });
+
+    const result = await getManageContextHandler(
+      {
+        db: {
+          get: vi.fn(async (id: string) => {
+            if (id === "users:owner") return { _id: id, role: "user" };
+            if (id === "packageReleases:demo-1") return release;
+            return null;
+          }),
+          query: vi.fn((table: string) => {
+            if (table === "packages") {
+              return indexedUnique(() => pkg);
+            }
+            throw new Error(`Unexpected table ${table}`);
+          }),
+        },
+      } as never,
+      { name: "large-plugin" },
+    );
+
+    expect(result).toEqual({
+      package: {
+        _id: "packages:demo",
+        name: "large-plugin",
+        displayName: "Large Plugin",
+        categories: undefined,
+        topics: undefined,
+      },
+      latestRelease: {
+        _id: "packageReleases:demo-1",
+        version: "1.2.3",
+      },
+      suggestedCategories: ["other"],
+    });
   });
 
   it("lists package appeals for moderators", async () => {
@@ -7316,29 +18006,7 @@ describe("packages public queries", () => {
           }),
           patch,
           insert,
-          query: vi.fn((table: string) => {
-            if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                  }),
-                })),
-              };
-            }
-            if (
-              table === "packageCapabilitySearchDigest" ||
-              table === "packagePluginCategorySearchDigest"
-            ) {
-              return {
-                withIndex: vi.fn(() => ({
-                  collect: vi.fn().mockResolvedValue([]),
-                })),
-              };
-            }
-            throw new Error(`Unexpected table ${table}`);
-          }),
+          query: makeModerationDigestQueryMock(),
           replace: vi.fn(),
           delete: vi.fn(),
           normalizeId: vi.fn(),
@@ -7413,29 +18081,7 @@ describe("packages public queries", () => {
           }),
           patch,
           insert,
-          query: vi.fn((table: string) => {
-            if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                  }),
-                })),
-              };
-            }
-            if (
-              table === "packageCapabilitySearchDigest" ||
-              table === "packagePluginCategorySearchDigest"
-            ) {
-              return {
-                withIndex: vi.fn(() => ({
-                  collect: vi.fn().mockResolvedValue([]),
-                })),
-              };
-            }
-            throw new Error(`Unexpected table ${table}`);
-          }),
+          query: makeModerationDigestQueryMock(),
           replace: vi.fn(),
           delete: vi.fn(),
           normalizeId: vi.fn(),
@@ -7504,16 +18150,10 @@ describe("packages public queries", () => {
           normalizeId: vi.fn(),
           query: vi.fn((table: string) => {
             if (table === "packages") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue(makePackageDoc({ _id: "packages:demo" })),
-                })),
-              };
+              return indexedUnique(() => makePackageDoc({ _id: "packages:demo" }));
             }
             if (table === "officialPluginMigrations") {
-              return {
-                withIndex: vi.fn(() => ({ unique: vi.fn().mockResolvedValue(null) })),
-              };
+              return indexedUnique(() => null);
             }
             throw new Error(`Unexpected table ${table}`);
           }),
@@ -7625,20 +18265,18 @@ describe("package scan backfill", () => {
           query: vi.fn((table: string) => {
             if (table === "packageReports") {
               return {
-                withIndex: vi.fn(() => ({
-                  order: vi.fn(() => ({
-                    take: vi.fn().mockResolvedValue([
-                      {
-                        _id: "packageReports:1",
-                        packageId: "packages:demo",
-                        releaseId: "packageReleases:latest",
-                        userId: "users:reporter",
-                        status: "open",
-                        createdAt: 500,
-                      },
-                    ]),
-                  })),
-                })),
+                withIndex: vi.fn(() =>
+                  orderedTake(() => [
+                    {
+                      _id: "packageReports:1",
+                      packageId: "packages:demo",
+                      releaseId: "packageReleases:latest",
+                      userId: "users:reporter",
+                      status: "open",
+                      createdAt: 500,
+                    },
+                  ]),
+                ),
               };
             }
             if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
@@ -7741,20 +18379,18 @@ describe("package scan backfill", () => {
           query: vi.fn((table: string) => {
             if (table === "packageReports") {
               return {
-                withIndex: vi.fn(() => ({
-                  order: vi.fn(() => ({
-                    take: vi.fn().mockResolvedValue([
-                      {
-                        _id: "packageReports:1",
-                        packageId: "packages:demo",
-                        releaseId: "packageReleases:latest",
-                        userId: "users:reporter",
-                        status: "open",
-                        createdAt: 500,
-                      },
-                    ]),
-                  })),
-                })),
+                withIndex: vi.fn(() =>
+                  orderedTake(() => [
+                    {
+                      _id: "packageReports:1",
+                      packageId: "packages:demo",
+                      releaseId: "packageReleases:latest",
+                      userId: "users:reporter",
+                      status: "open",
+                      createdAt: 500,
+                    },
+                  ]),
+                ),
               };
             }
             if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
@@ -7867,202 +18503,7 @@ describe("package scan backfill", () => {
     ]);
   });
 
-  it("dry-runs package artifact kind backfill without patching releases", async () => {
-    const patch = vi.fn();
-    const result = await backfillPackageArtifactKindsInternalHandler(
-      {
-        db: {
-          get: vi.fn(async (id: string) =>
-            id === "users:admin" ? { _id: id, role: "admin" } : null,
-          ),
-          insert: vi.fn(),
-          patch,
-          replace: vi.fn(),
-          delete: vi.fn(),
-          normalizeId: vi.fn(),
-          query: vi.fn((table: string) => {
-            if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
-            return {
-              withIndex: vi.fn(() => ({
-                order: vi.fn(() => ({
-                  paginate: vi.fn().mockResolvedValue({
-                    page: [
-                      {
-                        _id: "packageReleases:legacy",
-                        packageId: "packages:demo",
-                        version: "1.0.0",
-                        integritySha256: "legacy-sha",
-                        artifactKind: undefined,
-                      },
-                      {
-                        _id: "packageReleases:current",
-                        packageId: "packages:demo",
-                        version: "2.0.0",
-                        integritySha256: "current-sha",
-                        artifactKind: "legacy-zip",
-                      },
-                    ],
-                    continueCursor: "cursor-1",
-                    isDone: false,
-                  }),
-                })),
-              })),
-            };
-          }),
-        },
-      } as never,
-      { actorUserId: "users:admin", batchSize: 25, dryRun: true },
-    );
-
-    expect(result).toEqual({
-      ok: true,
-      scanned: 2,
-      updated: 1,
-      nextCursor: "cursor-1",
-      done: false,
-      dryRun: true,
-    });
-    expect(patch).not.toHaveBeenCalled();
-  });
-
-  it("labels legacy package releases and refreshes latest artifact summary", async () => {
-    const patch = vi.fn();
-    const result = await backfillPackageArtifactKindsInternalHandler(
-      {
-        db: {
-          get: vi.fn(async (id: string) => {
-            if (id === "users:admin") return { _id: id, role: "admin" };
-            if (id === "packages:demo") {
-              return {
-                ...makePackageDoc(),
-                _id: "packages:demo",
-                latestReleaseId: "packageReleases:legacy",
-                latestVersionSummary: { version: "1.0.0", changelog: "init" },
-              };
-            }
-            return null;
-          }),
-          insert: vi.fn(),
-          patch,
-          replace: vi.fn(),
-          delete: vi.fn(),
-          normalizeId: vi.fn(),
-          query: vi.fn((table: string) => {
-            if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
-            return {
-              withIndex: vi.fn(() => ({
-                order: vi.fn(() => ({
-                  paginate: vi.fn().mockResolvedValue({
-                    page: [
-                      {
-                        _id: "packageReleases:legacy",
-                        packageId: "packages:demo",
-                        version: "1.0.0",
-                        integritySha256: "legacy-sha",
-                        artifactKind: undefined,
-                        capabilities: { capabilityTags: ["tools"], executesCode: true },
-                      },
-                    ],
-                    continueCursor: null,
-                    isDone: true,
-                  }),
-                })),
-              })),
-            };
-          }),
-        },
-      } as never,
-      { actorUserId: "users:admin", dryRun: false },
-    );
-
-    expect(result.updated).toBe(1);
-    const expectedTags = ["tools", "artifact:legacy-zip"];
-    expect(patch).toHaveBeenCalledWith("packageReleases:legacy", {
-      artifactKind: "legacy-zip",
-      capabilities: expect.objectContaining({ capabilityTags: expectedTags }),
-    });
-    expect(patch).toHaveBeenCalledWith(
-      "packages:demo",
-      expect.objectContaining({
-        capabilityTags: expectedTags,
-        capabilities: expect.objectContaining({ capabilityTags: expectedTags }),
-        latestVersionSummary: expect.objectContaining({
-          capabilities: expect.objectContaining({ capabilityTags: expectedTags }),
-          artifact: {
-            kind: "legacy-zip",
-            sha256: "legacy-sha",
-            format: "zip",
-          },
-        }),
-      }),
-    );
-  });
-
-  it("labels latest legacy packages for artifact search even without release capabilities", async () => {
-    const patch = vi.fn();
-    const result = await backfillPackageArtifactKindsInternalHandler(
-      {
-        db: {
-          get: vi.fn(async (id: string) => {
-            if (id === "users:admin") return { _id: id, role: "admin" };
-            if (id === "packages:demo") {
-              return {
-                ...makePackageDoc({ capabilityTags: ["tools"] }),
-                _id: "packages:demo",
-                latestReleaseId: "packageReleases:legacy",
-                latestVersionSummary: { version: "1.0.0", changelog: "init" },
-              };
-            }
-            return null;
-          }),
-          insert: vi.fn(),
-          patch,
-          replace: vi.fn(),
-          delete: vi.fn(),
-          normalizeId: vi.fn(),
-          query: vi.fn((table: string) => {
-            if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
-            return {
-              withIndex: vi.fn(() => ({
-                order: vi.fn(() => ({
-                  paginate: vi.fn().mockResolvedValue({
-                    page: [
-                      {
-                        _id: "packageReleases:legacy",
-                        packageId: "packages:demo",
-                        version: "1.0.0",
-                        integritySha256: "legacy-sha",
-                        artifactKind: undefined,
-                      },
-                    ],
-                    continueCursor: null,
-                    isDone: true,
-                  }),
-                })),
-              })),
-            };
-          }),
-        },
-      } as never,
-      { actorUserId: "users:admin", dryRun: false },
-    );
-
-    expect(result.updated).toBe(1);
-    expect(patch).toHaveBeenCalledWith("packageReleases:legacy", {
-      artifactKind: "legacy-zip",
-    });
-    expect(patch).toHaveBeenCalledWith(
-      "packages:demo",
-      expect.objectContaining({
-        capabilityTags: ["tools", "artifact:legacy-zip"],
-        latestVersionSummary: expect.objectContaining({
-          artifact: expect.objectContaining({ kind: "legacy-zip" }),
-        }),
-      }),
-    );
-  });
-
-  it("includes releases missing static scan in the backfill batch", async () => {
+  it("backfills plugin Endor reports without requiring a new ClawScan verdict", async () => {
     const result = await getPackageReleaseScanBackfillBatchInternalHandler(
       {
         db: {
@@ -8072,30 +18513,34 @@ describe("package scan backfill", () => {
               order: vi.fn(() => ({
                 take: vi.fn().mockResolvedValue([]),
               })),
-              withIndex: vi.fn(() => ({
-                order: vi.fn(() => ({
-                  take: vi.fn().mockResolvedValue([
-                    {
-                      _id: "packageReleases:missing-static",
-                      _creationTime: 10,
-                      packageId: "packages:demo",
-                      sha256hash: "hash",
-                      vtAnalysis: { status: "clean" },
-                      llmAnalysis: { status: "clean" },
-                      staticScan: undefined,
-                    },
-                    {
-                      _id: "packageReleases:fully-scanned",
-                      _creationTime: 11,
-                      packageId: "packages:demo",
-                      sha256hash: "hash",
-                      vtAnalysis: { status: "clean" },
-                      llmAnalysis: { status: "clean" },
-                      staticScan: { status: "clean" },
-                    },
-                  ]),
-                })),
-              })),
+              withIndex: vi.fn(() =>
+                orderedTake(() => [
+                  {
+                    // Missing retired VirusTotal/static results no longer trigger work.
+                    _id: "packageReleases:missing-retired-scanners",
+                    _creationTime: 10,
+                    packageId: "packages:demo",
+                    sha256hash: "hash",
+                    vtAnalysis: undefined,
+                    llmAnalysis: { status: "clean" },
+                    staticScan: undefined,
+                  },
+                  {
+                    _id: "packageReleases:missing-clawscan",
+                    _creationTime: 11,
+                    packageId: "packages:demo",
+                    sha256hash: "hash",
+                    llmAnalysis: undefined,
+                  },
+                  {
+                    _id: "packageReleases:errored-clawscan",
+                    _creationTime: 12,
+                    packageId: "packages:demo",
+                    sha256hash: "hash",
+                    llmAnalysis: { status: "error" },
+                  },
+                ]),
+              ),
             };
           }),
           get: vi.fn(async (id: string) => {
@@ -8104,21 +18549,113 @@ describe("package scan backfill", () => {
           }),
         },
       } as never,
-      { batchSize: 10 },
+      { batchSize: 10, prioritizeRecent: false },
     );
 
     expect(result.releases).toEqual([
-      {
-        releaseId: "packageReleases:missing-static",
-        packageId: "packages:demo",
-        needsVt: false,
-        needsLlm: false,
-        needsStatic: true,
-      },
+      { releaseId: "packageReleases:missing-retired-scanners", packageId: "packages:demo" },
+      { releaseId: "packageReleases:missing-clawscan", packageId: "packages:demo" },
+      { releaseId: "packageReleases:errored-clawscan", packageId: "packages:demo" },
     ]);
   });
 
-  it("prioritizes recent releases before draining older backlog", async () => {
+  it("does not repeatedly rescan a release solely because its artifact hash is missing", async () => {
+    const result = await getPackageReleaseScanBackfillBatchInternalHandler(
+      {
+        db: {
+          query: vi.fn((table: string) => {
+            if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
+            return {
+              order: vi.fn(() => ({
+                take: vi.fn().mockResolvedValue([]),
+              })),
+              withIndex: vi.fn(() =>
+                orderedTake(() => [
+                  {
+                    _id: "packageReleases:npm-missing-artifact-hash",
+                    _creationTime: 10,
+                    endorAnalysis: {
+                      status: "completed",
+                      checkedAt: 10,
+                      reachableFunctionCount: 0,
+                      findings: [],
+                    },
+                    packageId: "packages:demo",
+                    artifactKind: "npm-pack",
+                    sha256hash: "legacy-zip-hash",
+                    vtAnalysis: { status: "clean" },
+                    llmAnalysis: { status: "clean" },
+                    staticScan: { status: "clean" },
+                  },
+                ]),
+              ),
+            };
+          }),
+          get: vi.fn(async (id: string) => {
+            if (id === "packages:demo") return makePackageDoc();
+            return null;
+          }),
+        },
+      } as never,
+      { batchSize: 10, prioritizeRecent: false },
+    );
+
+    expect(result.releases).toEqual([]);
+  });
+
+  it("bounds the recent-release probe independently of the scan batch size", async () => {
+    const recentTake = vi.fn().mockResolvedValue([]);
+    const backlogTake = vi.fn().mockResolvedValue([]);
+
+    const result = await getPackageReleaseScanBackfillBatchInternalHandler(
+      {
+        db: {
+          query: vi.fn((table: string) => {
+            if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
+            return {
+              order: vi.fn(() => ({ take: recentTake })),
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({ take: backlogTake })),
+              })),
+            };
+          }),
+          get: vi.fn(),
+        },
+      } as never,
+      { batchSize: 100, prioritizeRecent: true },
+    );
+
+    expect(recentTake).toHaveBeenCalledWith(4);
+    expect(backlogTake).not.toHaveBeenCalled();
+    expect(result).toEqual({ releases: [], nextCursor: 0, done: false });
+  });
+
+  it("bounds the historical candidate page independently of the scan batch size", async () => {
+    const backlogTake = vi.fn().mockResolvedValue([]);
+
+    const result = await getPackageReleaseScanBackfillBatchInternalHandler(
+      {
+        db: {
+          query: vi.fn((table: string) => {
+            if (table !== "packageReleases") throw new Error(`Unexpected table ${table}`);
+            return {
+              order: vi.fn(),
+              withIndex: vi.fn(() => ({
+                order: vi.fn(() => ({ take: backlogTake })),
+              })),
+            };
+          }),
+          get: vi.fn(),
+        },
+      } as never,
+      { batchSize: 100, prioritizeRecent: false },
+    );
+
+    expect(backlogTake).toHaveBeenCalledWith(8);
+    expect(result).toEqual({ releases: [], nextCursor: 0, done: true });
+  });
+
+  it("runs the recent-release probe before draining older backlog", async () => {
     const result = await getPackageReleaseScanBackfillBatchInternalHandler(
       {
         db: {
@@ -8128,31 +18665,25 @@ describe("package scan backfill", () => {
               order: vi.fn(() => ({
                 take: vi.fn().mockResolvedValue([
                   {
-                    _id: "packageReleases:recent-vt",
+                    _id: "packageReleases:recent-unscanned",
                     _creationTime: 200,
                     packageId: "packages:demo",
                     sha256hash: "hash",
-                    vtAnalysis: undefined,
-                    llmAnalysis: { status: "clean" },
-                    staticScan: { status: "clean" },
+                    llmAnalysis: undefined,
                   },
                 ]),
               })),
-              withIndex: vi.fn(() => ({
-                order: vi.fn(() => ({
-                  take: vi.fn().mockResolvedValue([
-                    {
-                      _id: "packageReleases:old-static",
-                      _creationTime: 10,
-                      packageId: "packages:demo",
-                      sha256hash: "hash",
-                      vtAnalysis: { status: "clean" },
-                      llmAnalysis: { status: "clean" },
-                      staticScan: undefined,
-                    },
-                  ]),
-                })),
-              })),
+              withIndex: vi.fn(() =>
+                orderedTake(() => [
+                  {
+                    _id: "packageReleases:old-unscanned",
+                    _creationTime: 10,
+                    packageId: "packages:demo",
+                    sha256hash: "hash",
+                    llmAnalysis: undefined,
+                  },
+                ]),
+              ),
             };
           }),
           get: vi.fn(async (id: string) => {
@@ -8164,66 +18695,69 @@ describe("package scan backfill", () => {
       { batchSize: 2, prioritizeRecent: true },
     );
 
-    expect(result.releases).toEqual([
-      {
-        releaseId: "packageReleases:recent-vt",
-        packageId: "packages:demo",
-        needsVt: true,
-        needsLlm: false,
-        needsStatic: false,
-      },
-      {
-        releaseId: "packageReleases:old-static",
-        packageId: "packages:demo",
-        needsVt: false,
-        needsLlm: false,
-        needsStatic: true,
-      },
-    ]);
-  });
-
-  it("schedules static rescans for releases missing only static scan data", async () => {
-    const originalVtApiKey = process.env.VT_API_KEY;
-    process.env.VT_API_KEY = "vt-test-key";
-
-    try {
-      const runAfter = vi.fn().mockResolvedValue(undefined);
-      const result = await backfillPackageReleaseScansInternalHandler(
+    expect(result).toEqual({
+      releases: [
         {
-          runQuery: vi.fn().mockResolvedValue({
-            releases: [
-              {
-                releaseId: "packageReleases:static-only",
-                needsVt: false,
-                needsLlm: false,
-                needsStatic: true,
-              },
-            ],
-            nextCursor: 123,
-            done: true,
-          }),
-          scheduler: { runAfter },
-        } as never,
-        { batchSize: 10 },
-      );
-
-      expect(result).toEqual({ scheduled: 1, nextCursor: 123, done: true });
-      expect(runAfter).toHaveBeenCalledTimes(1);
-      expect(runAfter).toHaveBeenCalledWith(
-        0,
-        expect.anything(),
-        expect.objectContaining({ releaseId: "packageReleases:static-only" }),
-      );
-    } finally {
-      if (originalVtApiKey === undefined) {
-        delete process.env.VT_API_KEY;
-      } else {
-        process.env.VT_API_KEY = originalVtApiKey;
-      }
-    }
+          releaseId: "packageReleases:recent-unscanned",
+          packageId: "packages:demo",
+        },
+      ],
+      nextCursor: 0,
+      done: false,
+    });
   });
 
-  it("backfills legacy static-only package scan status into the package search digest", async () => {
+  it("starts the cursor backlog after the bounded recent probe", async () => {
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+
+    const result = await backfillPackageReleaseScansInternalHandler(
+      {
+        runQuery: vi.fn().mockResolvedValue({
+          releases: [],
+          nextCursor: 0,
+          done: false,
+        }),
+        scheduler: { runAfter },
+      } as never,
+      { batchSize: 100 },
+    );
+
+    expect(result).toEqual({ scheduled: 0, nextCursor: 0, done: false });
+    expect(runAfter).toHaveBeenCalledTimes(1);
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      cursor: 0,
+      batchSize: 100,
+      scheduled: 0,
+    });
+  });
+
+  it("queues a ClawScan backfill job for each batch release without other scanners", async () => {
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+    const runMutation = vi.fn().mockResolvedValue({ ok: true });
+    const result = await backfillPackageReleaseScansInternalHandler(
+      {
+        runQuery: vi.fn().mockResolvedValue({
+          releases: [{ releaseId: "packageReleases:unscanned", packageId: "packages:demo" }],
+          nextCursor: 123,
+          done: true,
+        }),
+        runMutation,
+        scheduler: { runAfter },
+      } as never,
+      { batchSize: 10 },
+    );
+
+    expect(result).toEqual({ scheduled: 1, nextCursor: 123, done: true });
+    expect(runMutation).toHaveBeenCalledTimes(1);
+    expect(runMutation).toHaveBeenCalledWith(expect.anything(), {
+      releaseId: "packageReleases:unscanned",
+      source: "backfill",
+    });
+    // No static scan or VirusTotal upload is scheduled.
+    expect(runAfter).not.toHaveBeenCalled();
+  });
+
+  it("backfills legacy static-only package scan status into package metadata", async () => {
     const verification = {
       tier: "source-linked",
       scope: "artifact-only",
@@ -8274,18 +18808,15 @@ describe("package scan backfill", () => {
               };
             }
             if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                    scanStatus: "malicious",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "packageSearchDigest:demo",
+                packageId: "packages:demo",
+                scanStatus: "malicious",
+              }));
             }
             if (
               table === "packageCapabilitySearchDigest" ||
+              table === "packageTopicSearchDigest" ||
               table === "packagePluginCategorySearchDigest"
             ) {
               return {
@@ -8324,10 +18855,6 @@ describe("package scan backfill", () => {
         }),
       }),
     );
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({ scanStatus: "clean" }),
-    );
   });
 
   it("repairs stale package search digests even when package scan status is already current", async () => {
@@ -8338,7 +18865,6 @@ describe("package scan backfill", () => {
     };
     const pkg = makePackageDoc({
       ownerPublisherId: "publishers:owner",
-      capabilityTags: ["read-files"],
       scanStatus: "clean",
       verification,
       latestVersionSummary: {
@@ -8360,6 +18886,7 @@ describe("package scan backfill", () => {
       {
         db: {
           get: vi.fn(async (id: string) => {
+            if (id === pkg._id) return pkg;
             if (id === "packageReleases:demo-1") return release;
             if (id === "publishers:owner") {
               return {
@@ -8382,32 +18909,16 @@ describe("package scan backfill", () => {
               };
             }
             if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                    scanStatus: "malicious",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "packageSearchDigest:demo",
+                packageId: "packages:demo",
+                scanStatus: "malicious",
+              }));
             }
-            if (table === "packageCapabilitySearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  collect: vi.fn().mockResolvedValue([
-                    {
-                      _id: "packageCapabilitySearchDigest:demo-read-files",
-                      packageId: "packages:demo",
-                      capabilityTag: "read-files",
-                      scanStatus: "malicious",
-                      ownerHandle: undefined,
-                    },
-                  ]),
-                })),
-              };
-            }
-            if (table === "packagePluginCategorySearchDigest") {
+            if (
+              table === "packagePluginCategorySearchDigest" ||
+              table === "packageTopicSearchDigest"
+            ) {
               return {
                 withIndex: vi.fn(() => ({
                   collect: vi.fn().mockResolvedValue([]),
@@ -8431,10 +18942,6 @@ describe("package scan backfill", () => {
     expect(patch).not.toHaveBeenCalledWith("packages:demo", expect.anything());
     expect(patch).toHaveBeenCalledWith(
       "packageSearchDigest:demo",
-      expect.objectContaining({ scanStatus: "clean" }),
-    );
-    expect(patch).toHaveBeenCalledWith(
-      "packageCapabilitySearchDigest:demo-read-files",
       expect.objectContaining({
         scanStatus: "clean",
         ownerHandle: "tongfei11",
@@ -8443,59 +18950,329 @@ describe("package scan backfill", () => {
     );
   });
 
-  it("stores static package scan results without promoting malware status", async () => {
+  it("quarantines a malicious latest plugin release and restores the previous clean latest", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
     const patch = vi.fn().mockResolvedValue(undefined);
-    const release = {
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+    const previousRelease = makeReleaseDoc({
       _id: "packageReleases:demo-1",
       packageId: "packages:demo",
-      verification: {
-        tier: "source-linked",
-        scope: "artifact-only",
-        scanStatus: "pending",
+      version: "1.0.0",
+      runtimeId: "demo.plugin",
+      distTags: [],
+      verification: { scanStatus: "clean" },
+      createdAt: 1_600_000_000_000,
+    });
+    const candidateRelease = makeReleaseDoc({
+      _id: "packageReleases:demo-2",
+      packageId: "packages:demo",
+      version: "2.0.0",
+      runtimeId: "demo.plugin",
+      sourceRepo: "openclaw/demo-malicious",
+      distTags: ["latest"],
+      verification: { scanStatus: "pending" },
+      createdBy: "users:member",
+      publishActor: { kind: "user", userId: "users:member" },
+      staticScan: {
+        status: "clean",
+        reasonCodes: [],
+        findings: [],
+        summary: "No static findings.",
+        engineVersion: "test",
+        checkedAt: 1,
       },
-      softDeletedAt: undefined,
-    };
-    const pkg = {
-      ...makePackageDoc(),
+      createdAt: 1_700_000_000_000,
+    });
+    const pkg = makePackageDoc({
       _id: "packages:demo",
-      latestReleaseId: "packageReleases:demo-1",
-      verification: {
-        tier: "source-linked",
-        scope: "artifact-only",
-        scanStatus: "pending",
-      },
-      latestVersionSummary: {
-        version: "1.0.0",
-        verification: {
-          tier: "source-linked",
-          scope: "artifact-only",
-          scanStatus: "pending",
-        },
-      },
-    };
+      ownerUserId: "users:owner",
+      ownerPublisherId: "publishers:org",
+      runtimeId: "demo.plugin",
+      sourceRepo: "openclaw/demo-malicious",
+      latestReleaseId: "packageReleases:demo-2",
+      tags: { latest: "packageReleases:demo-2" },
+      latestVersionSummary: { version: "2.0.0", verification: { scanStatus: "pending" } },
+      verification: { scanStatus: "pending" },
+      scanStatus: "pending",
+    });
 
-    await updateReleaseStaticScanInternalHandler(
+    await updateReleaseLlmAnalysisInternalHandler(
       {
         db: {
           get: vi.fn(async (id: string) => {
-            if (id === "packageReleases:demo-1") return release;
+            if (id === "packageReleases:demo-2") return candidateRelease;
             if (id === "packages:demo") return pkg;
+            if (id === "publishers:org") {
+              return {
+                _id: "publishers:org",
+                kind: "org",
+                handle: "org",
+                deletedAt: undefined,
+                deactivatedAt: undefined,
+              };
+            }
+            return null;
+          }),
+          query: vi.fn((table: string) => {
+            if (table === "packageReleases") {
+              return {
+                withIndex: vi.fn(() => ({
+                  collect: vi.fn().mockResolvedValue([previousRelease, candidateRelease]),
+                })),
+              };
+            }
+            if (table === "packageSearchDigest") {
+              return indexedUnique(() => ({
+                _id: "packageSearchDigest:demo",
+                packageId: "packages:demo",
+                scanStatus: "pending",
+              }));
+            }
+            if (
+              table === "packageCapabilitySearchDigest" ||
+              table === "packageTopicSearchDigest" ||
+              table === "packagePluginCategorySearchDigest"
+            ) {
+              return {
+                withIndex: vi.fn(() => ({
+                  collect: vi.fn().mockResolvedValue([]),
+                })),
+              };
+            }
+            throw new Error(`Unexpected query table: ${table}`);
+          }),
+          insert: vi.fn(),
+          patch,
+          replace: vi.fn(),
+          delete: vi.fn(),
+          normalizeId: vi.fn(),
+        },
+        scheduler: { runAfter },
+      } as never,
+      {
+        releaseId: "packageReleases:demo-2",
+        llmAnalysis: {
+          status: "malicious",
+          verdict: "malicious",
+          confidence: "high",
+          summary: "ClawScan found malicious behavior.",
+          guidance: "Fix locally and rescan.",
+          checkedAt: 1_700_000_000_000,
+        },
+      },
+    );
+
+    expect(patch).toHaveBeenCalledWith(
+      "packageReleases:demo-2",
+      expect.objectContaining({
+        softDeletedAt: 1_700_000_000_000,
+        verification: expect.objectContaining({ scanStatus: "malicious" }),
+      }),
+    );
+    expect(patch).toHaveBeenCalledWith(
+      "packageReleases:demo-1",
+      expect.objectContaining({ distTags: ["latest"] }),
+    );
+    expect(patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        latestReleaseId: "packageReleases:demo-1",
+        runtimeId: "demo.plugin",
+        sourceRepo: undefined,
+        scanStatus: "clean",
+        tags: { latest: "packageReleases:demo-1" },
+      }),
+    );
+    expect(runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        ownerUserId: "users:member",
+        artifactKind: "plugin",
+        artifactName: "demo-plugin",
+        version: "2.0.0",
+        findingSummary: "ClawScan found malicious behavior.",
+      }),
+    );
+  });
+
+  it("quarantines a malicious non-latest plugin release without changing the clean latest", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const runAfter = vi.fn().mockResolvedValue(undefined);
+    const candidateRelease = makeReleaseDoc({
+      _id: "packageReleases:demo-beta",
+      packageId: "packages:demo",
+      version: "1.5.0",
+      distTags: ["beta"],
+      verification: { scanStatus: "pending" },
+      createdBy: "users:member",
+      publishActor: { kind: "user", userId: "users:member" },
+      staticScan: {
+        status: "clean",
+        reasonCodes: [],
+        findings: [],
+        summary: "No static findings.",
+        engineVersion: "test",
+        checkedAt: 1,
+      },
+      createdAt: 1_650_000_000_000,
+    });
+    const pkg = makePackageDoc({
+      _id: "packages:demo",
+      ownerUserId: "users:owner",
+      ownerPublisherId: "publishers:org",
+      latestReleaseId: "packageReleases:demo-latest",
+      tags: {
+        latest: "packageReleases:demo-latest",
+        beta: "packageReleases:demo-beta",
+      },
+      latestVersionSummary: { version: "2.0.0", verification: { scanStatus: "clean" } },
+      verification: { scanStatus: "clean" },
+      scanStatus: "clean",
+    });
+
+    await updateReleaseLlmAnalysisInternalHandler(
+      {
+        db: {
+          get: vi.fn(async (id: string) => {
+            if (id === "packageReleases:demo-beta") return candidateRelease;
+            if (id === "packages:demo") return pkg;
+            if (id === "publishers:org") {
+              return {
+                _id: "publishers:org",
+                kind: "org",
+                handle: "org",
+                deletedAt: undefined,
+                deactivatedAt: undefined,
+              };
+            }
             return null;
           }),
           query: vi.fn((table: string) => {
             if (table === "packageSearchDigest") {
-              return {
-                withIndex: vi.fn(() => ({
-                  unique: vi.fn().mockResolvedValue({
-                    _id: "packageSearchDigest:demo",
-                    packageId: "packages:demo",
-                    scanStatus: "pending",
-                  }),
-                })),
-              };
+              return indexedUnique(() => ({
+                _id: "packageSearchDigest:demo",
+                packageId: "packages:demo",
+                scanStatus: "clean",
+              }));
             }
             if (
               table === "packageCapabilitySearchDigest" ||
+              table === "packageTopicSearchDigest" ||
+              table === "packagePluginCategorySearchDigest"
+            ) {
+              return {
+                withIndex: vi.fn(() => ({
+                  collect: vi.fn().mockResolvedValue([]),
+                })),
+              };
+            }
+            throw new Error(`Unexpected query table: ${table}`);
+          }),
+          insert: vi.fn(),
+          patch,
+          replace: vi.fn(),
+          delete: vi.fn(),
+          normalizeId: vi.fn(),
+        },
+        scheduler: { runAfter },
+      } as never,
+      {
+        releaseId: "packageReleases:demo-beta",
+        llmAnalysis: {
+          status: "malicious",
+          verdict: "malicious",
+          confidence: "high",
+          summary: "ClawScan found malicious behavior.",
+          guidance: "Fix locally and rescan.",
+          checkedAt: 1_700_000_000_000,
+        },
+      },
+    );
+
+    expect(patch).toHaveBeenCalledWith(
+      "packageReleases:demo-beta",
+      expect.objectContaining({
+        llmAnalysis: expect.objectContaining({ verdict: "malicious" }),
+      }),
+    );
+    expect(patch).toHaveBeenCalledWith(
+      "packageReleases:demo-beta",
+      expect.objectContaining({
+        softDeletedAt: 1_700_000_000_000,
+        verification: expect.objectContaining({ scanStatus: "malicious" }),
+      }),
+    );
+    expect(patch).toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({
+        tags: { latest: "packageReleases:demo-latest" },
+      }),
+    );
+    expect(patch).not.toHaveBeenCalledWith(
+      "packages:demo",
+      expect.objectContaining({ latestReleaseId: "packageReleases:demo-beta" }),
+    );
+    expect(runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        ownerUserId: "users:member",
+        artifactKind: "plugin",
+        artifactName: "demo-plugin",
+        version: "1.5.0",
+        findingSummary: "ClawScan found malicious behavior.",
+      }),
+    );
+  });
+
+  it("clears latest pointers when the first plugin release is malicious", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    const patch = vi.fn().mockResolvedValue(undefined);
+    const candidateRelease = makeReleaseDoc({
+      _id: "packageReleases:demo-1",
+      packageId: "packages:demo",
+      version: "1.0.0",
+      distTags: ["latest"],
+      verification: { scanStatus: "pending" },
+      createdAt: 1_700_000_000_000,
+    });
+    const pkg = makePackageDoc({
+      _id: "packages:demo",
+      latestReleaseId: "packageReleases:demo-1",
+      tags: { latest: "packageReleases:demo-1" },
+      latestVersionSummary: { version: "1.0.0", verification: { scanStatus: "pending" } },
+      verification: { scanStatus: "pending" },
+      scanStatus: "pending",
+    });
+
+    await updateReleaseLlmAnalysisInternalHandler(
+      {
+        db: {
+          get: vi.fn(async (id: string) => {
+            if (id === "packageReleases:demo-1") return candidateRelease;
+            if (id === "packages:demo") return pkg;
+            return null;
+          }),
+          query: vi.fn((table: string) => {
+            if (table === "packageReleases") {
+              return {
+                withIndex: vi.fn(() => ({
+                  collect: vi.fn().mockResolvedValue([candidateRelease]),
+                })),
+              };
+            }
+            if (table === "packageSearchDigest") {
+              return indexedUnique(() => ({
+                _id: "packageSearchDigest:demo",
+                packageId: "packages:demo",
+                scanStatus: "pending",
+              }));
+            }
+            if (
+              table === "packageCapabilitySearchDigest" ||
+              table === "packageTopicSearchDigest" ||
               table === "packagePluginCategorySearchDigest"
             ) {
               return {
@@ -8515,39 +19292,25 @@ describe("package scan backfill", () => {
       } as never,
       {
         releaseId: "packageReleases:demo-1",
-        staticScan: {
+        llmAnalysis: {
           status: "malicious",
-          reasonCodes: ["malware.test"],
-          findings: [],
-          summary: "Malware detected",
-          engineVersion: "test",
-          checkedAt: 1,
+          verdict: "malicious",
+          confidence: "high",
+          summary: "ClawScan found malicious behavior.",
+          guidance: "Fix locally and rescan.",
+          checkedAt: 1_700_000_000_000,
         },
       },
     );
 
-    expect(patch).toHaveBeenNthCalledWith(
-      1,
-      "packageReleases:demo-1",
-      expect.objectContaining({
-        staticScan: expect.objectContaining({ status: "malicious" }),
-        verification: expect.objectContaining({ scanStatus: "pending" }),
-      }),
-    );
-    expect(patch).toHaveBeenNthCalledWith(
-      2,
+    expect(patch).toHaveBeenCalledWith(
       "packages:demo",
       expect.objectContaining({
-        scanStatus: "pending",
-        verification: expect.objectContaining({ scanStatus: "pending" }),
-        latestVersionSummary: expect.objectContaining({
-          verification: expect.objectContaining({ scanStatus: "pending" }),
-        }),
+        latestReleaseId: undefined,
+        latestVersionSummary: undefined,
+        scanStatus: "malicious",
+        tags: {},
       }),
-    );
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({ scanStatus: "pending" }),
     );
   });
 });
@@ -8558,13 +19321,13 @@ describe("package scan backfill", () => {
 
 /**
  * Build a ctx that exercises the full softDeletePackageDoc / restorePackageDoc
- * path, including the upsertPackageSearchDigest → syncPackageCapabilitySearchDigests
- * branch that previously crashed when ownerHandle was missing.
+ * path, including the upsertPackageSearchDigest branch that previously crashed
+ * when ownerHandle was missing.
  */
 function makeSoftDeleteCtx(options?: {
   pkg?: Record<string, unknown>;
   actor?: Record<string, unknown>;
-  /** When true, no existing packageCapabilitySearchDigest rows exist (forces insert). */
+  /** When true, no retired digest rows exist. */
   noCapabilityDigest?: boolean;
   /** Personal publisher linked to the owner user. */
   personalPublisher?: Record<string, unknown> | null;
@@ -8576,7 +19339,6 @@ function makeSoftDeleteCtx(options?: {
     makePackageDoc({
       ownerUserId: "users:owner",
       ownerPublisherId: "publishers:owner-personal",
-      capabilityTags: ["read-files"],
     });
 
   const personalPublisher =
@@ -8620,11 +19382,7 @@ function makeSoftDeleteCtx(options?: {
         }),
         query: vi.fn((table: string) => {
           if (table === "packages") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(pkg),
-              })),
-            };
+            return indexedUnique(() => pkg);
           }
           if (table === "packageReleases") {
             return {
@@ -8634,13 +19392,7 @@ function makeSoftDeleteCtx(options?: {
             };
           }
           if (table === "packageSearchDigest") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi
-                  .fn()
-                  .mockResolvedValue({ _id: "packageSearchDigest:demo", packageId: pkg._id }),
-              })),
-            };
+            return indexedUnique(() => ({ _id: "packageSearchDigest:demo", packageId: pkg._id }));
           }
           if (table === "packageCapabilitySearchDigest") {
             return {
@@ -8649,7 +19401,10 @@ function makeSoftDeleteCtx(options?: {
               })),
             };
           }
-          if (table === "packagePluginCategorySearchDigest") {
+          if (
+            table === "packageTopicSearchDigest" ||
+            table === "packagePluginCategorySearchDigest"
+          ) {
             return {
               withIndex: vi.fn(() => ({
                 collect: vi.fn().mockResolvedValue([]),
@@ -8657,11 +19412,7 @@ function makeSoftDeleteCtx(options?: {
             };
           }
           if (table === "publisherMemberships") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi.fn().mockResolvedValue(null),
-              })),
-            };
+            return indexedUnique(() => null);
           }
           throw new Error(`Unexpected table: ${table}`);
         }),
@@ -8814,13 +19565,7 @@ function makeOwnedPackageBatchCtx(options?: {
             };
           }
           if (table === "packageSearchDigest") {
-            return {
-              withIndex: vi.fn(() => ({
-                unique: vi
-                  .fn()
-                  .mockResolvedValue({ _id: "packageSearchDigest:demo", packageId: pkg._id }),
-              })),
-            };
+            return indexedUnique(() => ({ _id: "packageSearchDigest:demo", packageId: pkg._id }));
           }
           if (table === "packageCapabilitySearchDigest") {
             return {
@@ -8829,7 +19574,10 @@ function makeOwnedPackageBatchCtx(options?: {
               })),
             };
           }
-          if (table === "packagePluginCategorySearchDigest") {
+          if (
+            table === "packageTopicSearchDigest" ||
+            table === "packagePluginCategorySearchDigest"
+          ) {
             return {
               withIndex: vi.fn(() => ({
                 collect: vi.fn().mockResolvedValue([]),
@@ -8981,13 +19729,13 @@ describe("owned package sanction batches", () => {
     });
   });
 
-  it("soft-deletes packages owned by a deleted publisher", async () => {
+  it("schedules hard deletes for packages owned by a deleted publisher", async () => {
     const orgPackage = makePackageDoc({
       _id: "packages:org-plugin",
       ownerUserId: "users:owner",
       ownerPublisherId: "publishers:org",
     });
-    const { ctx, patch } = makeOwnedPackageBatchCtx({
+    const { ctx, patch, runAfter } = makeOwnedPackageBatchCtx({
       publisherPackages: [orgPackage],
       releases: [
         makeReleaseDoc({
@@ -9018,7 +19766,7 @@ describe("owned package sanction batches", () => {
       deletedAt: 3_000,
     });
 
-    expect(result).toMatchObject({ deletedCount: 1, revokedTokenCount: 1, scheduled: false });
+    expect(result).toMatchObject({ deletedCount: 1, revokedTokenCount: 0, scheduled: false });
     expect(patch).toHaveBeenCalledWith(
       "packages:org-plugin",
       expect.objectContaining({
@@ -9028,7 +19776,13 @@ describe("owned package sanction batches", () => {
         softDeletedByRole: "user",
       }),
     );
-    expect(patch).toHaveBeenCalledWith("packagePublishTokens:org-plugin", { revokedAt: 3_000 });
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      packageId: "packages:org-plugin",
+      actorUserId: "users:owner",
+      deletedAt: 3_000,
+      source: "publisher.delete",
+    });
+    expect(patch).not.toHaveBeenCalledWith("packagePublishTokens:org-plugin", expect.anything());
   });
 
   it("schedules linked legacy personal publisher scans when the user row lacks the publisher id", async () => {
@@ -9519,15 +20273,15 @@ describe("owned package sanction batches", () => {
     expect(patch).not.toHaveBeenCalledWith("packages:demo", expect.anything());
   });
 
-  it("marks account-deleted packages separately from ban-restorable packages", async () => {
-    const { ctx, patch } = makeOwnedPackageBatchCtx();
+  it("hides and schedules hard deletes for account-deleted packages", async () => {
+    const { ctx, patch, runAfter } = makeOwnedPackageBatchCtx();
 
     const result = await applyAccountDeletionToOwnedPackagesBatchInternalHandler(ctx as never, {
       ownerUserId: "users:owner",
       deletedAt: 3_000,
     });
 
-    expect(result).toMatchObject({ deletedCount: 1, revokedTokenCount: 1, scheduled: false });
+    expect(result).toMatchObject({ deletedCount: 1, revokedTokenCount: 0, scheduled: false });
     expect(patch).toHaveBeenCalledWith(
       "packages:demo",
       expect.objectContaining({
@@ -9537,15 +20291,21 @@ describe("owned package sanction batches", () => {
         softDeletedByRole: "user",
       }),
     );
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      packageId: "packages:demo",
+      actorUserId: "users:owner",
+      deletedAt: 3_000,
+      source: "account.delete",
+    });
   });
 
-  it("marks account-deleted packages owned through the user's personal publisher", async () => {
+  it("schedules hard deletes for account-deleted packages owned through the user's personal publisher", async () => {
     const personalPublisherPackage = makePackageDoc({
       _id: "packages:personal-publisher",
       ownerUserId: "users:publishing-actor",
       ownerPublisherId: "publishers:personal",
     });
-    const { ctx, patch } = makeOwnedPackageBatchCtx({
+    const { ctx, patch, runAfter } = makeOwnedPackageBatchCtx({
       owner: {
         _id: "users:owner",
         deactivatedAt: 3_000,
@@ -9575,14 +20335,22 @@ describe("owned package sanction batches", () => {
       scope: "personalPublisher",
     });
 
-    expect(result).toMatchObject({ deletedCount: 1, revokedTokenCount: 1, scheduled: false });
+    expect(result).toMatchObject({ deletedCount: 1, revokedTokenCount: 0, scheduled: false });
     expect(patch).toHaveBeenCalledWith(
       "packages:personal-publisher",
       expect.objectContaining({
         softDeletedAt: 3_000,
         softDeletedReason: "user.deactivated",
+        softDeletedBy: "users:owner",
+        softDeletedByRole: "user",
       }),
     );
+    expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {
+      packageId: "packages:personal-publisher",
+      actorUserId: "users:owner",
+      deletedAt: 3_000,
+      source: "account.delete",
+    });
   });
 
   it("does not delete org-owned packages when deleting a member account", async () => {
@@ -9614,7 +20382,7 @@ describe("owned package sanction batches", () => {
 });
 
 describe("softDeletePackageInternal", () => {
-  it("soft-deletes a package owned by a personal publisher and writes ownerHandle to the search digest", async () => {
+  it("soft-deletes a package owned by a personal publisher", async () => {
     const { ctx, patch, insert } = makeSoftDeleteCtx();
 
     const result = await softDeletePackageInternalHandler(ctx as never, {
@@ -9630,12 +20398,6 @@ describe("softDeletePackageInternal", () => {
       expect.objectContaining({ softDeletedAt: expect.any(Number) }),
     );
 
-    // The packageSearchDigest row must be updated with ownerHandle resolved.
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({ ownerHandle: "tongfei11", softDeletedAt: expect.any(Number) }),
-    );
-
     // An audit log must be inserted.
     expect(insert).toHaveBeenCalledWith(
       "auditLogs",
@@ -9643,7 +20405,7 @@ describe("softDeletePackageInternal", () => {
     );
   });
 
-  it("writes ownerHandle via insert when no packageCapabilitySearchDigest row exists yet", async () => {
+  it("does not recreate retired capability digest rows", async () => {
     const { ctx, insert } = makeSoftDeleteCtx({ noCapabilityDigest: true });
 
     await softDeletePackageInternalHandler(ctx as never, {
@@ -9651,14 +20413,7 @@ describe("softDeletePackageInternal", () => {
       name: "demo-plugin",
     });
 
-    // A new capability digest row must be inserted with ownerHandle populated.
-    expect(insert).toHaveBeenCalledWith(
-      "packageCapabilitySearchDigest",
-      expect.objectContaining({
-        capabilityTag: "read-files",
-        ownerHandle: "tongfei11",
-      }),
-    );
+    expect(insert).not.toHaveBeenCalledWith("packageCapabilitySearchDigest", expect.anything());
   });
 
   it("returns alreadyDeleted:true without touching releases when package is already soft-deleted", async () => {
@@ -9709,7 +20464,7 @@ describe("softDeletePackageInternal", () => {
 });
 
 describe("restorePackageInternal", () => {
-  it("restores a soft-deleted package and writes ownerHandle to the search digest", async () => {
+  it("restores a soft-deleted package and records the audit event", async () => {
     const pkg = makePackageDoc({
       ownerUserId: "users:owner",
       ownerPublisherId: "publishers:owner-personal",
@@ -9719,8 +20474,7 @@ describe("restorePackageInternal", () => {
       latestReleaseId: "packageReleases:demo-1",
       tags: { latest: "packageReleases:demo-1" },
     });
-    // The release was soft-deleted together with the package; it carries
-    // capabilityTags so that restorePackageDoc rebuilds them on the package.
+    // The release was soft-deleted together with the package.
     const restoredRelease = makeReleaseDoc({
       _id: "packageReleases:demo-1",
       softDeletedAt: 500,
@@ -9728,7 +20482,6 @@ describe("restorePackageInternal", () => {
       version: "1.0.0",
       changelog: "",
       integritySha256: "abc",
-      capabilities: { capabilityTags: ["read-files"] },
       compatibility: null,
       verification: null,
       scanStatus: "clean",
@@ -9753,20 +20506,7 @@ describe("restorePackageInternal", () => {
       expect.objectContaining({ softDeletedAt: undefined }),
     );
 
-    // The packageSearchDigest row must be updated with ownerHandle resolved.
-    expect(patch).toHaveBeenCalledWith(
-      "packageSearchDigest:demo",
-      expect.objectContaining({ ownerHandle: "tongfei11", softDeletedAt: undefined }),
-    );
-
-    // A new capability digest row must be inserted with ownerHandle populated.
-    expect(insert).toHaveBeenCalledWith(
-      "packageCapabilitySearchDigest",
-      expect.objectContaining({
-        capabilityTag: "read-files",
-        ownerHandle: "tongfei11",
-      }),
-    );
+    expect(insert).not.toHaveBeenCalledWith("packageCapabilitySearchDigest", expect.anything());
 
     // An audit log must be inserted.
     expect(insert).toHaveBeenCalledWith(
@@ -9847,5 +20587,749 @@ describe("restorePackageInternal", () => {
       }),
     ).rejects.toThrow("Forbidden");
     expect(patch).not.toHaveBeenCalledWith("packages:demo", expect.anything());
+  });
+
+  it("keeps a third-party Template readable by exact name outside the official catalog", async () => {
+    const name = "@other/demo-claw";
+    const { ctx } = makePackageCtx({
+      pkg: makePackageDoc({
+        name,
+        normalizedName: name,
+        family: "template",
+        ownerPublisherId: "publishers:other",
+      }),
+      latestRelease: makeReleaseDoc({ files: [], distTags: [] }),
+      ownerPublisher: { _id: "publishers:other", kind: "org", handle: "other" },
+    });
+
+    await expect(getByNameHandler(ctx, { name })).resolves.toMatchObject({
+      package: { name, family: "template" },
+    });
+    await expect(getVersionByNameHandler(ctx, { name, version: "1.0.0" })).resolves.toMatchObject({
+      package: { name, family: "template" },
+    });
+    await expect(
+      getVersionSecurityByNameForViewerInternalHandler(ctx, { name, version: "1.0.0" }),
+    ).resolves.not.toBeNull();
+  });
+
+  it("exposes only safe summaries and exact-release dependency inventories on named Template reads", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const latestTemplateManifestSummary = {
+      schemaVersion: 1,
+      agent: { id: "demo-claw-latest", name: "Demo Template Latest", description: "Latest" },
+      workspace: { bootstrapFiles: ["SOUL.md"], fileCount: 1 },
+      packages: { skillCount: 1, pluginCount: 1 },
+      mcpServerCount: 1,
+      cronJobCount: 1,
+    };
+    const exactTemplateManifestSummary = {
+      schemaVersion: 1,
+      agent: { id: "demo-claw-v1", name: "Demo Template v1", description: "Exact" },
+      workspace: { bootstrapFiles: ["SOUL.md"], fileCount: 2 },
+      packages: { skillCount: 2, pluginCount: 1 },
+      mcpServerCount: 2,
+      cronJobCount: 2,
+    };
+    const latestRelease = makeReleaseDoc({
+      _id: "packageReleases:demo-latest",
+      version: "2.0.0",
+      changelog: "Latest release",
+      distTags: ["latest"],
+      files: [],
+      integritySha256: "latest-integrity",
+      templateManifestSummary: latestTemplateManifestSummary,
+      templateInventory: [
+        { kind: "skill", source: "clawhub", ref: "@acme/research", version: "2.0.0" },
+      ],
+      createdBy: "users:must-not-project-latest",
+      publishActor: { kind: "user", userId: "users:must-not-project-latest" },
+      extractedPackageJson: {
+        openclaw: {
+          packageCoordinate: "must-not-project-latest",
+          profile: { workspaceRoot: "must-not-project-latest", policy: "must-not-project-latest" },
+          manifest: {
+            workspace: { content: "must-not-project-latest" },
+            mcp: { command: "must-not-project-latest", env: "must-not-project-latest" },
+            cron: { schedule: "must-not-project-latest", message: "must-not-project-latest" },
+          },
+        },
+      },
+      extractedTemplateManifest: {
+        schemaVersion: 1,
+        agent: { id: "demo-claw-latest" },
+      },
+    });
+    const { ctx } = makePackageCtx({
+      pkg: makeOpenClawTemplatePackageDoc({
+        templateProfilePolicyVersion: 1,
+        latestReleaseId: "packageReleases:demo-latest",
+        latestVersionSummary: { version: "2.0.0" },
+      }),
+      latestRelease,
+      versionRelease: makeReleaseDoc({
+        _id: "packageReleases:demo-v1",
+        changelog: "Exact release",
+        distTags: [],
+        files: [],
+        integritySha256: "exact-integrity",
+        templateManifestSummary: exactTemplateManifestSummary,
+        templateInventory: [
+          { kind: "skill", source: "clawhub", ref: "@acme/research", version: "1.0.0" },
+        ],
+        createdBy: "users:must-not-project-exact",
+        publishActor: { kind: "user", userId: "users:must-not-project-exact" },
+        extractedPackageJson: {
+          openclaw: {
+            packageCoordinate: "must-not-project-exact",
+            profile: { workspaceRoot: "must-not-project-exact", policy: "must-not-project-exact" },
+            manifest: {
+              workspace: { content: "must-not-project-exact" },
+              mcp: { command: "must-not-project-exact", env: "must-not-project-exact" },
+              cron: { schedule: "must-not-project-exact", message: "must-not-project-exact" },
+            },
+          },
+        },
+        extractedTemplateManifest: {
+          schemaVersion: 1,
+          agent: { id: "demo-claw-v1" },
+          workspace: { bootstrapFiles: { "SOUL.md": { source: "workspace/SOUL.md" } } },
+        },
+      }),
+    });
+
+    {
+      const detail = await getByNameHandler(ctx, { name: "@openclaw/demo-claw" });
+      expect(detail).toMatchObject({
+        package: {
+          family: "template",
+          templateProfilePolicyVersion: 1,
+          templateManifestSummary: latestTemplateManifestSummary,
+        },
+        latestRelease: { templateManifestSummary: latestTemplateManifestSummary },
+      });
+      expect(detail?.latestRelease).not.toHaveProperty("extractedTemplateManifest");
+      expect(JSON.stringify(detail)).not.toContain("must-not-project");
+
+      const version = await getVersionByNameHandler(ctx, {
+        name: "@openclaw/demo-claw",
+        version: "1.0.0",
+      });
+      expect(version).toMatchObject({
+        package: { family: "template", templateManifestSummary: latestTemplateManifestSummary },
+        version: {
+          templateManifestSummary: exactTemplateManifestSummary,
+          templateInventory: [
+            { kind: "skill", source: "clawhub", ref: "@acme/research", version: "1.0.0" },
+          ],
+        },
+      });
+      expect(version?.version).not.toHaveProperty("extractedTemplateManifest");
+      expect(JSON.stringify(version)).not.toContain("must-not-project");
+    }
+  });
+
+  it("selects the bounded release projection from package family, not summary presence", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue(null);
+    const staleSummary = {
+      schemaVersion: 1,
+      agent: { id: "stale-non-claw-summary" },
+      workspace: { bootstrapFiles: [], fileCount: 0 },
+      packages: { skillCount: 0, pluginCount: 0 },
+      mcpServerCount: 0,
+      cronJobCount: 0,
+    };
+
+    {
+      const templateRelease = makeReleaseDoc({
+        files: [],
+        templateManifestSummary: undefined,
+        createdBy: "users:must-not-project",
+        publishActor: { kind: "user", userId: "users:must-not-project" },
+        extractedPackageJson: { privateWorkspace: "must-not-project" },
+      });
+      const { ctx: templateCtx } = makePackageCtx({
+        pkg: makeOpenClawTemplatePackageDoc(),
+        latestRelease: templateRelease,
+      });
+      const template = await getByNameHandler(templateCtx, { name: "@openclaw/demo-claw" });
+      expect(template?.latestRelease).not.toHaveProperty("extractedPackageJson");
+      expect(JSON.stringify(template)).not.toContain("must-not-project");
+
+      const ownerDeletedRelease = makeReleaseDoc({
+        files: [],
+        ownerDeletedAt: 123,
+        templateManifestSummary: staleSummary,
+        extractedPackageJson: { privateWorkspace: "must-not-project-owner-deleted" },
+      });
+      const { ctx: ownerDeletedCtx } = makePackageCtx({
+        pkg: makeOpenClawTemplatePackageDoc(),
+        latestRelease: ownerDeletedRelease,
+      });
+      const ownerDeleted = await getByNameHandler(ownerDeletedCtx, {
+        name: "@openclaw/demo-claw",
+      });
+      expect(ownerDeleted).toMatchObject({ package: { latestVersion: null }, latestRelease: null });
+      expect(JSON.stringify(ownerDeleted)).not.toContain("stale-non-claw-summary");
+      expect(JSON.stringify(ownerDeleted)).not.toContain("must-not-project-owner-deleted");
+
+      const pluginPackageJson = { name: "demo-plugin", openclaw: { extensions: ["index.js"] } };
+      const pluginRelease = makeReleaseDoc({
+        templateManifestSummary: staleSummary,
+        extractedPackageJson: pluginPackageJson,
+      });
+      const { ctx: pluginCtx } = makePackageCtx({ latestRelease: pluginRelease });
+      const plugin = await getByNameHandler(pluginCtx, { name: "demo-plugin" });
+      expect(plugin?.latestRelease).toMatchObject({ extractedPackageJson: pluginPackageJson });
+      expect(plugin?.latestRelease).not.toHaveProperty("templateManifestSummary");
+    }
+  });
+
+  it("hides Templates with missing publishers from package list and search", async () => {
+    const otherOfficial = makeDigest("@other/matching-claw", {
+      family: "template",
+      channel: "official",
+      isOfficial: true,
+      ownerPublisherId: "publishers:other",
+      ownerHandle: "other",
+      ownerKind: "org",
+    });
+    const spoofedName = makeDigest("@openclaw/spoofed-claw", {
+      family: "template",
+      ownerPublisherId: "publishers:other",
+      ownerHandle: "other",
+      ownerKind: "org",
+    });
+    const openclaw = makeDigest("@openclaw/matching-claw", {
+      family: "template",
+      channel: "official",
+      isOfficial: true,
+      ownerPublisherId: "publishers:openclaw",
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    });
+    const { ctx } = makeDigestCtx({
+      pages: [
+        {
+          page: [otherOfficial, spoofedName, openclaw],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const listed = await listPublicPageHandler(ctx, {
+      family: "template",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(listed.page.map((entry) => entry.name)).toEqual(["@openclaw/matching-claw"]);
+
+    const searched = await searchPublicHandler(ctx, {
+      query: "matching",
+      family: "template",
+      limit: 10,
+    });
+    expect(searched.map((entry) => entry.package.name)).toEqual(["@openclaw/matching-claw"]);
+  });
+
+  it.each(["deletedAt", "deactivatedAt"] as const)(
+    "hides an @openclaw Template from the catalog when its publisher has %s",
+    async (inactiveField) => {
+      const inactivePublisher = { ...openClawPublisher, [inactiveField]: 123 };
+      const pkg = makeOpenClawTemplatePackageDoc();
+      const { ctx: namedCtx } = makePackageCtx({
+        pkg,
+        latestRelease: makeReleaseDoc({ files: [] }),
+        ownerPublisher: inactivePublisher,
+      });
+
+      await expect(
+        getByNameHandler(namedCtx, { name: pkg.name as string }),
+      ).resolves.not.toBeNull();
+      await expect(
+        getVersionByNameHandler(namedCtx, { name: pkg.name as string, version: "1.0.0" }),
+      ).resolves.not.toBeNull();
+
+      const digest = makeDigest(pkg.name as string, {
+        family: "template",
+        ownerPublisherId: openClawPublisher._id,
+        ownerHandle: "openclaw",
+        ownerKind: "org",
+      });
+      const { ctx: discoveryCtx } = makeDigestCtx({
+        pages: [{ page: [digest], isDone: true, continueCursor: "" }],
+        publisherDocs: { [openClawPublisher._id]: inactivePublisher },
+      });
+      const listed = await listPublicPageHandler(discoveryCtx, {
+        family: "template",
+        paginationOpts: { cursor: null, numItems: 10 },
+      });
+      expect(listed.page).toEqual([]);
+      const searched = await searchPublicHandler(discoveryCtx, {
+        query: "demo-claw",
+        family: "template",
+        limit: 10,
+      });
+      expect(searched).toEqual([]);
+
+      const { ctx: sortedCtx } = makeDigestCtx({
+        packagePages: [{ page: [pkg], isDone: true, continueCursor: "" }],
+        publisherDocs: { [openClawPublisher._id]: inactivePublisher },
+      });
+      const sorted = await listPublicPageHandler(sortedCtx, {
+        family: "template",
+        sort: "downloads",
+        paginationOpts: { cursor: null, numItems: 10 },
+      });
+      expect(sorted.page).toEqual([]);
+
+      const release = makeReleaseDoc({ files: [] });
+      const rows = new Map<string, Record<string, unknown>>([
+        [pkg._id as string, pkg],
+        [release._id as string, release],
+        [openClawPublisher._id, inactivePublisher],
+      ]);
+      const selected = await getPublicReleaseSelectionsInternalHandler(
+        { db: { get: vi.fn(async (id: string) => rows.get(id) ?? null) } },
+        { selections: [{ packageId: pkg._id as string, releaseId: release._id as string }] },
+      );
+      expect(selected).toEqual([release]);
+    },
+  );
+
+  it("keeps active Templates discoverable without a publisher Official badge", async () => {
+    const pkg = makeOpenClawTemplatePackageDoc();
+    const { ctx: namedCtx } = makePackageCtx({
+      pkg,
+      latestRelease: makeReleaseDoc({ files: [] }),
+      officialPublisher: false,
+    });
+    await expect(getByNameHandler(namedCtx, { name: pkg.name as string })).resolves.not.toBeNull();
+    await expect(
+      getVersionByNameHandler(namedCtx, { name: pkg.name as string, version: "1.0.0" }),
+    ).resolves.not.toBeNull();
+
+    const digest = makeDigest(pkg.name as string, {
+      family: "template",
+      channel: "official",
+      isOfficial: true,
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    });
+    const { ctx: discoveryCtx } = makeDigestCtx({
+      pages: [{ page: [digest], isDone: true, continueCursor: "" }],
+      publisherDocs: activeOpenClawPublisherDocs,
+      officialPublisherIds: [],
+    });
+    const listed = await listPublicPageHandler(discoveryCtx, {
+      family: "template",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(listed.page).toMatchObject([{ name: pkg.name, ownerOfficial: false }]);
+    const searched = await searchPublicHandler(discoveryCtx, {
+      query: "demo-claw",
+      family: "template",
+      limit: 10,
+    });
+    expect(searched).toMatchObject([{ package: { name: pkg.name, ownerOfficial: false } }]);
+  });
+
+  it("lists an @openclaw Template beyond a first page of hidden legacy Templates", async () => {
+    const hidden = Array.from({ length: 50 }, (_, index) =>
+      makeDigest(`@other/legacy-${index}`, {
+        family: "template",
+        ownerPublisherId: "publishers:other",
+        ownerHandle: "other",
+        ownerKind: "org",
+      }),
+    );
+    const official = makeDigest("@openclaw/assistant", {
+      family: "template",
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    });
+    const { ctx, paginate } = makeDigestCtx({
+      pages: [
+        { page: hidden, isDone: false, continueCursor: "after-legacy" },
+        { page: [official], isDone: true, continueCursor: "" },
+      ],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      family: "template",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(first.page).toEqual([]);
+    expect(first.isDone).toBe(false);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPublicPageHandler(ctx, {
+      family: "template",
+      paginationOpts: { cursor: first.continueCursor, numItems: 10 },
+    });
+    expect(second.page.map((entry) => entry.name)).toEqual(["@openclaw/assistant"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let hidden Templates starve an unfiltered catalog page", async () => {
+    const hidden = makeDigest("@other/legacy", {
+      family: "template",
+      ownerPublisherId: "publishers:other",
+      ownerHandle: "other",
+      ownerKind: "org",
+    });
+    const official = makeDigest("@openclaw/assistant", {
+      family: "template",
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    });
+    const { ctx, paginate } = makeDigestCtx({
+      pages: [
+        { page: [hidden], isDone: false, continueCursor: "after-legacy" },
+        { page: [official], isDone: true, continueCursor: "" },
+      ],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(first.page).toEqual([]);
+    expect(first.isDone).toBe(false);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPublicPageHandler(ctx, {
+      paginationOpts: { cursor: first.continueCursor, numItems: 10 },
+    });
+    expect(second.page.map((entry) => entry.name)).toEqual(["@openclaw/assistant"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+    expect(paginate).toHaveBeenNthCalledWith(2, { cursor: "after-legacy", numItems: 10 });
+  });
+
+  it("searches past hidden legacy Templates to find an @openclaw Template", async () => {
+    const hidden = Array.from({ length: 50 }, (_, index) =>
+      makeDigest(`@other/legacy-${index}`, {
+        family: "template",
+        displayName: `Legacy ${index}`,
+        summary: "assistant",
+        ownerPublisherId: "publishers:other",
+        ownerHandle: "other",
+        ownerKind: "org",
+      }),
+    );
+    const official = makeDigest("@openclaw/qualified", {
+      family: "template",
+      displayName: "Qualified",
+      summary: "assistant",
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    });
+    const { ctx } = makeDigestCtx({
+      pages: [
+        { page: hidden, isDone: false, continueCursor: "after-legacy" },
+        { page: [official], isDone: true, continueCursor: "" },
+      ],
+      officialDigests: [],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "assistant",
+      family: "template",
+      limit: 10,
+    });
+    expect(result.map((entry) => entry.package.name)).toEqual(["@openclaw/qualified"]);
+  });
+
+  it("does not let hidden Templates starve unfiltered catalog search", async () => {
+    const hidden = Array.from({ length: 50 }, (_, index) =>
+      makeDigest(`@other/legacy-${index}`, {
+        family: "template",
+        displayName: `Legacy ${index}`,
+        summary: "assistant",
+        ownerPublisherId: "publishers:other",
+        ownerHandle: "other",
+        ownerKind: "org",
+      }),
+    );
+    const official = makeDigest("@openclaw/qualified", {
+      family: "template",
+      displayName: "Qualified",
+      summary: "assistant",
+      ownerPublisherId: openClawPublisher._id,
+      ownerHandle: "openclaw",
+      ownerKind: "org",
+    });
+    const { ctx, paginate, take } = makeDigestCtx({
+      pages: [
+        { page: hidden, isDone: false, continueCursor: "after-legacy" },
+        { page: [official], isDone: true, continueCursor: "" },
+      ],
+      officialDigests: [],
+      publisherDocs: activeOpenClawPublisherDocs,
+    });
+
+    const result = await searchPublicHandler(ctx, { query: "assistant", limit: 10 });
+    expect(result.map((entry) => entry.package.name)).toEqual(["@openclaw/qualified"]);
+    expect(take).toHaveBeenCalledWith(500);
+    expect(paginate).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "recalls stable package families when Templates exhaust the unfiltered search window (active publisher=%s)",
+    async (activePublisher) => {
+      const hidden = Array.from({ length: 50 }, (_, index) =>
+        makeDigest(`@other/legacy-${index}`, {
+          family: "template",
+          displayName: `Legacy ${index}`,
+          summary: activePublisher ? "unrelated" : "assistant",
+          ownerPublisherId: "publishers:other",
+          ownerHandle: "other",
+          ownerKind: "org",
+        }),
+      );
+      const stable = ["skill", "code-plugin", "bundle-plugin"].map((family) =>
+        makeDigest(`${family}-assistant`, {
+          family,
+          displayName: `${family} package`,
+          summary: "assistant",
+        }),
+      );
+      const { ctx } = makeDigestCtx({
+        pages: [{ page: [...hidden, ...stable], isDone: true, continueCursor: "" }],
+        officialDigests: [],
+        publisherDocs: activePublisher
+          ? { "publishers:other": { _id: "publishers:other", kind: "org", handle: "other" } }
+          : {},
+      });
+
+      const result = await searchPublicHandler(ctx, { query: "assistant", limit: 10 });
+      expect(result.map((entry) => entry.package.name).sort((a, b) => a.localeCompare(b))).toEqual(
+        stable.map((digest) => String(digest.name)).sort((a, b) => a.localeCompare(b)),
+      );
+    },
+  );
+
+  it("lists community Templates while hiding scope-owner mismatches in package-backed sorted lists", async () => {
+    const other = makePackageDoc({
+      _id: "packages:other",
+      name: "@other/other-claw",
+      normalizedName: "@other/other-claw",
+      family: "template",
+      ownerPublisherId: "publishers:other",
+    });
+    const spoofed = makePackageDoc({
+      _id: "packages:spoofed",
+      name: "@openclaw/spoofed-claw",
+      normalizedName: "@openclaw/spoofed-claw",
+      family: "template",
+      ownerPublisherId: "publishers:other",
+    });
+    const official = makePackageDoc({
+      _id: "packages:official",
+      name: "@openclaw/official-claw",
+      normalizedName: "@openclaw/official-claw",
+      family: "template",
+      ownerPublisherId: "publishers:openclaw",
+    });
+    const { ctx } = makeDigestCtx({
+      packagePages: [{ page: [other, spoofed, official], isDone: true, continueCursor: "" }],
+      publisherDocs: {
+        "publishers:other": { _id: "publishers:other", kind: "org", handle: "other" },
+        "publishers:openclaw": {
+          _id: "publishers:openclaw",
+          kind: "org",
+          handle: "openclaw",
+        },
+      },
+    });
+
+    const result = await listPublicPageHandler(ctx, {
+      family: "template",
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(result.page.map((entry) => entry.name)).toEqual([
+      "@other/other-claw",
+      "@openclaw/official-claw",
+    ]);
+  });
+
+  it("scans sorted Template pages past deactivated publishers", async () => {
+    const hidden = makePackageDoc({
+      _id: "packages:legacy",
+      name: "@other/legacy",
+      normalizedName: "@other/legacy",
+      family: "template",
+      ownerPublisherId: "publishers:other",
+    });
+    const official = makeOpenClawTemplatePackageDoc({ _id: "packages:official" });
+    const { ctx, paginate } = makeDigestCtx({
+      packagePages: [
+        { page: [hidden], isDone: false, continueCursor: "after-legacy" },
+        { page: [official], isDone: true, continueCursor: "" },
+      ],
+      publisherDocs: {
+        "publishers:other": {
+          _id: "publishers:other",
+          kind: "org",
+          handle: "other",
+          deactivatedAt: 123,
+        },
+        [openClawPublisher._id]: openClawPublisher,
+      },
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      family: "template",
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(first.page).toEqual([]);
+    expect(first.isDone).toBe(false);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPublicPageHandler(ctx, {
+      family: "template",
+      sort: "downloads",
+      paginationOpts: { cursor: first.continueCursor, numItems: 10 },
+    });
+    expect(second.page.map((entry) => entry.name)).toEqual(["@openclaw/demo-claw"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let hidden Templates starve a sorted unfiltered catalog page", async () => {
+    const hidden = makePackageDoc({
+      _id: "packages:legacy",
+      name: "@other/legacy",
+      normalizedName: "@other/legacy",
+      family: "template",
+      ownerPublisherId: "publishers:other",
+    });
+    const official = makeOpenClawTemplatePackageDoc({ _id: "packages:official" });
+    const { ctx, paginate } = makeDigestCtx({
+      packagePages: [
+        { page: [hidden], isDone: false, continueCursor: "after-legacy" },
+        { page: [official], isDone: true, continueCursor: "" },
+      ],
+      publisherDocs: { [openClawPublisher._id]: openClawPublisher },
+    });
+
+    const first = await listPublicPageHandler(ctx, {
+      sort: "downloads",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(first.page).toEqual([]);
+    expect(first.isDone).toBe(false);
+    expect(paginate).toHaveBeenCalledTimes(1);
+
+    const second = await listPublicPageHandler(ctx, {
+      sort: "downloads",
+      paginationOpts: { cursor: first.continueCursor, numItems: 10 },
+    });
+    expect(second.page.map((entry) => entry.name)).toEqual(["@openclaw/demo-claw"]);
+    expect(second.isDone).toBe(true);
+    expect(paginate).toHaveBeenCalledTimes(2);
+  });
+
+  it("exports a third-party Template release by exact package and release IDs", async () => {
+    const other = makePackageDoc({
+      _id: "packages:other",
+      name: "@other/other-claw",
+      normalizedName: "@other/other-claw",
+      family: "template",
+      ownerPublisherId: "publishers:other",
+    });
+    const official = makePackageDoc({
+      _id: "packages:official",
+      name: "@openclaw/official-claw",
+      normalizedName: "@openclaw/official-claw",
+      family: "template",
+      ownerPublisherId: "publishers:openclaw",
+    });
+    const otherRelease = makeReleaseDoc({
+      _id: "packageReleases:other",
+      packageId: "packages:other",
+      files: [],
+    });
+    const officialRelease = makeReleaseDoc({
+      _id: "packageReleases:official",
+      packageId: "packages:official",
+      files: [],
+    });
+    const records = new Map<string, Record<string, unknown>>([
+      ["packages:other", other],
+      ["packages:official", official],
+      ["packageReleases:other", otherRelease],
+      ["packageReleases:official", officialRelease],
+      ["publishers:other", { _id: "publishers:other", kind: "org", handle: "other" }],
+      ["publishers:openclaw", { _id: "publishers:openclaw", kind: "org", handle: "openclaw" }],
+    ]);
+
+    const result = await getPublicReleaseSelectionsInternalHandler(
+      {
+        db: {
+          get: vi.fn(async (id: string) => records.get(id) ?? null),
+          query: vi.fn(() => indexedUnique(() => ({ publisherId: "publishers:openclaw" }))),
+        },
+      },
+      {
+        selections: [
+          { packageId: "packages:other", releaseId: "packageReleases:other" },
+          { packageId: "packages:official", releaseId: "packageReleases:official" },
+        ],
+      },
+    );
+    expect(result).toEqual([otherRelease, officialRelease]);
+  });
+
+  it("continues past older search hits to find a later eligible New plugin", async () => {
+    const olderMatches = Array.from({ length: 50 }, (_, index) =>
+      makeDigest(`matching-old-${index}`, {
+        family: "code-plugin",
+        displayName: `Matching Old ${index}`,
+        createdAt: 10,
+      }),
+    );
+    const { ctx, paginate, take } = makeDigestCtx({
+      pages: [
+        {
+          page: olderMatches,
+          isDone: false,
+          continueCursor: "after-older",
+        },
+        {
+          page: [
+            makeDigest("matching-new", {
+              family: "code-plugin",
+              displayName: "Matching New",
+              createdAt: 200,
+            }),
+          ],
+          isDone: true,
+          continueCursor: "",
+        },
+      ],
+    });
+
+    const result = await searchPublicHandler(ctx, {
+      query: "matching",
+      family: "code-plugin",
+      limit: 1,
+      createdAfter: 100,
+    });
+
+    expect(result.map((entry) => entry.package.name)).toEqual(["matching-new"]);
+    expect(take).toHaveBeenCalledWith(500);
+    expect(paginate).not.toHaveBeenCalled();
   });
 });

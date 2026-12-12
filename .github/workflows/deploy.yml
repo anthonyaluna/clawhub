@@ -17,17 +17,24 @@ on:
         required: true
         default: false
         type: boolean
+      active_rollout_deploy_confirm:
+        description: "For backend-only deploys with active external-skill rollouts, enter: pause-and-restore-active-rollouts"
+        required: false
+        default: ""
+        type: string
 
+# Keep the production lifecycle group aligned with skills-sh-sync.yml so rollout
+# pauses cannot interrupt a catalog sync or its rollback.
 concurrency:
   group: deploy-production
-  cancel-in-progress: true
+  queue: max
+  cancel-in-progress: false
 
-permissions:
-  contents: write
-  statuses: read
+permissions: {}
 
 jobs:
   validate-deploy-request:
+    if: ${{ github.repository == 'openclaw/clawhub' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -46,9 +53,20 @@ jobs:
 
       - name: Resolve deploy mode
         id: mode
+        env:
+          ACTIVE_ROLLOUT_DEPLOY_CONFIRM: ${{ inputs.active_rollout_deploy_confirm }}
         run: |
           set -euo pipefail
           target="${{ inputs.target }}"
+          rollout_confirmation="$ACTIVE_ROLLOUT_DEPLOY_CONFIRM"
+          if [[ -n "$rollout_confirmation" && "$target" != "backend" ]]; then
+            echo "::error::Active rollout pause/restore is supported only for backend deploys."
+            exit 1
+          fi
+          if [[ -n "$rollout_confirmation" && "$rollout_confirmation" != "pause-and-restore-active-rollouts" ]]; then
+            echo "::error::Invalid active rollout deploy confirmation."
+            exit 1
+          fi
           case "$target" in
             full)
               echo "deploy_backend=true" >> "$GITHUB_OUTPUT"
@@ -76,15 +94,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: validate-deploy-request
+    outputs:
+      deployment_url: ${{ steps.vercel.outputs.deployment_url }}
+    permissions:
+      contents: read
+      statuses: read
     environment:
       name: Production
       url: https://clawhub.ai
     env:
-      CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
-      PLAYWRIGHT_AUTH_STORAGE_STATE_JSON: ${{ secrets.PLAYWRIGHT_AUTH_STORAGE_STATE_JSON }}
       PLAYWRIGHT_BASE_URL: https://clawhub.ai
     steps:
       - name: Check deploy configuration
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
         run: |
           set -euo pipefail
           missing=()
@@ -101,40 +124,205 @@ jobs:
           echo "Deploy target: ${{ needs.validate-deploy-request.outputs.target }}"
           echo "Allow deleting large Convex indexes: ${{ inputs.allow_deleting_large_indexes }}"
 
-          if [[ -z "$PLAYWRIGHT_AUTH_STORAGE_STATE_JSON" ]]; then
-            echo "PLAYWRIGHT_AUTH_STORAGE_STATE_JSON not set; authenticated smoke will be skipped."
-          fi
-
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
-          bun-version: 1.3.10
+          bun-version: 1.4.4
 
       - name: Install
         run: bun install --frozen-lockfile
 
-      - name: Stamp Convex build SHA
+      - name: Inspect external skill rollout modes
+        id: rollout
         if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
-        run: bunx convex env set APP_BUILD_SHA "${GITHUB_SHA}" --prod
+        env:
+          ACTIVE_ROLLOUT_DEPLOY_CONFIRM: ${{ inputs.active_rollout_deploy_confirm }}
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          names="$(bunx convex env list --names-only --prod)"
+          pause_required=false
 
-      - name: Stamp Convex deploy time
+          for name in \
+            CLAWHUB_SKILLS_SH_ROLLOUT_MODE \
+            CLAWHUB_GITHUB_SKILL_SYNC_ROLLOUT_MODE
+          do
+            value=""
+            if grep -Fxq "$name" <<< "$names"; then
+              value="$(bunx convex env get "$name" --prod)"
+            fi
+            case "$value" in
+              ""|off)
+                expected_mode=off
+                restore_mode=""
+                ;;
+              test|production)
+                expected_mode="$value"
+                restore_mode="$value"
+                pause_required=true
+                ;;
+              *)
+                echo "::error::$name has unsupported rollout mode '$value'"
+                exit 1
+                ;;
+            esac
+
+            case "$name" in
+              CLAWHUB_SKILLS_SH_ROLLOUT_MODE)
+                echo "skills_sh_expected_mode=$expected_mode" >> "$GITHUB_OUTPUT"
+                echo "skills_sh_restore_mode=$restore_mode" >> "$GITHUB_OUTPUT"
+                ;;
+              CLAWHUB_GITHUB_SKILL_SYNC_ROLLOUT_MODE)
+                echo "github_skill_sync_expected_mode=$expected_mode" >> "$GITHUB_OUTPUT"
+                echo "github_skill_sync_restore_mode=$restore_mode" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          done
+
+          echo "pause_required=$pause_required" >> "$GITHUB_OUTPUT"
+          if [[ "$pause_required" == "true" && "$ACTIVE_ROLLOUT_DEPLOY_CONFIRM" != "pause-and-restore-active-rollouts" ]]; then
+            echo "::error::Active external-skill rollouts require a backend deploy with active_rollout_deploy_confirm=pause-and-restore-active-rollouts."
+            exit 1
+          fi
+
+      - name: Pause external skill rollouts
+        if: steps.rollout.outputs.pause_required == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          GITHUB_SKILL_SYNC_RESTORE_MODE: ${{ steps.rollout.outputs.github_skill_sync_restore_mode }}
+          SKILLS_SH_RESTORE_MODE: ${{ steps.rollout.outputs.skills_sh_restore_mode }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$SKILLS_SH_RESTORE_MODE" ]]; then
+            node scripts/set-release-convex-env.mjs CLAWHUB_SKILLS_SH_ROLLOUT_MODE off
+          fi
+          if [[ -n "$GITHUB_SKILL_SYNC_RESTORE_MODE" ]]; then
+            node scripts/set-release-convex-env.mjs CLAWHUB_GITHUB_SKILL_SYNC_ROLLOUT_MODE off
+          fi
+
+      - name: Stamp Convex runtime environment
         if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
-        run: bunx convex env set APP_DEPLOYED_AT "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" --prod
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: node scripts/set-release-convex-env.mjs CLAWHUB_ENV production
 
       - name: Deploy Convex
         if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          deploy_cmd=(bun run convex:deploy)
           if [[ "${{ inputs.allow_deleting_large_indexes }}" == "true" ]]; then
-            bunx convex deploy --typecheck=disable --yes --allow-deleting-large-indexes
-          else
-            bun run convex:deploy
+            deploy_cmd=(bunx convex deploy --typecheck=disable --yes --allow-deleting-large-indexes)
           fi
+          # Write-capacity admission can refuse the push before it starts. A
+          # refused start_push changes nothing on the deployment, so retry only
+          # that exact failure, bounded, with jittered backoff. Every other
+          # failure (including errors after the push started) fails at once.
+          max_attempts=24
+          for attempt in $(seq 1 "$max_attempts"); do
+            log="$(mktemp)"
+            if "${deploy_cmd[@]}" 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if ! grep -q "Unable to start push" "$log" || ! grep -q "CommitterFullError" "$log"; then
+              echo "::error::Convex deploy failed after the push started or for another reason; not retrying."
+              exit 1
+            fi
+            if [[ "$attempt" == "$max_attempts" ]]; then
+              echo "::error::Convex push admission refused $max_attempts times (CommitterFullError)."
+              exit 1
+            fi
+            delay=$((10 + RANDOM % 20))
+            echo "::warning::Push admission refused (CommitterFullError), attempt $attempt/$max_attempts; retrying in ${delay}s."
+            sleep "$delay"
+          done
+
+      # A failed code push must not advertise the candidate as the deployed build.
+      - name: Stamp Convex build SHA
+        if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: node scripts/set-release-convex-env.mjs APP_BUILD_SHA "${GITHUB_SHA}"
+
+      - name: Stamp Convex deploy time
+        if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: node scripts/set-release-convex-env.mjs APP_DEPLOYED_AT "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+      - name: Publish promotions feed snapshot
+        if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: bunx convex run promotionsFeed:publishInternal --prod
 
       - name: Verify Convex contract
         if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
         run: bun run verify:convex-contract -- --prod
+
+      - name: Verify dark rollout capabilities
+        if: needs.validate-deploy-request.outputs.deploy_backend == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          capabilities="$(bunx convex run rolloutCapabilities:getPublicCapabilities --prod)"
+          jq -e '
+            .environment == "production" and
+            .skillsSh.mode == "off" and
+            .skillsSh.runtimeEnabled == false and
+            .skillsSh.publicCatalogEnabled == false and
+            .skillsSh.scanPlanningEnabled == false and
+            .skillsSh.scanAdmissionEnabled == false and
+            .githubSkillSync.mode == "off" and
+            .githubSkillSync.selfServiceEnabled == false
+          ' <<< "$capabilities"
+
+      - name: Restore external skill rollouts
+        if: always() && steps.rollout.outputs.pause_required == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          GITHUB_SKILL_SYNC_RESTORE_MODE: ${{ steps.rollout.outputs.github_skill_sync_restore_mode }}
+          SKILLS_SH_RESTORE_MODE: ${{ steps.rollout.outputs.skills_sh_restore_mode }}
+        run: |
+          set -uo pipefail
+          restore_failed=0
+          if [[ -n "$SKILLS_SH_RESTORE_MODE" ]] &&
+            ! node scripts/set-release-convex-env.mjs CLAWHUB_SKILLS_SH_ROLLOUT_MODE "$SKILLS_SH_RESTORE_MODE"
+          then
+            echo "::error::Failed to restore CLAWHUB_SKILLS_SH_ROLLOUT_MODE."
+            restore_failed=1
+          fi
+          if [[ -n "$GITHUB_SKILL_SYNC_RESTORE_MODE" ]] &&
+            ! node scripts/set-release-convex-env.mjs CLAWHUB_GITHUB_SKILL_SYNC_ROLLOUT_MODE "$GITHUB_SKILL_SYNC_RESTORE_MODE"
+          then
+            echo "::error::Failed to restore CLAWHUB_GITHUB_SKILL_SYNC_ROLLOUT_MODE."
+            restore_failed=1
+          fi
+          exit "$restore_failed"
+
+      - name: Verify restored external skill rollouts
+        if: always() && steps.rollout.outputs.pause_required == 'true'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          GITHUB_SKILL_SYNC_EXPECTED_MODE: ${{ steps.rollout.outputs.github_skill_sync_expected_mode }}
+          SKILLS_SH_EXPECTED_MODE: ${{ steps.rollout.outputs.skills_sh_expected_mode }}
+        run: |
+          set -euo pipefail
+          capabilities="$(bunx convex run rolloutCapabilities:getPublicCapabilities --prod)"
+          jq -e \
+            --arg skills_sh_mode "$SKILLS_SH_EXPECTED_MODE" \
+            --arg github_skill_sync_mode "$GITHUB_SKILL_SYNC_EXPECTED_MODE" \
+            '
+              .environment == "production" and
+              .skillsSh.mode == $skills_sh_mode and
+              .githubSkillSync.mode == $github_skill_sync_mode
+            ' <<< "$capabilities"
 
       - name: Wait for Vercel production deployment
         id: vercel
@@ -196,8 +384,14 @@ jobs:
         run: bun run test:e2e:prod-http
 
       - name: Write authenticated storage state
-        if: needs.validate-deploy-request.outputs.run_smoke == 'true' && needs.validate-deploy-request.outputs.deploy_frontend == 'true' && env.PLAYWRIGHT_AUTH_STORAGE_STATE_JSON != ''
+        if: needs.validate-deploy-request.outputs.run_smoke == 'true' && needs.validate-deploy-request.outputs.deploy_frontend == 'true'
+        env:
+          PLAYWRIGHT_AUTH_STORAGE_STATE_JSON: ${{ secrets.PLAYWRIGHT_AUTH_STORAGE_STATE_JSON }}
         run: |
+          if [[ -z "$PLAYWRIGHT_AUTH_STORAGE_STATE_JSON" ]]; then
+            echo "PLAYWRIGHT_AUTH_STORAGE_STATE_JSON not set; authenticated smoke will be skipped."
+            exit 0
+          fi
           echo "$PLAYWRIGHT_AUTH_STORAGE_STATE_JSON" > "$RUNNER_TEMP/playwright-auth.json"
           echo "PLAYWRIGHT_AUTH_STORAGE_STATE=$RUNNER_TEMP/playwright-auth.json" >> "$GITHUB_ENV"
 
@@ -205,11 +399,24 @@ jobs:
         if: needs.validate-deploy-request.outputs.run_smoke == 'true' && needs.validate-deploy-request.outputs.deploy_frontend == 'true'
         run: bunx playwright test --workers=1 e2e/menu-smoke.pw.test.ts e2e/publish-entry-workflows.pw.test.ts e2e/upload-auth-smoke.pw.test.ts
 
+  tag-production-deployment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs:
+      - validate-deploy-request
+      - deploy-production
+    if: needs.validate-deploy-request.outputs.deploy_frontend == 'true'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
       - name: Tag production frontend deployment
-        if: needs.validate-deploy-request.outputs.deploy_frontend == 'true'
         env:
           DEPLOY_TARGET: ${{ needs.validate-deploy-request.outputs.target }}
-          DEPLOYMENT_URL: ${{ steps.vercel.outputs.deployment_url }}
+          DEPLOYMENT_URL: ${{ needs.deploy-production.outputs.deployment_url }}
         run: |
           set -euo pipefail
           deployed_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"

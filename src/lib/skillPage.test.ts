@@ -15,12 +15,36 @@ vi.mock("../../convex/_generated/api", () => ({
   api: {
     skills: {
       getBySlug: "skills:getBySlug",
-      getReadme: "skills:getReadme",
+    },
+    skillReadme: {
+      getReadme: "skillReadme:getReadme",
     },
   },
 }));
 
 import { fetchSkillPageData } from "./skillPage";
+
+function createSkillQueryResult() {
+  return {
+    skill: {
+      _id: "skills:1",
+      slug: "weather",
+      displayName: "Weather",
+      summary: "Get current weather.",
+    },
+    latestVersion: {
+      _id: "skillVersions:1",
+      version: "1.0.0",
+    },
+    owner: {
+      _id: "users:1",
+      handle: "steipete",
+      name: "Peter",
+    },
+    forkOf: null,
+    canonical: null,
+  };
+}
 
 describe("fetchSkillPageData", () => {
   beforeEach(() => {
@@ -29,25 +53,7 @@ describe("fetchSkillPageData", () => {
   });
 
   it("returns public skill snapshot with readme text", async () => {
-    queryMock.mockResolvedValue({
-      skill: {
-        _id: "skills:1",
-        slug: "weather",
-        displayName: "Weather",
-        summary: "Get current weather.",
-      },
-      latestVersion: {
-        _id: "skillVersions:1",
-        version: "1.0.0",
-      },
-      owner: {
-        _id: "users:1",
-        handle: "steipete",
-        name: "Peter",
-      },
-      forkOf: null,
-      canonical: null,
-    });
+    queryMock.mockResolvedValue(createSkillQueryResult());
     actionMock.mockResolvedValue({ text: "# Weather" });
 
     await expect(fetchSkillPageData("weather")).resolves.toEqual({
@@ -64,29 +70,85 @@ describe("fetchSkillPageData", () => {
       },
     });
     expect(queryMock).toHaveBeenCalledWith("skills:getBySlug", { slug: "weather" });
-    expect(actionMock).toHaveBeenCalledWith("skills:getReadme", { versionId: "skillVersions:1" });
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    expect(actionMock).toHaveBeenCalledWith("skillReadme:getReadme", {
+      versionId: "skillVersions:1",
+    });
+  });
+
+  it("threads owner handle into the skill lookup when provided", async () => {
+    queryMock.mockResolvedValue({
+      ...createSkillQueryResult(),
+      latestVersion: null,
+      owner: {
+        _id: "publishers:1",
+        handle: "clawkit",
+        displayName: "Clawkit",
+      },
+    });
+
+    await expect(fetchSkillPageData("weather", "clawkit")).resolves.toEqual(
+      expect.objectContaining({
+        owner: "clawkit",
+        initialData: expect.objectContaining({
+          lookupOwnerHandle: "clawkit",
+        }),
+      }),
+    );
+    expect(queryMock).toHaveBeenCalledWith("skills:getBySlug", {
+      slug: "weather",
+      ownerHandle: "clawkit",
+    });
+  });
+
+  it("falls back to slug-only lookup when an older read backend rejects owner handles", async () => {
+    queryMock.mockRejectedValueOnce(new Error("Server Error")).mockResolvedValueOnce({
+      ...createSkillQueryResult(),
+      latestVersion: null,
+      owner: {
+        _id: "publishers:1",
+        handle: "clawkit",
+        displayName: "Clawkit",
+      },
+    });
+
+    await expect(fetchSkillPageData("weather", "clawkit")).resolves.toEqual(
+      expect.objectContaining({
+        owner: "clawkit",
+        initialData: expect.objectContaining({
+          lookupOwnerHandle: null,
+        }),
+      }),
+    );
+    expect(queryMock).toHaveBeenNthCalledWith(1, "skills:getBySlug", {
+      slug: "weather",
+      ownerHandle: "clawkit",
+    });
+    expect(queryMock).toHaveBeenNthCalledWith(2, "skills:getBySlug", { slug: "weather" });
+  });
+
+  it("does not use slug-only fallback data when it belongs to another owner", async () => {
+    queryMock.mockRejectedValueOnce(new Error("Server Error")).mockResolvedValueOnce({
+      ...createSkillQueryResult(),
+      latestVersion: null,
+      owner: {
+        _id: "publishers:2",
+        handle: "someone-else",
+        displayName: "Someone Else",
+      },
+    });
+
+    await expect(fetchSkillPageData("weather", "clawkit")).resolves.toEqual({
+      owner: null,
+      displayName: null,
+      summary: null,
+      version: null,
+      initialData: null,
+    });
   });
 
   it("keeps skill snapshot when readme fetch fails", async () => {
-    queryMock.mockResolvedValue({
-      skill: {
-        _id: "skills:1",
-        slug: "weather",
-        displayName: "Weather",
-        summary: "Get current weather.",
-      },
-      latestVersion: {
-        _id: "skillVersions:1",
-        version: "1.0.0",
-      },
-      owner: {
-        _id: "users:1",
-        handle: "steipete",
-        name: "Peter",
-      },
-      forkOf: null,
-      canonical: null,
-    });
+    queryMock.mockResolvedValue(createSkillQueryResult());
     actionMock.mockRejectedValue(new Error("boom"));
 
     await expect(fetchSkillPageData("weather")).resolves.toEqual({
@@ -119,23 +181,12 @@ describe("fetchSkillPageData", () => {
 
   it("falls back to owner name when handle is missing", async () => {
     queryMock.mockResolvedValue({
-      skill: {
-        _id: "skills:1",
-        slug: "weather",
-        displayName: "Weather",
-        summary: "Get current weather.",
-      },
-      latestVersion: {
-        _id: "skillVersions:1",
-        version: "1.0.0",
-      },
+      ...createSkillQueryResult(),
       owner: {
         _id: "users:1",
         handle: null,
         name: "Peter Steinberger",
       },
-      forkOf: null,
-      canonical: null,
     });
     actionMock.mockResolvedValue({ text: "# Weather" });
 
@@ -148,20 +199,8 @@ describe("fetchSkillPageData", () => {
 
   it("skips readme fetch when there is no latest version", async () => {
     queryMock.mockResolvedValue({
-      skill: {
-        _id: "skills:1",
-        slug: "weather",
-        displayName: "Weather",
-        summary: "Get current weather.",
-      },
+      ...createSkillQueryResult(),
       latestVersion: null,
-      owner: {
-        _id: "users:1",
-        handle: "steipete",
-        name: "Peter",
-      },
-      forkOf: null,
-      canonical: null,
     });
 
     await expect(fetchSkillPageData("weather")).resolves.toEqual({
@@ -182,25 +221,7 @@ describe("fetchSkillPageData", () => {
   });
 
   it("uses default readme error for non-Error failures", async () => {
-    queryMock.mockResolvedValue({
-      skill: {
-        _id: "skills:1",
-        slug: "weather",
-        displayName: "Weather",
-        summary: "Get current weather.",
-      },
-      latestVersion: {
-        _id: "skillVersions:1",
-        version: "1.0.0",
-      },
-      owner: {
-        _id: "users:1",
-        handle: "steipete",
-        name: "Peter",
-      },
-      forkOf: null,
-      canonical: null,
-    });
+    queryMock.mockResolvedValue(createSkillQueryResult());
     actionMock.mockRejectedValue("boom");
 
     await expect(fetchSkillPageData("weather")).resolves.toEqual(

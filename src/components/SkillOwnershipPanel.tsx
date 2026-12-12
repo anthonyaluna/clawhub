@@ -1,10 +1,12 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useMutation } from "convex/react";
+import { ShieldAlert, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { getUserFacingConvexError } from "../lib/convexError";
+import { CatalogMetadataEditor } from "./CatalogMetadataEditor";
 import { SettingsActionRow } from "./settings/SettingsActionRow";
 import { Button } from "./ui/button";
 import {
@@ -33,6 +35,13 @@ type SkillOwnershipPanelProps = {
   ownedSkills: OwnedSkillOption[];
   summary?: string | null;
   onSaveSummary?: ((summary: string) => Promise<void>) | null;
+  categories?: string[] | null;
+  suggestedCategories?: string[];
+  topics?: string[] | null;
+  onSaveCatalogMetadata?:
+    | ((value: { categories?: string[]; topics: string[] }) => Promise<void>)
+    | null;
+  canDeleteSkill: boolean;
 };
 
 function formatMutationError(error: unknown) {
@@ -101,10 +110,16 @@ export function SkillOwnershipPanel({
   ownedSkills,
   summary,
   onSaveSummary,
+  categories,
+  suggestedCategories,
+  topics,
+  onSaveCatalogMetadata,
+  canDeleteSkill,
 }: SkillOwnershipPanelProps) {
   const navigate = useNavigate();
   const renameOwnedSkill = useMutation(api.skills.renameOwnedSkill);
   const mergeOwnedSkillIntoCanonical = useMutation(api.skills.mergeOwnedSkillIntoCanonical);
+  const setOwnedSkillSoftDeleted = useMutation(api.skills.setOwnedSkillSoftDeleted);
 
   const [renameSlug, setRenameSlug] = useState(slug);
   const [mergeTargetSlug, setMergeTargetSlug] = useState(ownedSkills[0]?.slug ?? "");
@@ -112,6 +127,7 @@ export function SkillOwnershipPanel({
   const [error, setError] = useState<string | null>(null);
   const [confirmRename, setConfirmRename] = useState(false);
   const [confirmMerge, setConfirmMerge] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   // When ownedSkills first arrives from the server, default the merge target to
   // the first available skill so the Select is never blank.
@@ -127,10 +143,10 @@ export function SkillOwnershipPanel({
     setIsSubmitting(true);
     setError(null);
     try {
-      await renameOwnedSkill({ slug, newSlug: nextSlug });
+      await renameOwnedSkill({ slug, newSlug: nextSlug, ownerHandle: ownerHandle ?? undefined });
       toast.success(`Renamed to ${nextSlug}. Old slug will redirect.`);
       await navigate({
-        to: "/$owner/$slug",
+        to: "/$owner/skills/$slug",
         params: {
           owner: ownerHandle ?? String(ownerId ?? ""),
           slug: nextSlug,
@@ -153,10 +169,12 @@ export function SkillOwnershipPanel({
       await mergeOwnedSkillIntoCanonical({
         sourceSlug: slug,
         targetSlug,
+        sourceOwnerHandle: ownerHandle ?? undefined,
+        targetOwnerHandle: ownerHandle ?? undefined,
       });
       toast.success(`Merged into ${targetSlug}. This slug will redirect.`);
       await navigate({
-        to: "/$owner/$slug",
+        to: "/$owner/skills/$slug",
         params: {
           owner: ownerHandle ?? String(ownerId ?? ""),
           slug: targetSlug,
@@ -170,15 +188,61 @@ export function SkillOwnershipPanel({
     }
   };
 
+  const handleDelete = async () => {
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      await setOwnedSkillSoftDeleted({
+        skillId,
+      });
+      toast.success(`Deleted ${slug}.`);
+      await navigate({ to: "/", replace: true });
+    } catch (deleteError) {
+      setError(formatMutationError(deleteError));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   return (
     <>
       <div className="skill-admin-panel" data-skill-id={skillId}>
+        <SettingsActionRow
+          title="Publish a new version"
+          description="Upload a replacement release for this skill. New releases get a fresh scan."
+        >
+          <Button asChild variant="outline">
+            <a
+              href={`/publish-skill?updateSlug=${encodeURIComponent(slug)}${
+                ownerHandle ? `&ownerHandle=${encodeURIComponent(ownerHandle)}` : ""
+              }`}
+            >
+              New Version
+            </a>
+          </Button>
+        </SettingsActionRow>
+
         <SettingsActionRow
           title="Short summary"
           description="Update the short summary used in cards, search, and previews."
         >
           {onSaveSummary ? (
             <SummarySettingsEditor summary={summary} onSaveSummary={onSaveSummary} />
+          ) : null}
+        </SettingsActionRow>
+
+        <SettingsActionRow
+          title="Catalog metadata"
+          description="Choose browse categories and author topics for this skill."
+        >
+          {onSaveCatalogMetadata ? (
+            <CatalogMetadataEditor
+              kind="skill"
+              categories={categories}
+              suggestedCategories={suggestedCategories}
+              topics={topics}
+              onSave={onSaveCatalogMetadata}
+            />
           ) : null}
         </SettingsActionRow>
 
@@ -248,9 +312,35 @@ export function SkillOwnershipPanel({
           </div>
         </SettingsActionRow>
 
-        {error ? (
-          <p className="text-sm font-medium text-red-600 dark:text-red-400">{error}</p>
+        {canDeleteSkill ? (
+          <div className="mt-8 rounded-[var(--oc-radius-surface)] border border-status-error-fg/30 bg-status-error-bg p-4 sm:p-5">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--oc-radius-inset)] border border-status-error-fg/30 bg-status-error-bg text-status-error-fg">
+                  <ShieldAlert size={17} aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-status-error-fg">Delete skill</h3>
+                  <p className="text-sm text-[color:var(--ink-soft)]">
+                    Hide this skill from search, browse, and public install surfaces.
+                  </p>
+                </div>
+              </div>
+              <Button
+                variant="destructive"
+                type="button"
+                className="sm:w-auto"
+                onClick={() => setConfirmDelete(true)}
+                disabled={isSubmitting}
+              >
+                <Trash2 size={16} aria-hidden="true" />
+                Delete skill
+              </Button>
+            </div>
+          </div>
         ) : null}
+
+        {error ? <p className="text-sm font-medium text-status-error-fg">{error}</p> : null}
       </div>
 
       {/* Rename confirmation dialog */}
@@ -304,6 +394,34 @@ export function SkillOwnershipPanel({
               }}
             >
               Merge and hide
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete confirmation dialog */}
+      <Dialog open={canDeleteSkill && confirmDelete} onOpenChange={setConfirmDelete}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete skill</DialogTitle>
+            <DialogDescription>
+              Delete <strong>{slug}</strong> from public ClawHub surfaces. Accidental deletes can be
+              restored.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setConfirmDelete(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              loading={isSubmitting}
+              onClick={() => {
+                void handleDelete().finally(() => setConfirmDelete(false));
+              }}
+            >
+              <Trash2 size={16} aria-hidden="true" />
+              Delete skill
             </Button>
           </DialogFooter>
         </DialogContent>

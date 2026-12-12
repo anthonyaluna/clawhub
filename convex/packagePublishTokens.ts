@@ -1,36 +1,30 @@
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./functions";
+import { packagePublishTokenFields } from "./lib/packagePublishTokenValidators";
 
 const TOKEN_TOUCH_MIN_INTERVAL_MS = 15 * 60_000;
 
 export const createInternal = internalMutation({
-  args: {
-    packageId: v.id("packages"),
-    version: v.string(),
-    prefix: v.string(),
-    tokenHash: v.string(),
-    provider: v.literal("github-actions"),
-    repository: v.string(),
-    repositoryId: v.string(),
-    repositoryOwner: v.string(),
-    repositoryOwnerId: v.string(),
-    workflowFilename: v.string(),
-    environment: v.optional(v.string()),
-    runId: v.string(),
-    runAttempt: v.string(),
-    sha: v.string(),
-    ref: v.string(),
-    refType: v.optional(v.string()),
-    actor: v.optional(v.string()),
-    actorId: v.optional(v.string()),
-    expiresAt: v.number(),
-  },
+  args: packagePublishTokenFields,
   handler: async (ctx, args) => {
     const now = Date.now();
+    if (args.authorizationKey) {
+      const existing = await ctx.db
+        .query("packagePublishTokens")
+        .withIndex("by_package", (q) =>
+          q.eq("packageId", args.packageId).eq("version", args.version),
+        )
+        .filter((q) => q.eq(q.field("authorizationKey"), args.authorizationKey))
+        .first();
+      if (existing) {
+        throw new Error("This trusted publish authorization transaction was already minted");
+      }
+    }
     return await ctx.db.insert("packagePublishTokens", {
       ...args,
       createdAt: now,
       lastUsedAt: undefined,
+      consumedAt: undefined,
       revokedAt: undefined,
     });
   },

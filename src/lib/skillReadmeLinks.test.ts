@@ -1,3 +1,5 @@
+/* @vitest-environment node */
+
 import { describe, expect, it } from "vitest";
 import { resolveGitHubSkillReadmeHref, resolveSkillReadmeHref } from "./skillReadmeLinks";
 
@@ -8,6 +10,12 @@ describe("resolveSkillReadmeHref", () => {
     );
     expect(resolveSkillReadmeHref("./docs/Usage Guide.md#setup", "api-gateway")).toBe(
       "/api/v1/skills/api-gateway/file?path=docs%2FUsage%20Guide.md#setup",
+    );
+  });
+
+  it("includes owner handle when resolving relative README file links", () => {
+    expect(resolveSkillReadmeHref("docs/Usage.md", "api-gateway", "clawkit")).toBe(
+      "/api/v1/skills/api-gateway/file?path=docs%2FUsage.md&ownerHandle=clawkit",
     );
   });
 

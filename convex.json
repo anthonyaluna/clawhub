@@ -1,3 +1,7 @@
 {
-  "functions": "convex"
+  "functions": "convex",
+  "node": {
+    "nodeVersion": "24",
+    "externalPackages": ["sharp"]
+  }
 }

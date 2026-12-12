@@ -1,22 +1,16 @@
-type DisplayManifest = {
-  notGrouped?: "top" | "bottom";
-  groupings: Array<{
-    title: string;
-    description?: string;
-    skills: string[];
-  }>;
-};
+import type { DisplayManifest, DisplayManifestStatus } from "./displayManifest";
+import { normalizeGitHubSkillKey } from "./githubSkillKey";
 
 export type GitHubSkillCatalogSource = {
   _id: string;
   repo: string;
-  displayManifestStatus?: "ok" | "missing" | "invalid" | "failed";
+  displayManifestStatus?: DisplayManifestStatus;
   displayManifest?: DisplayManifest;
 };
 
 export type GitHubSkillCatalogItem = {
   _id: string;
-  kind: "skill" | "plugin";
+  kind: "skill" | "plugin" | "template";
   displayName: string;
   slug?: string | null;
   sourceBacked?: boolean;
@@ -25,11 +19,19 @@ export type GitHubSkillCatalogItem = {
   sourcePath?: string | null;
   sourceVerifiedCommit?: string | null;
   summary: string | null;
+  categories?: string[];
+  inferredCategories?: string[];
+  latestVersionId?: string;
+  inferredFromVersionId?: string;
   icon: string | null;
   href: string;
+  installs: number;
+  /** Legacy response field retained while older frontend bundles are cached. */
   downloads: number;
   stars: number;
   isOfficial: boolean;
+  ownerOfficial?: boolean;
+  channel?: "official" | "community" | "private";
   updatedAt: number;
 };
 
@@ -47,23 +49,13 @@ export type GitHubSkillCatalogDisplay = {
   sections: GitHubSkillCatalogSection[];
 };
 
-function normalizeManifestSkillKey(value: string) {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-")
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-}
-
 function getItemKeys(item: GitHubSkillCatalogItem) {
   const keys = new Set<string>();
-  if (item.slug) keys.add(normalizeManifestSkillKey(item.slug));
-  keys.add(normalizeManifestSkillKey(item.displayName));
+  if (item.slug) keys.add(normalizeGitHubSkillKey(item.slug));
+  keys.add(normalizeGitHubSkillKey(item.displayName));
 
   const sourcePathName = item.sourcePath?.split("/").filter(Boolean).at(-1);
-  if (sourcePathName) keys.add(normalizeManifestSkillKey(sourcePathName));
+  if (sourcePathName) keys.add(normalizeGitHubSkillKey(sourcePathName));
 
   return keys;
 }
@@ -73,7 +65,7 @@ function findManifestItem(
   manifestEntry: string,
   usedItemIds: Set<string>,
 ) {
-  const key = normalizeManifestSkillKey(manifestEntry);
+  const key = normalizeGitHubSkillKey(manifestEntry);
   if (!key) return null;
 
   return (
@@ -81,7 +73,7 @@ function findManifestItem(
   );
 }
 
-function isRenderableSource(source: GitHubSkillCatalogSource) {
+export function hasRenderableDisplayManifest(source: GitHubSkillCatalogSource) {
   return (
     source.displayManifestStatus === "ok" &&
     Boolean(source.displayManifest) &&
@@ -96,10 +88,12 @@ export function buildGitHubSkillCatalogDisplay({
   sources: GitHubSkillCatalogSource[];
   items: GitHubSkillCatalogItem[];
 }): GitHubSkillCatalogDisplay | null {
-  const renderableSources = sources.filter(isRenderableSource);
+  const renderableSources = sources.filter(hasRenderableDisplayManifest);
   if (renderableSources.length === 0) return null;
 
-  const sourceRepos = Array.from(new Set(renderableSources.map((source) => source.repo)));
+  // A valid skills.sh.json is not enough. Name a repo only when this catalog
+  // still has a public skill from it. Hidden siblings stay out of sourceRepos.
+  const publicSourceRepos: string[] = [];
   const usedItemIds = new Set<string>();
   const sections: GitHubSkillCatalogSection[] = [];
   const otherPosition = renderableSources.some(
@@ -113,6 +107,7 @@ export function buildGitHubSkillCatalogDisplay({
       (item) => item.kind === "skill" && item.sourceId === source._id,
     );
     if (sourceItems.length === 0) continue;
+    publicSourceRepos.push(source.repo);
 
     for (const [groupIndex, group] of source.displayManifest!.groupings.entries()) {
       const groupItems = group.skills
@@ -151,7 +146,7 @@ export function buildGitHubSkillCatalogDisplay({
   if (orderedSections.length === 0) return null;
   return {
     mode: "grouped",
-    sourceRepos,
+    sourceRepos: Array.from(new Set(publicSourceRepos)),
     sections: orderedSections,
   };
 }

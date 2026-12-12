@@ -36,11 +36,26 @@ migration.
 - Content is owned by a publisher, not directly by a user
 - Audit actor stays user-level
 
+### Organization branding
+
+- Org logos are uploaded by an owner or admin as PNG, JPEG, or WebP files up to
+  2 MB.
+- Uploaded logos are stored in Convex storage and rendered through a cached
+  storage URL; new profiles do not hotlink arbitrary image hosts.
+- Legacy URL-backed images remain readable until an org replaces or removes
+  them.
+
+### Organization profile drafts
+
+Leaving settings with unsaved organization profile changes requires a choice to
+keep editing or discard them. Navigation between settings tabs keeps the draft
+and does not prompt. Reloading or closing the page uses the browser's unsaved
+changes warning; drafts are not persisted across a confirmed departure.
+
 ### Scope of change
 
 - Skills: yes
 - Packages: yes
-- Souls: probably yes, for consistency, even if lower priority in UI
 
 Avoid split models like "skills stay user-owned, packages become org-owned".
 That creates permanent complexity in auth, routes, and migrations.
@@ -103,18 +118,27 @@ Indexes:
 - `by_user`
 - `by_publisher_user`
 
-### Optional: publisher invites
+### Publisher invites
 
-Add later if needed:
+`publisherInvites` is the self-serve path for first-time org membership.
 
-- `publisherInvites`
-- email or GitHub-login based invite target
-- inviter user id
-- target publisher id
-- role
-- token / expiry / status
+Fields:
 
-Keep this out of the first migration if it slows down ownership work.
+- `publisherId`
+- `inviterUserId`
+- `targetHandle`
+- `targetUserId`
+- `role`: `owner | admin | publisher`
+- `status`: `pending | accepted | declined | revoked`
+- `createdAt`
+- `updatedAt`
+- `expiresAt`
+
+Indexes must support bounded manager listing, incoming invite lookup by target
+user or handle, duplicate active invite checks, and expiry pruning. Accepted,
+declined, revoked, and expired invite rows are operational history only; the
+accepted membership row in `publisherMembers` is the authorization source of
+truth.
 
 ## Ownership Changes
 
@@ -125,7 +149,6 @@ Content tables should move to `ownerPublisherId`.
 Affected tables:
 
 - `skills`
-- `souls`
 - `packages`
 - search digest tables
 - slug/name alias tables
@@ -175,8 +198,14 @@ Use dual fields during rollout:
   administer both the current owner and destination publisher. User-to-user skill
   transfers remain recipient-accepted unless the actor controls the destination
   publisher.
-- No ownership transfer path should move a skill while it is hidden, removed,
-  suspicious, or malicious; the artifact must be cleared by moderation first.
+- Ownership transfer paths must not move hidden, removed, suspicious, or
+  malicious skills. The narrow exception is a platform-admin publisher recovery
+  that directly relocates a clean, owner-deleted skill without restoring it. The
+  current hide must have been written by a non-staff owner or publisher admin,
+  proven by the matching `skill.delete` audit event at the current deletion
+  timestamp; the platform admin must explicitly select an active destination,
+  and the audited transfer must include a reason. Moderator, scanner, ban,
+  security, merge, and unknown-provenance hides remain blocked.
 
 ## Naming Rules
 
@@ -184,7 +213,6 @@ Use dual fields during rollout:
 
 - Skill uniqueness: `(ownerPublisherId, slug)`
 - Package uniqueness: `(ownerPublisherId, normalizedName)`
-- Soul uniqueness: `(ownerPublisherId, slug)`
 
 ### Legacy compatibility
 
@@ -205,6 +233,10 @@ Handle reservation must move from user-centric to publisher-centric.
 
 Current reservation logic is anchored to rightful owner user id. Replace with
 publisher-aware reservations so org handles are first-class.
+
+Platform route/system handles such as `admin`, `plugins`, and `skills` are not
+owned by users or orgs. They must be blocked by route reservation policy instead
+of represented as empty publisher rows.
 
 ## Routing
 
@@ -276,6 +308,12 @@ rows. Public member add mutations must not treat personal publishers as
 organizations; remove mutations may only let the linked user clean up stale
 extra membership rows.
 
+Self-serve org membership must be recipient-accepted. Org owners/admins may
+update roles for existing accepted members, but they must not be able to create
+a first membership row for an arbitrary user handle. Direct staff repair paths
+are allowed only through admin-gated tooling that requires a reason and writes
+an audit event.
+
 Skill slug merges are content-management operations. They must authorize through
 publisher ownership, not only `ownerUserId`, so org owners/admins can merge two
 skills owned by the same manageable publisher. Merge aliases must keep both
@@ -296,10 +334,14 @@ migration.
   must include `migrateOwner: true`
 - owner migration requires admin or owner access on both the current publisher
   and the destination publisher
-- migration preserves the skill id, versions, stats, comments, forks, aliases,
+- explicit owner migration may replace the destination publisher's exact-slug
+  historical redirect; a live destination skill with that slug remains a hard
+  collision
+- migration preserves the skill id, versions, stats, forks, aliases,
   search digest identity, and audit history
-- migration writes a `skill.ownership.migrate` audit event; the new version's
-  `createdBy` remains the publishing actor
+- migration writes a `skill.ownership.migrate` audit event, including any
+  replaced destination redirect; the new version's `createdBy` remains the
+  publishing actor
 
 ### Packages
 
@@ -443,22 +485,14 @@ necessary. Keep digest-first reads.
 - backfill digest owner publisher fields
 - backfill alias tables if needed
 
-Production cleanup is handled by `maintenance:repairLegacyPublisherOwnership`.
-It runs in three cursor-batched phases:
-
-1. `users` ensures active users have a linked personal publisher and owner
-   membership.
-2. `skills` patches legacy skills with missing `ownerPublisherId`, plus slug
-   aliases and embeddings. The trigger-wrapped skill patch syncs
-   `skillSearchDigest` and publisher stats.
-3. `packages` patches legacy packages with missing `ownerPublisherId`. The
-   trigger-wrapped package patch syncs package digests and publisher stats.
+Production cleanup uses targeted `maintenance:repairLegacyPublisherOwnershipForUser` canaries.
+It patches one active user at a time across `skills` and `packages`, scheduling
+the next phase when requested.
 
 Run with `dryRun: true` and `scheduleNext: false` before apply. The repair must
-skip deleted, deactivated, and purged users. Dry-runs should report per-row
-conflicts without aborting the whole batch. Apply-mode failures should abort the
-current mutation so Convex rolls back any partial owner projection, trigger-owned
-digest/stat, or content updates for that batch.
+skip deleted, deactivated, and purged users. Apply-mode failures should abort
+the current mutation so Convex rolls back any partial owner projection,
+trigger-owned digest/stat, or content updates for that batch.
 
 ### Phase 3: dual read/write
 

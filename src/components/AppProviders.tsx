@@ -5,8 +5,11 @@ import { convex } from "../convex/client";
 import {
   AUTH_CODE_NO_SESSION_MESSAGE,
   getUserFacingAuthError,
+  isBannedAccountAuthError,
   normalizeAuthErrorMessage,
+  routeToBannedAccountPage as navigateToBannedAccountPage,
 } from "../lib/authErrorMessage";
+import { isCliDeviceUserCode } from "../lib/cliDeviceCode";
 import { clearAuthError, setAuthError, useAuthError } from "../lib/useAuthError";
 import { AuthErrorMessage } from "./AuthErrorMessage";
 import { ClientOnly } from "./ClientOnly";
@@ -19,6 +22,8 @@ function getPendingAuthCode() {
   const url = new URL(window.location.href);
   const code = url.searchParams.get("code");
   if (!code) return null;
+  // Preserve legacy CLI device links; this code is not an OAuth completion.
+  if (isCliDeviceUserCode(code)) return null;
   const isRetry = url.searchParams.get("auth_retry") === "1";
   const retryUrl = new URL(window.location.href);
   retryUrl.searchParams.delete("code");
@@ -31,6 +36,20 @@ function getPendingAuthCode() {
     relativeUrl: `${url.pathname}${url.search}${url.hash}`,
     retryRelativeUrl: `${retryUrl.pathname}${retryUrl.search}${retryUrl.hash}`,
   };
+}
+
+function routeAuthErrorToBannedAccountPage() {
+  if (typeof window === "undefined") return;
+  clearAuthError();
+  navigateToBannedAccountPage();
+}
+
+function handleAuthErrorMessage(message: string) {
+  if (isBannedAccountAuthError(message)) {
+    routeAuthErrorToBannedAccountPage();
+    return;
+  }
+  setAuthError(message);
 }
 
 export function AuthCodeHandler() {
@@ -58,6 +77,7 @@ export function AuthCodeHandler() {
       .then((result) => {
         if (result.signingIn !== false) {
           window.history.replaceState(null, "", pending.relativeUrl);
+          window.dispatchEvent(new Event("clawhub:login-acknowledged"));
           return;
         }
 
@@ -78,8 +98,13 @@ export function AuthCodeHandler() {
               }
             })
             .catch((error) => {
+              const message = getUserFacingAuthError(error, "Sign in failed. Please try again.");
+              if (isBannedAccountAuthError(message)) {
+                routeAuthErrorToBannedAccountPage();
+                return;
+              }
               window.history.replaceState(null, "", pending.relativeUrl);
-              setAuthError(getUserFacingAuthError(error, "Sign in failed. Please try again."));
+              setAuthError(message);
             });
           return;
         }
@@ -88,8 +113,13 @@ export function AuthCodeHandler() {
         setAuthError(AUTH_CODE_NO_SESSION_MESSAGE);
       })
       .catch((error) => {
+        const message = getUserFacingAuthError(error, "Sign in failed. Please try again.");
+        if (isBannedAccountAuthError(message)) {
+          routeAuthErrorToBannedAccountPage();
+          return;
+        }
         window.history.replaceState(null, "", pending.relativeUrl);
-        setAuthError(getUserFacingAuthError(error, "Sign in failed. Please try again."));
+        setAuthError(message);
       });
   }, [signInWithGitHub]);
 
@@ -118,10 +148,16 @@ export function AuthErrorHandler() {
     if (handledErrorRef.current === pending.description) return;
     handledErrorRef.current = pending.description;
 
-    window.history.replaceState(null, "", pending.relativeUrl);
-    setAuthError(
-      normalizeAuthErrorMessage(pending.description, "Sign in failed. Please try again."),
+    const message = normalizeAuthErrorMessage(
+      pending.description,
+      "Sign in failed. Please try again.",
     );
+    if (isBannedAccountAuthError(message)) {
+      routeAuthErrorToBannedAccountPage();
+      return;
+    }
+    window.history.replaceState(null, "", pending.relativeUrl);
+    handleAuthErrorMessage(message);
   }, []);
 
   return null;

@@ -18,8 +18,21 @@ import {
   makeTempConfig,
   mustGetToken,
 } from "./helpers/clawhubCli";
+import { writeE2ECodePluginFixture } from "./helpers/codePluginFixture";
 
 const itIfLiveMutationsAndUserToken = allowLiveMutations() && getUserToken() ? it : it.skip;
+const itIfDisposableLocalAuth = process.env.CLAWHUB_LOCAL_AUTH_DISPOSABLE === "1" ? it : it.skip;
+
+function getLocalRegistry() {
+  const registry = getRegistry();
+  const host = new URL(registry).hostname;
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]" && host !== "::1") {
+    throw new Error(
+      `Unauthenticated permission checks require a local disposable registry, got ${host}.`,
+    );
+  }
+  return registry;
+}
 
 function commandOutput(result: ReturnType<typeof spawnSync>) {
   return `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
@@ -30,100 +43,54 @@ function expectForbiddenCli(result: ReturnType<typeof spawnSync>) {
   expect(commandOutput(result)).toMatch(/Forbidden|not authorized|not allowed|owner/i);
 }
 
-async function writeE2ECodePluginFixture(packageDir: string, packageName: string) {
-  await mkdir(join(packageDir, "dist"), { recursive: true });
-  await writeFile(
-    join(packageDir, "package.json"),
-    `${JSON.stringify(
-      {
-        name: packageName,
-        displayName: `E2E ${packageName}`,
-        version: "1.0.0",
-        description: "Disposable ClawHub production permission e2e plugin fixture.",
-        type: "module",
-        main: "./dist/index.js",
-        openclaw: {
-          extensions: ["./dist/index.js"],
-          compat: { pluginApi: ">=2026.3.24-beta.2" },
-          build: { openclawVersion: "2026.3.24-beta.2" },
-        },
-      },
-      null,
-      2,
-    )}\n`,
-    "utf8",
-  );
-  await writeFile(
-    join(packageDir, "openclaw.plugin.json"),
-    `${JSON.stringify(
-      {
-        id: `${packageName}.plugin`,
-        name: `E2E ${packageName}`,
-        configSchema: { type: "object", properties: {}, additionalProperties: false },
-      },
-      null,
-      2,
-    )}\n`,
-    "utf8",
-  );
-  await writeFile(
-    join(packageDir, "dist", "index.js"),
-    "export default function activate() { return { ok: true }; }\n",
-    "utf8",
-  );
-  await writeFile(
-    join(packageDir, "README.md"),
-    `# ${packageName}\n\nDisposable production permission e2e package. It has no side effects and exists only to prove non-owner package actions are rejected.\n`,
-    "utf8",
-  );
-}
-
 describe("permission boundary e2e", () => {
-  it("rejects unauthenticated protected write endpoints before mutation", async () => {
-    const registry = getRegistry();
-    const cases = [
-      { method: "DELETE", path: `${ApiRoutes.skills}/gifgrep` },
-      { method: "POST", path: `${ApiRoutes.skills}/gifgrep/undelete`, body: {} },
-      {
-        method: "POST",
-        path: `${ApiRoutes.skills}/gifgrep/transfer`,
-        body: { toUserHandle: "openclaw" },
-      },
-      { method: "DELETE", path: `${ApiRoutes.packages}/e2e-nonexistent-permission` },
-      { method: "POST", path: `${ApiRoutes.packages}/e2e-nonexistent-permission/undelete` },
-      {
-        method: "POST",
-        path: `${ApiRoutes.packages}/e2e-nonexistent-permission/transfer`,
-        body: { toOwner: "openclaw" },
-      },
-      {
-        method: "POST",
-        path: `${ApiRoutes.packages}/e2e-nonexistent-permission/trusted-publisher`,
-        body: {
-          repository: "openclaw/clawhub",
-          workflowFilename: "release.yml",
+  itIfDisposableLocalAuth(
+    "rejects unauthenticated protected write endpoints before mutation",
+    async () => {
+      const registry = getLocalRegistry();
+      const cases = [
+        { method: "DELETE", path: `${ApiRoutes.skills}/gifgrep` },
+        { method: "POST", path: `${ApiRoutes.skills}/gifgrep/undelete`, body: {} },
+        {
+          method: "POST",
+          path: `${ApiRoutes.skills}/gifgrep/transfer`,
+          body: { toUserHandle: "openclaw" },
         },
-      },
-      {
-        method: "DELETE",
-        path: `${ApiRoutes.packages}/e2e-nonexistent-permission/trusted-publisher`,
-      },
-      { method: "POST", path: `${ApiRoutes.users}/restore`, body: { handle: "nobody" } },
-      { method: "POST", path: `${ApiRoutes.users}/reclaim`, body: { handle: "nobody" } },
-      { method: "POST", path: `${ApiRoutes.users}/reserve`, body: { handle: "nobody" } },
-      { method: "POST", path: `${ApiRoutes.users}/publisher`, body: { handle: "nobody" } },
-    ] as const;
+        { method: "DELETE", path: `${ApiRoutes.packages}/e2e-nonexistent-permission` },
+        { method: "POST", path: `${ApiRoutes.packages}/e2e-nonexistent-permission/undelete` },
+        {
+          method: "POST",
+          path: `${ApiRoutes.packages}/e2e-nonexistent-permission/transfer`,
+          body: { toOwner: "openclaw" },
+        },
+        {
+          method: "POST",
+          path: `${ApiRoutes.packages}/e2e-nonexistent-permission/trusted-publisher`,
+          body: {
+            repository: "openclaw/clawhub",
+            workflowFilename: "release.yml",
+          },
+        },
+        {
+          method: "DELETE",
+          path: `${ApiRoutes.packages}/e2e-nonexistent-permission/trusted-publisher`,
+        },
+        { method: "POST", path: `${ApiRoutes.users}/reclaim`, body: { handle: "nobody" } },
+        { method: "POST", path: `${ApiRoutes.users}/reserve`, body: { handle: "nobody" } },
+        { method: "POST", path: `${ApiRoutes.users}/publisher`, body: { handle: "nobody" } },
+      ] as const;
 
-    for (const testCase of cases) {
-      const response = await fetchWithRetry(new URL(testCase.path, registry), {
-        method: testCase.method,
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: "body" in testCase ? JSON.stringify(testCase.body) : undefined,
-      });
-      expect(response.status, `${testCase.method} ${testCase.path}`).toBe(401);
-      expect(await response.text()).toMatch(/Unauthorized/i);
-    }
-  });
+      for (const testCase of cases) {
+        const response = await fetchWithRetry(new URL(testCase.path, registry), {
+          method: testCase.method,
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          body: "body" in testCase ? JSON.stringify(testCase.body) : undefined,
+        });
+        expect(response.status, `${testCase.method} ${testCase.path}`).toBe(401);
+        expect(await response.text()).toMatch(/Unauthorized/i);
+      }
+    },
+  );
 
   itIfLiveMutationsAndUserToken(
     "rejects non-owner skill lifecycle and transfer actions",
@@ -261,7 +228,11 @@ describe("permission boundary e2e", () => {
 
       try {
         await mkdir(packageDir, { recursive: true });
-        await writeE2ECodePluginFixture(packageDir, packageName);
+        await writeE2ECodePluginFixture(packageDir, packageName, {
+          description: "Disposable ClawHub production permission e2e plugin fixture.",
+          readme: `# ${packageName}\n\nDisposable production permission e2e package. It has no side effects and exists only to prove non-owner package actions are rejected.\n`,
+          configSchema: { type: "object", properties: {}, additionalProperties: false },
+        });
 
         const publish = spawnSync(
           "bun",

@@ -1,22 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
-import { hashSkillFiles } from "./lib/skills";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { hashSkillFiles } from "./lib/skills/fileHash";
 import { resolveVersionByHash } from "./skills";
 
 vi.mock("@convex-dev/auth/server", () => ({
-  authTables: {},
   getAuthUserId: vi.fn(),
+  authTables: {},
 }));
 
-type WrappedHandler<TArgs, TResult = unknown> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
-const resolveHandler = (
-  resolveVersionByHash as unknown as WrappedHandler<
-    { slug: string; hash: string },
-    { match: { version: string } | null; latestVersion: { version: string } | null } | null
-  >
-)._handler;
+const resolveHandler = getTestHandler<
+  { slug: string; hash: string },
+  { match: { version: string } | null; latestVersion: { version: string } | null } | null
+>(resolveVersionByHash);
 
 function chain<T>(value: T) {
   const q = {
@@ -42,6 +37,8 @@ describe("resolveVersionByHash", () => {
     const skill = {
       _id: "skills:demo",
       slug: "demo",
+      ownerUserId: "users:owner",
+      ownerPublisherId: "publishers:owner",
       latestVersionId: "skillVersions:latest",
     };
     const latestVersion = {
@@ -65,6 +62,14 @@ describe("resolveVersionByHash", () => {
 
     const db = {
       get: vi.fn(async (id: string) => {
+        if (id === "publishers:owner")
+          return {
+            _id: id,
+            kind: "user",
+            handle: "owner",
+            displayName: "Owner",
+            linkedUserId: "users:owner",
+          };
         if (id === latestVersion._id) return latestVersion;
         if (id === matchedVersion._id) return matchedVersion;
         return null;
@@ -75,6 +80,9 @@ describe("resolveVersionByHash", () => {
         }
         if (table === "skillVersionFingerprints") {
           return chain({ take: vi.fn(async () => [fingerprintEntry]) });
+        }
+        if (table === "skillSlugAliases") {
+          return chain({ take: vi.fn(async () => []) });
         }
         throw new Error(`Unexpected table: ${table}`);
       }),

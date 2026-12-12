@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
@@ -7,23 +8,21 @@ vi.mock("@convex-dev/auth/server", () => ({
 
 import { countPublicSkills } from "./skills";
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
-
-const countPublicSkillsHandler = (
-  countPublicSkills as unknown as WrappedHandler<Record<string, never>, number>
-)._handler;
+const countPublicSkillsHandler = getTestHandler<Record<string, never>, number>(countPublicSkills);
 
 describe("skills.countPublicSkills", () => {
-  it("returns precomputed global stats count when available", async () => {
+  it("returns the deduplicated native plus public skills.sh catalog count", async () => {
     const ctx = {
       db: {
         query: vi.fn((table: string) => {
           if (table === "globalStats") {
             return {
               withIndex: () => ({
-                unique: async () => ({ _id: "globalStats:1", activeSkillsCount: 123 }),
+                unique: async () => ({
+                  _id: "globalStats:1",
+                  activeSkillsCount: 123,
+                  activeExternalSkillsCount: 7,
+                }),
               }),
             };
           }
@@ -33,7 +32,7 @@ describe("skills.countPublicSkills", () => {
     };
 
     const result = await countPublicSkillsHandler(ctx, {});
-    expect(result).toBe(123);
+    expect(result).toBe(130);
   });
 
   it("returns zero when the global stats row is missing", async () => {

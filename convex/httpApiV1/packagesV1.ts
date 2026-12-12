@@ -1,13 +1,33 @@
+import type {
+  ApiV1PackageCategoriesBatchRequest,
+  ApiV1PackageSecurityResponse,
+  PackageListItem,
+  PackagePublishMetadata,
+  PackageAppealListStatus,
+  PackageModerationQueueStatus,
+  PackageOfficialMigrationListPhase,
+  PackageReportListStatus,
+  PluginCategorySlug,
+  ServerPackagePublishRequest,
+} from "clawhub-schema";
 import {
-  PackageArtifactBackfillRequestSchema,
+  ApiV1PackageScanBatchRequestSchema,
+  ApiV1PackageScanBatchStatusRequestSchema,
+  ApiV1PackageCategoriesBatchRequestSchema,
+  ApiV1PackageCategoriesBatchResponseSchema,
   ApiV1PackageOfficialMigrationListResponseSchema,
   ApiV1PackageOfficialMigrationResponseSchema,
+  ApiV1PackageValidationReportPageSchema,
   ApiV1PackageModerationStatusResponseSchema,
   ApiV1PackageSecurityResponseSchema,
+  ApiV1PackageVersionPublicationResponseSchema,
+  ApiV1PluginDetailResponseSchema,
+  PackageHardDeleteRequestSchema,
   PackageAppealResolveRequestSchema,
   PackageAppealRequestSchema,
   PackageOfficialMigrationUpsertRequestSchema,
   PackageRepairNameRequestSchema,
+  PackageRepairRuntimeIdRequestSchema,
   PackageReportRequestSchema,
   PackageReportTriageRequestSchema,
   PackageReleaseModerationRequestSchema,
@@ -15,65 +35,141 @@ import {
   PackageTransferRequestSchema,
   PackageTrustedPublisherUpsertRequestSchema,
   PublishTokenMintRequestSchema,
-  isPluginCategorySlug,
   parseArk,
-  type PackagePublishMetadata,
-  type PackageAppealListStatus,
-  type PackageModerationQueueStatus,
-  type PackageOfficialMigrationListPhase,
-  type PackageReportListStatus,
-  type ServerPackagePublishRequest,
 } from "clawhub-schema";
+import { isPluginCategorySlug, isTemplateCategoryFilterSlug } from "clawhub-schema/catalogMetadata";
+import { PACKAGE_CATEGORY_BATCH_LIMIT } from "clawhub-schema/packageLimits";
+import { ApiRoutes } from "clawhub-schema/routes";
+import { normalizeContentType } from "clawhub-schema/textFiles";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { buildDownloadMetricArgs, getDownloadIdentity } from "../downloadMetrics";
 import { getOptionalActiveAuthUserIdFromAction } from "../lib/access";
-import { getOptionalApiTokenUserId } from "../lib/apiTokenAuth";
-import { parseClawPack, sha256Base64, sha256Hex } from "../lib/clawpack";
+import { getOptionalApiTokenUserId, requireApiTokenUser } from "../lib/apiTokenAuth";
+import { isEffectivelyOfficialSkill, isSkillOfficial } from "../lib/badges";
+import {
+  PLUGIN_CATALOG_CURSOR_PREFIX,
+  type CatalogSearchEntry,
+  compareCatalogItemsForSort,
+  compareCatalogSearchEntries,
+  encodePluginCatalogCursor,
+  finalizeCatalogSource,
+  initCatalogSource,
+  mergeCatalogSources,
+  type CatalogSourceCursorState,
+  type PackagePageCursorState,
+  type PluginCatalogCursorState,
+  type RecommendedFallbackSort,
+  type UnifiedCatalogCursorState,
+} from "../lib/catalogPage";
+import { recordCatalogSearchObservation } from "../lib/catalogSearchObservations";
+import { parseClawPack, sha256Base64 } from "../lib/clawpack";
+import { areDownloadMetricsPaused } from "../lib/downloadMetricsSwitch";
+import { runActionRef, runMutationRef, runQueryRef } from "../lib/functionRefs";
 import {
   fetchGitHubRepositoryIdentity,
+  GitHubActionsOidcJwksUnavailableError,
   verifyGitHubActionsTrustedPublishJwt,
 } from "../lib/githubActionsOidc";
+import { sha256Hex } from "../lib/hash";
 import { corsHeaders, mergeHeaders } from "../lib/httpHeaders";
 import { applyRateLimit } from "../lib/httpRateLimit";
-import { tryNormalizePackageName } from "../lib/packageRegistry";
+import { parseStrictBooleanQueryParam as parseBooleanQueryParam } from "../lib/httpUtils";
+import { verifyOpenClawPublishAuthorization } from "../lib/openClawPublishAuthorization";
+import { streamClawPackRelease } from "../lib/packageArchiveHttp";
+import { toReleaseArtifact } from "../lib/packageArtifacts";
 import {
-  getPackageDownloadSecurityBlock,
-  isPackageReleaseTrustStale,
-  getPackageTrustReasons,
-  resolvePackageReleaseScanStatus,
-} from "../lib/packageSecurity";
+  assertClawPackPublicationIdentity,
+  buildPackagePublishRequestFromClawPack,
+  bytesToArrayBuffer,
+  defaultStoredPackageContentType,
+  settlePackageFileStores,
+  storeRequestPackageBlob,
+} from "../lib/packageClawpackPublish";
+import {
+  readPackageDetailForRequest,
+  readPackageVersionForRequest,
+  resolvePackageTags,
+} from "../lib/packageHttpRead";
+import { tryNormalizePackageName } from "../lib/packageReadName";
+import {
+  toPackageMetadataResponse,
+  toPackageVersionResponse,
+  type PublicPackageDocLike,
+  type ReleaseLike,
+} from "../lib/packageReadProjection";
+import { toPackageReleaseSecurityResponse } from "../lib/packageReleaseSecurityResponse";
+import { getPackageDownloadSecurityBlock } from "../lib/packageSecurity";
+import { readInitialPublicPluginPage } from "../lib/pluginBrowseRead";
+import { getPluginBrowseSnapshotKind } from "../lib/pluginBrowseSnapshot";
+import {
+  PLUGIN_CONNECTORS,
+  searchPluginConnections,
+  type PluginConnector,
+} from "../lib/pluginConnections";
+import {
+  getPluginDiscoveryCategories,
+  PLUGIN_DISCOVERY_CACHE_CONTROL,
+} from "../lib/pluginDiscovery";
+import type { PublicPublisher } from "../lib/public";
 import {
   getClawPackSizeError,
   getPackageMultipartSizeError,
   getPublishFileSizeError,
-  getPublishTotalSizeError,
   isPackageMultipartUploadTooLarge,
   MAX_CLAWPACK_BYTES,
   MAX_PUBLISH_FILE_BYTES,
-  MAX_PUBLISH_TOTAL_BYTES,
 } from "../lib/publishLimits";
-import { getPublicSkillFileAccessBlock, isSkillVersionForSkill } from "../lib/skillFileAccess";
-import { isMacJunkPath, isTextFile } from "../lib/skills";
-import { buildDeterministicPackageZip } from "../lib/skillZip";
-import { generateToken, hashToken } from "../lib/tokens";
 import {
+  getPublicSkillVersionAccessBlock,
+  getPublicSkillVersionDownloadBlock,
+  getSkillFileModerationInfoFromSkill,
+} from "../lib/skillFileAccess";
+import type { PublicSkillVersionSelection } from "../lib/skills/publicVersions";
+import { isMacJunkPath } from "../lib/skills/skillMarkdown";
+import {
+  buildDeterministicPackageZip,
+  buildMergedExportZip,
+  validateFilePath,
+  type MergedExportManifestEntry,
+} from "../lib/skillZip";
+import { readBoundedPackageBlob } from "../lib/storageText";
+import { isTemplateDetailRequest, templateDetailViewResponse } from "../lib/templateDetailView";
+import { toPublicPackageFamily } from "../lib/templateStorage";
+import { generateToken, hashToken } from "../lib/tokens";
+import { managedMcpV1Handler } from "./managedMcpV1";
+import {
+  readOptionalJson,
+  optionalStringField,
+  resolveVersionPathTarget,
+  hasVersionDeleteSelector,
+  versionDeleteRouteGuidance,
+  chunkedParallel,
   MAX_RAW_FILE_BYTES,
   getPathSegments,
   json,
+  moderationDecisionResponse,
+  parsePackagePathSegments,
   publicApiOrigin,
-  resolveTagsBatch,
+  resolvePublicSkillVersions,
   requireApiTokenUserOrResponse,
   requireAdminOrResponse,
+  requireModeratorOrResponse,
   requirePackagePublishAuthOrResponse,
-  safeStoredTextFileResponse,
+  contentDispositionAttachment,
+  safeStoredFilePreviewResponse,
+  safeStoredFileResponse,
   softDeleteErrorToResponse,
+  ambiguousSkillSlugResponse,
+  type AmbiguousSkillSlugChoice,
   formatAuthzMessage,
   formatUserFacingErrorMessage,
   text,
   toOptionalNumber,
+  transientConvexErrorResponse,
 } from "./shared";
+
 const apiRefs = api as unknown as {
   packages: {
     listPublicPage: unknown;
@@ -88,22 +184,31 @@ const apiRefs = api as unknown as {
 };
 const internalRefs = internal as unknown as {
   packages: {
+    listPluginDiscoveryCategoryInternal: unknown;
+    countPublicPluginsInternal: unknown;
     getByNameForViewerInternal: unknown;
+    hasMissingRecommendationScoresInternal: unknown;
+    listPluginExportPageInternal: unknown;
+    listPluginValidationReportPageInternal: unknown;
     listPageForViewerInternal: unknown;
     searchForViewerInternal: unknown;
     listVersionsForViewerInternal: unknown;
     getPackageByNameInternal: unknown;
+    hardDeleteForAdminInternal: unknown;
     getTrustedPublisherByPackageIdInternal: unknown;
     getVersionByNameForViewerInternal: unknown;
+    resolveVersionCategoriesBatchInternal: unknown;
     getVersionSecurityByNameForViewerInternal: unknown;
     publishPackageForUserInternal: unknown;
     publishPackageForTrustedPublisherInternal: unknown;
     setTrustedPublisherForUserInternal: unknown;
     transferPackageOwnerForUserInternal: unknown;
     deleteTrustedPublisherForUserInternal: unknown;
-    getReleasesByIdsInternal: unknown;
-    getReleaseByPackageAndVersionInternal: unknown;
-    getReleaseByIdInternal: unknown;
+    deleteOwnedReleaseForUserInternal: unknown;
+    restoreOwnedReleaseForUserInternal: unknown;
+    getTagsForViewerInternal: unknown;
+    getReleaseForViewerInternal: unknown;
+    getPublicReleaseSelectionsInternal: unknown;
     insertAuditLogInternal: unknown;
     recordPackageDownloadInternal: unknown;
     recordPackageInstallInternal: unknown;
@@ -121,8 +226,8 @@ const internalRefs = internal as unknown as {
     resolvePackageAppealForUserInternal: unknown;
     listOfficialPluginMigrationsInternal: unknown;
     upsertOfficialPluginMigrationForUserInternal: unknown;
-    backfillPackageArtifactKindsInternal: unknown;
     listPackageModerationQueueInternal: unknown;
+    setPackageFeaturedForUserInternal: unknown;
   };
   downloadMetrics: {
     recordDownloadMetricInternal: unknown;
@@ -133,17 +238,25 @@ const internalRefs = internal as unknown as {
   uploads: {
     consumePackagePublishUploadTicketInternal: unknown;
   };
+  publicSkillVersions: {
+    getPublicVersionSelectionInternal: unknown;
+  };
   skills: {
+    getPublicVersionSelectionInternal: unknown;
     getSkillBySlugInternal: unknown;
+    hasMissingPackageCatalogRecommendationScoresInternal: unknown;
     searchPackageCatalogForHttpInternal: unknown;
-    getVersionByIdInternal: unknown;
-    getVersionBySkillAndVersionInternal: unknown;
   };
   publishers: {
     getByHandleInternal: unknown;
   };
   securityScan: {
     requestPackageRescanForUserInternal: unknown;
+    enqueueBulkPackageRescanBatchForAdminInternal: unknown;
+    getBulkPackageRescanBatchStatusForAdminInternal: unknown;
+  };
+  publishAttempts: {
+    getPackagePublishAttemptStatusInternal: unknown;
   };
 };
 
@@ -152,6 +265,8 @@ function packageOperationErrorToResponse(
   headers: HeadersInit,
   fallback = "Package operation failed",
 ) {
+  const transient = transientConvexErrorResponse(error, headers);
+  if (transient) return transient;
   const message = formatUserFacingErrorMessage(error, fallback);
   const lower = message.toLowerCase();
   if (lower.includes("unauthorized"))
@@ -162,50 +277,16 @@ function packageOperationErrorToResponse(
   return text(message, 400, headers);
 }
 
-async function readOptionalJson(request: Request): Promise<unknown> {
-  const raw = await request.text();
-  if (!raw.trim()) return undefined;
-  return JSON.parse(raw) as unknown;
-}
-
-function optionalStringField(value: unknown, key: string): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const field = (value as Record<string, unknown>)[key];
-  return typeof field === "string" ? field : undefined;
-}
-
-function isTransientConvexContentionMessage(message: string) {
-  const lower = message.toLowerCase();
-  return (
-    lower.includes("optimistic concurrency") ||
-    lower.includes("write conflict") ||
-    (/documents read from or written to the ".+" table changed/.test(lower) &&
-      lower.includes("while this mutation was being run"))
-  );
-}
-
-function packagePublishErrorToResponse(error: unknown, headers: HeadersInit) {
-  const message = formatUserFacingErrorMessage(error, "Publish failed");
-  if (!isTransientConvexContentionMessage(message)) {
-    return text(message, 400, headers);
-  }
-  return text(
-    `Transient ClawHub write contention. Package validation was not the cause; retrying usually succeeds. ${message}`,
-    503,
-    mergeHeaders(headers, { "Retry-After": "1" }),
-  );
-}
-
-async function runQueryRef<T>(ctx: ActionCtx, ref: unknown, args: unknown): Promise<T> {
-  return (await ctx.runQuery(ref as never, args as never)) as T;
-}
-
-async function runActionRef<T>(ctx: ActionCtx, ref: unknown, args: unknown): Promise<T> {
-  return (await ctx.runAction(ref as never, args as never)) as T;
-}
-
-async function runMutationRef<T>(ctx: ActionCtx, ref: unknown, args: unknown): Promise<T> {
-  return (await ctx.runMutation(ref as never, args as never)) as T;
+function packagePublishErrorToResponse(
+  error: unknown,
+  headers: HeadersInit,
+  options: { outcomeUnknown: boolean },
+) {
+  // After dispatch the publish action may have committed before the failure
+  // surfaced; say so instead of implying nothing happened.
+  const transient = transientConvexErrorResponse(error, headers, options);
+  if (transient) return transient;
+  return text(formatUserFacingErrorMessage(error, "Publish failed"), 400, headers);
 }
 
 async function getOptionalViewerUserIdForRequest(ctx: ActionCtx, request: Request) {
@@ -221,17 +302,76 @@ async function getOptionalViewerUserIdForRequest(ctx: ActionCtx, request: Reques
   }
 }
 
-function normalizeCapabilityTagSegment(value: string) {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+const PACKAGE_FAMILY_VALUES = ["skill", "code-plugin", "bundle-plugin", "template"] as const;
+const PLUGIN_EXPORT_FAMILY_VALUES = ["code-plugin", "bundle-plugin"] as const;
+const PACKAGE_CHANNEL_VALUES = ["official", "community", "private"] as const;
+
+const PACKAGE_LIST_SORT_VALUES = [
+  "updated",
+  "recommended",
+  "downloads",
+  "installs",
+  "trending",
+] as const;
+const PACKAGE_SCAN_STATUS_VALUES = [
+  "clean",
+  "suspicious",
+  "malicious",
+  "pending",
+  "not-run",
+] as const;
+const LEGACY_PLUGIN_CATEGORY_FILTER_ALIASES = {
+  "mcp-tooling": "tools",
+  data: "tools",
+  observability: "gateway",
+  automation: "tools",
+  deployment: "gateway",
+  "dev-tools": "runtime",
+} as const satisfies Record<string, PluginCategorySlug>;
+// Sparse live-badge filters return continuations rather than draining the whole
+// registry inside one public HTTP action.
+const MAX_OFFICIAL_FILTER_PAGES_PER_SOURCE = 5;
+const MAX_PLUGIN_EXPORT_FILE_COUNT = 10_000;
+const MAX_PLUGIN_EXPORT_PAGE_LIMIT = 250;
+const DEFAULT_PLUGIN_EXPORT_PAGE_LIMIT = 250;
+const MAX_PLUGIN_EXPORT_TOTAL_BYTES = 256 * 1024 * 1024;
+
+function resolvePluginCategoryFilter(value: string | undefined): PluginCategorySlug | undefined {
+  if (!value) return undefined;
+  if (isPluginCategorySlug(value)) return value;
+  if (!Object.hasOwn(LEGACY_PLUGIN_CATEGORY_FILTER_ALIASES, value)) return undefined;
+  return LEGACY_PLUGIN_CATEGORY_FILTER_ALIASES[
+    value as keyof typeof LEGACY_PLUGIN_CATEGORY_FILTER_ALIASES
+  ];
 }
 
-const PACKAGE_FAMILY_VALUES = ["skill", "code-plugin", "bundle-plugin"] as const;
-const PACKAGE_CHANNEL_VALUES = ["official", "community", "private"] as const;
-const PACKAGE_LIST_SORT_VALUES = ["updated", "downloads"] as const;
+function resolvePackageCategoryFilter(value: string | undefined, family: string | undefined) {
+  if (!value) return undefined;
+  // Includes the removed slugs that unrewritten listings and released clients still use.
+  if (family === "template") return isTemplateCategoryFilterSlug(value) ? value : undefined;
+  return resolvePluginCategoryFilter(value);
+}
+
+function parseExcludedScanStatuses(value: string | null) {
+  if (!value) return { ok: true as const, value: undefined };
+  const statuses = [
+    ...new Set(
+      value
+        .split(",")
+        .map((status) => status.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const invalid = statuses.find(
+    (status) =>
+      !PACKAGE_SCAN_STATUS_VALUES.includes(status as (typeof PACKAGE_SCAN_STATUS_VALUES)[number]),
+  );
+  if (invalid) return { ok: false as const, message: `Invalid excludeScanStatus: ${invalid}` };
+  return {
+    ok: true as const,
+    value: statuses as Array<(typeof PACKAGE_SCAN_STATUS_VALUES)[number]>,
+  };
+}
 
 function invalidQueryParamMessage(name: string) {
   return `Invalid ${name} query parameter`;
@@ -246,79 +386,6 @@ function parseEnumQueryParam<const T extends readonly string[]>(
   const value = params.get(name)?.trim() ?? "";
   if ((allowed as readonly string[]).includes(value)) return { ok: true, value };
   return { ok: false, message: invalidQueryParamMessage(name) };
-}
-
-function parseBooleanQueryParam(
-  params: URLSearchParams,
-  name: string,
-): { ok: true; value: boolean | undefined } | { ok: false; message: string } {
-  if (!params.has(name)) return { ok: true, value: undefined };
-  const value = params.get(name)?.trim().toLowerCase() ?? "";
-  if (value === "true" || value === "1") return { ok: true, value: true };
-  if (value === "false" || value === "0") return { ok: true, value: false };
-  return { ok: false, message: invalidQueryParamMessage(name) };
-}
-
-function getCapabilityTagFromQueryParams(params: URLSearchParams) {
-  const explicit = params.get("capabilityTag")?.trim();
-  if (explicit) return explicit;
-
-  const target = params.get("target")?.trim() || params.get("hostTarget")?.trim();
-  if (target) return `host:${normalizeCapabilityTagSegment(target)}`;
-
-  const os = params.get("os")?.trim();
-  if (os) return `host-os:${normalizeCapabilityTagSegment(os)}`;
-
-  const arch = params.get("arch")?.trim();
-  if (arch) return `host-arch:${normalizeCapabilityTagSegment(arch)}`;
-
-  const libc = params.get("libc")?.trim();
-  if (libc) return `host-libc:${normalizeCapabilityTagSegment(libc)}`;
-
-  const externalService = params.get("externalService")?.trim();
-  if (externalService) return `external-service:${normalizeCapabilityTagSegment(externalService)}`;
-
-  const binary = params.get("binary")?.trim();
-  if (binary) return `binary:${normalizeCapabilityTagSegment(binary)}`;
-
-  const osPermission = params.get("osPermission")?.trim();
-  if (osPermission) return `os-permission:${normalizeCapabilityTagSegment(osPermission)}`;
-
-  const artifactKind = params.get("artifactKind")?.trim();
-  if (artifactKind === "legacy-zip" || artifactKind === "npm-pack") {
-    return `artifact:${artifactKind}`;
-  }
-  if (params.has("artifactKind")) return { error: invalidQueryParamMessage("artifactKind") };
-  const npmMirror = parseBooleanQueryParam(params, "npmMirror");
-  if (!npmMirror.ok) return { error: npmMirror.message };
-  if (npmMirror.value) return "npm-mirror:available";
-  const requiresBrowser = parseBooleanQueryParam(params, "requiresBrowser");
-  if (!requiresBrowser.ok) return { error: requiresBrowser.message };
-  if (requiresBrowser.value) return "requires:browser";
-  const requiresDesktop = parseBooleanQueryParam(params, "requiresDesktop");
-  if (!requiresDesktop.ok) return { error: requiresDesktop.message };
-  if (requiresDesktop.value) return "requires:desktop";
-  const requiresNativeDeps = parseBooleanQueryParam(params, "requiresNativeDeps");
-  if (!requiresNativeDeps.ok) return { error: requiresNativeDeps.message };
-  if (requiresNativeDeps.value) return "requires:native-deps";
-  const nativeDeps = parseBooleanQueryParam(params, "nativeDeps");
-  if (!nativeDeps.ok) return { error: nativeDeps.message };
-  if (nativeDeps.value) return "requires:native-deps";
-  const requiresExternalService = parseBooleanQueryParam(params, "requiresExternalService");
-  if (!requiresExternalService.ok) return { error: requiresExternalService.message };
-  if (requiresExternalService.value) {
-    return "requires:external-service";
-  }
-  const requiresBinary = parseBooleanQueryParam(params, "requiresBinary");
-  if (!requiresBinary.ok) return { error: requiresBinary.message };
-  if (requiresBinary.value) return "requires:binary";
-  const requiresOsPermission = parseBooleanQueryParam(params, "requiresOsPermission");
-  if (!requiresOsPermission.ok) return { error: requiresOsPermission.message };
-  if (requiresOsPermission.value) return "requires:os-permission";
-  const environmentDeclared = parseBooleanQueryParam(params, "environmentDeclared");
-  if (!environmentDeclared.ok) return { error: environmentDeclared.message };
-  if (environmentDeclared.value) return "environment:declared";
-  return undefined;
 }
 
 function parsePackageModerationQueueStatus(
@@ -386,13 +453,14 @@ function parsePackageOfficialMigrationPhase(
 }
 
 type PackageListQueryArgs = {
-  family?: "skill" | "code-plugin" | "bundle-plugin";
+  family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
   channel?: "official" | "community" | "private";
   isOfficial?: boolean;
   highlightedOnly?: boolean;
-  executesCode?: boolean;
-  capabilityTag?: string;
   category?: string;
+  topic?: string;
+  officialFirst?: boolean;
+  excludedScanStatuses?: Array<(typeof PACKAGE_SCAN_STATUS_VALUES)[number]>;
   sort?: (typeof PACKAGE_LIST_SORT_VALUES)[number];
   viewerUserId?: Id<"users">;
   paginationOpts: { cursor: string | null; numItems: number };
@@ -403,12 +471,13 @@ type SkillPackageDocLike = {
   slug: string;
   displayName: string;
   summary?: string | null;
+  topics?: string[];
   latestVersionId?: Id<"skillVersions">;
   tags: Record<string, Id<"skillVersions">>;
   stats?: unknown;
   createdAt: number;
   updatedAt: number;
-  badges?: { official?: unknown };
+  badges?: Doc<"skills">["badges"];
 };
 
 type SkillVersionLike = {
@@ -425,43 +494,24 @@ type SkillVersionLike = {
     contentType?: string;
   }>;
   softDeletedAt?: number;
+  publicationStatus?: "pending" | "published" | "blocked";
 };
 
-type ReleaseLike = {
-  _id: Id<"packageReleases">;
-  version: string;
+type PluginExportFamily = (typeof PLUGIN_EXPORT_FAMILY_VALUES)[number];
+
+type PluginExportDigest = {
+  packageId: Id<"packages">;
+  name: string;
+  displayName: string;
+  family: PluginExportFamily;
+  latestReleaseId?: Id<"packageReleases">;
+  latestVersion?: string | null;
   createdAt: number;
-  changelog: string;
-  distTags?: string[];
-  files: Array<{
-    path: string;
-    size: number;
-    sha256: string;
-    storageId: Id<"_storage">;
-    contentType?: string;
-  }>;
-  compatibility?: Doc<"packageReleases">["compatibility"];
-  capabilities?: Doc<"packageReleases">["capabilities"];
-  verification?: Doc<"packageReleases">["verification"];
-  extractedPackageJson?: Doc<"packageReleases">["extractedPackageJson"];
-  sha256hash?: string;
-  vtAnalysis?: Doc<"packageReleases">["vtAnalysis"];
-  skillSpectorAnalysis?: Doc<"packageReleases">["skillSpectorAnalysis"];
-  llmAnalysis?: Doc<"packageReleases">["llmAnalysis"];
-  staticScan?: Doc<"packageReleases">["staticScan"];
-  manualModeration?: Doc<"packageReleases">["manualModeration"];
-  integritySha256?: string;
-  artifactKind?: Doc<"packageReleases">["artifactKind"];
-  clawpackStorageId?: Doc<"packageReleases">["clawpackStorageId"];
-  clawpackSha256?: string;
-  clawpackSize?: number;
-  clawpackFormat?: "tgz";
-  npmIntegrity?: string;
-  npmShasum?: string;
-  npmTarballName?: string;
-  npmUnpackedSize?: number;
-  npmFileCount?: number;
-  softDeletedAt?: number;
+  updatedAt: number;
+  stats?: Record<string, unknown> | null;
+  ownerUserId: Id<"users">;
+  ownerHandle?: string | null;
+  ownerDisplayName?: string | null;
 };
 
 type PackageTrustedPublisherLike = {
@@ -491,11 +541,6 @@ type AdminRepairPackageLike = Pick<
 >;
 
 type RepairOwnerPublisherLike = Pick<Doc<"publishers">, "_id" | "handle" | "deletedAt">;
-
-function toVisibleRelease(release: ReleaseLike | null) {
-  if (!release || ("softDeletedAt" in release && release.softDeletedAt !== undefined)) return null;
-  return release;
-}
 
 function toPublicTrustedPublisher(trustedPublisher: PackageTrustedPublisherLike | null) {
   if (!trustedPublisher) return null;
@@ -534,77 +579,6 @@ function normalizePublisherHandleInput(value: string | undefined) {
 
 function getReleaseSecurityBlock(release: ReleaseLike) {
   return getPackageDownloadSecurityBlock(release);
-}
-
-function toReleaseArtifact(release: ReleaseLike, packageName?: string) {
-  if (release.artifactKind === "npm-pack") {
-    return {
-      kind: "npm-pack" as const,
-      sha256: release.clawpackSha256,
-      size: release.clawpackSize,
-      format: release.clawpackFormat ?? "tgz",
-      npmIntegrity: release.npmIntegrity,
-      npmShasum: release.npmShasum,
-      npmTarballName: release.npmTarballName,
-      npmUnpackedSize: release.npmUnpackedSize,
-      npmFileCount: release.npmFileCount,
-    };
-  }
-  const sha256 = release.sha256hash;
-  return {
-    kind: "legacy-zip" as const,
-    ...(sha256 ? { sha256 } : {}),
-    format: "zip",
-    source: "clawhub" as const,
-    artifactKind: "legacy-zip" as const,
-    ...(sha256 ? { artifactSha256: sha256 } : {}),
-    packageName,
-    version: release.version,
-  };
-}
-
-function packageReleaseArtifactSha256(release: ReleaseLike) {
-  if (release.artifactKind === "npm-pack") {
-    return release.sha256hash ?? release.clawpackSha256 ?? null;
-  }
-  return release.sha256hash ?? null;
-}
-
-function toPackageReleaseSecurityResponse(params: {
-  pkg: PublicPackageDocLike;
-  release: ReleaseLike;
-}) {
-  const scanStatus = resolvePackageReleaseScanStatus(params.release);
-  const artifactSha256 = packageReleaseArtifactSha256(params.release);
-  const packageBlockedFromDownload = params.pkg.publicDownloadBlocked === true;
-  const reasons = getPackageTrustReasons(params.release, scanStatus);
-  if (packageBlockedFromDownload) reasons.push("package:malicious");
-  return {
-    package: {
-      name: params.pkg.name,
-      displayName: params.pkg.displayName,
-      family: params.pkg.family,
-    },
-    release: {
-      releaseId: params.release._id,
-      version: params.release.version,
-      artifactKind: params.release.artifactKind ?? null,
-      ...(artifactSha256 ? { artifactSha256 } : {}),
-      ...(params.release.npmIntegrity ? { npmIntegrity: params.release.npmIntegrity } : {}),
-      ...(params.release.npmShasum ? { npmShasum: params.release.npmShasum } : {}),
-      ...(params.release.npmTarballName ? { npmTarballName: params.release.npmTarballName } : {}),
-      createdAt: params.release.createdAt,
-    },
-    trust: {
-      scanStatus,
-      moderationState: params.release.manualModeration?.state ?? null,
-      blockedFromDownload:
-        packageBlockedFromDownload || getPackageDownloadSecurityBlock(params.release) !== null,
-      reasons,
-      pending: scanStatus === "pending" || scanStatus === "not-run",
-      stale: isPackageReleaseTrustStale(params.release),
-    },
-  };
 }
 
 function encodePackagePath(name: string) {
@@ -647,141 +621,15 @@ function releaseArtifactUrls(request: Request, packageName: string, release: Rel
   };
 }
 
-async function streamClawPackRelease(
-  ctx: ActionCtx,
-  request: Request,
-  rateHeaders: HeadersInit,
-  pkg: PublicPackageDocLike,
-  release: ReleaseLike,
-  viewerUserId: Id<"users"> | null,
-  statKind: "download" | "install" = "download",
-) {
-  const securityBlock = getReleaseSecurityBlock(release);
-  if (securityBlock) return text(securityBlock.message, securityBlock.status, rateHeaders);
-  if (release.artifactKind !== "npm-pack" || !release.clawpackStorageId) {
-    return text("ClawPack artifact not found", 404, rateHeaders);
-  }
-  const blob = await ctx.storage.get(release.clawpackStorageId);
-  if (!blob) return text("ClawPack artifact not found", 404, rateHeaders);
-  try {
-    if (statKind === "install") {
-      await runMutationRef(ctx, internalRefs.packages.recordPackageInstallInternal, {
-        packageId: pkg._id,
-      });
-    }
-
-    const identity = getDownloadIdentity(request, viewerUserId ? String(viewerUserId) : null);
-    if (identity) {
-      await runMutationRef(
-        ctx,
-        internalRefs.downloadMetrics.recordDownloadMetricInternal,
-        await buildDownloadMetricArgs({
-          target: { kind: "package", id: pkg._id },
-          identity,
-          now: Date.now(),
-        }),
-      );
-    }
-  } catch {
-    // Best-effort metric path; never fail package downloads.
-  }
-  const headers: Record<string, string> = {
-    "Content-Type": "application/octet-stream",
-    "Content-Disposition": `attachment; filename="${release.npmTarballName ?? `${pkg.name.replaceAll("/", "-")}-${release.version}.tgz`}"`,
-    "X-ClawHub-Artifact-Type": "npm-pack-tarball",
-  };
-  if (release.clawpackSha256) {
-    headers.ETag = `"sha256:${release.clawpackSha256}"`;
-    headers["X-ClawHub-Artifact-Sha256"] = release.clawpackSha256;
-  }
-  if (release.npmIntegrity) headers["X-ClawHub-Npm-Integrity"] = release.npmIntegrity;
-  if (release.npmShasum) headers["X-ClawHub-Npm-Shasum"] = release.npmShasum;
-  return new Response(blob, {
-    status: 200,
-    headers: mergeHeaders(rateHeaders, headers, corsHeaders()),
-  });
-}
-
-async function resolvePackageTags(
-  ctx: ActionCtx,
-  tags: Record<string, Id<"packageReleases">>,
-): Promise<Record<string, string>> {
-  const releaseIds = Object.values(tags);
-  if (releaseIds.length === 0) return {};
-  const releases = await runQueryRef<ReleaseLike[]>(
-    ctx,
-    internalRefs.packages.getReleasesByIdsInternal,
-    {
-      releaseIds,
-    },
-  );
-  const byId = new Map(releases.map((release) => [release._id, release.version]));
-  return Object.fromEntries(
-    Object.entries(tags)
-      .map(([tag, releaseId]) => [tag, byId.get(releaseId)])
-      .filter((entry): entry is [string, string] => Boolean(entry[1])),
-  );
-}
-
-type CatalogListItem = {
-  name: string;
-  displayName: string;
-  family: "skill" | "code-plugin" | "bundle-plugin";
-  runtimeId?: string | null;
-  channel: "official" | "community" | "private";
-  isOfficial: boolean;
-  summary?: string | null;
-  ownerHandle?: string | null;
-  createdAt: number;
-  updatedAt: number;
-  latestVersion?: string | null;
-  capabilityTags?: string[];
-  executesCode?: boolean;
-  verificationTier?: string | null;
-  stats?: { downloads: number; installs: number; stars: number; versions: number };
-};
-
-type CatalogSearchEntry = {
-  score: number;
-  rankTier?: number;
-  package: CatalogListItem;
-};
-
-type CatalogSourceCursorState = {
-  cursor: string | null;
-  offset: number;
-  pageSize: number | null;
-  done: boolean;
-};
-
-type UnifiedCatalogCursorState = {
-  packages: CatalogSourceCursorState;
-  skills: CatalogSourceCursorState;
-};
-
-type PluginCatalogCursorState = {
-  codePlugins: CatalogSourceCursorState;
-  bundlePlugins: CatalogSourceCursorState;
-};
-
-type CatalogPageResult<T> = {
-  page: T[];
-  isDone: boolean;
-  continueCursor: string;
-};
-
-type CatalogSourceState<T> = {
-  state: CatalogSourceCursorState;
-  page: CatalogPageResult<T> | null;
-  pageCursor: string | null;
-  index: number;
+type CatalogListItem = PackageListItem & {
+  ownerOfficial?: boolean;
 };
 
 const UNIFIED_CATALOG_CURSOR_PREFIX = "pkgcatalog:";
-const PLUGIN_CATALOG_CURSOR_PREFIX = "pkgplugins:";
 const LEGACY_PLUGIN_SEARCH_CURSOR_PREFIX = "pkgpluginsearch:";
 const SKILL_CATALOG_CURSOR_PREFIX = "skillcat:";
 const PACKAGE_PAGE_CURSOR_PREFIX = "pkgpage:";
+const RECOMMENDED_FALLBACK_SORT = "downloads" as const;
 const CATALOG_CURSOR_PREFIXES = [
   UNIFIED_CATALOG_CURSOR_PREFIX,
   PLUGIN_CATALOG_CURSOR_PREFIX,
@@ -790,8 +638,31 @@ const CATALOG_CURSOR_PREFIXES = [
   PACKAGE_PAGE_CURSOR_PREFIX,
 ];
 
+function normalizeRecommendedFallbackSort(value: unknown): RecommendedFallbackSort | undefined {
+  if (value === "installs") return "downloads";
+  return value === "updated" || value === RECOMMENDED_FALLBACK_SORT ? value : undefined;
+}
+
 function defaultCatalogSourceCursorState(): CatalogSourceCursorState {
   return { cursor: null, offset: 0, pageSize: null, done: false };
+}
+
+function readObjectField(input: unknown, field: string): unknown {
+  if (input === null || typeof input !== "object") return undefined;
+  return Object.getOwnPropertyDescriptor(input, field)?.value;
+}
+
+function normalizeCatalogSourceCursorState(input: unknown): CatalogSourceCursorState {
+  const cursor = readObjectField(input, "cursor");
+  const offset = readObjectField(input, "offset");
+  const pageSize = readObjectField(input, "pageSize");
+  const done = readObjectField(input, "done");
+  return {
+    cursor: typeof cursor === "string" ? cursor : null,
+    offset: typeof offset === "number" && offset > 0 ? offset : 0,
+    pageSize: typeof pageSize === "number" && pageSize > 0 ? pageSize : null,
+    done: done === true,
+  };
 }
 
 function encodeUnifiedCatalogCursor(state: UnifiedCatalogCursorState) {
@@ -813,20 +684,17 @@ function decodeUnifiedCatalogCursor(raw: string | null | undefined): UnifiedCata
     };
   }
   try {
-    const parsed = JSON.parse(
-      raw.slice(UNIFIED_CATALOG_CURSOR_PREFIX.length),
-    ) as Partial<UnifiedCatalogCursorState>;
-    const normalize = (
-      input: Partial<CatalogSourceCursorState> | undefined,
-    ): CatalogSourceCursorState => ({
-      cursor: typeof input?.cursor === "string" ? input.cursor : null,
-      offset: typeof input?.offset === "number" && input.offset > 0 ? input.offset : 0,
-      pageSize: typeof input?.pageSize === "number" && input.pageSize > 0 ? input.pageSize : null,
-      done: input?.done === true,
-    });
+    const parsed: unknown = JSON.parse(raw.slice(UNIFIED_CATALOG_CURSOR_PREFIX.length));
+    const recommendedFallbackValue = readObjectField(parsed, "recommendedFallback");
+    const resetLegacyInstallCursorState = recommendedFallbackValue === "installs";
     return {
-      packages: normalize(parsed.packages),
-      skills: normalize(parsed.skills),
+      packages: resetLegacyInstallCursorState
+        ? defaultCatalogSourceCursorState()
+        : normalizeCatalogSourceCursorState(readObjectField(parsed, "packages")),
+      skills: resetLegacyInstallCursorState
+        ? defaultCatalogSourceCursorState()
+        : normalizeCatalogSourceCursorState(readObjectField(parsed, "skills")),
+      recommendedFallback: normalizeRecommendedFallbackSort(recommendedFallbackValue),
     };
   } catch {
     return {
@@ -836,23 +704,44 @@ function decodeUnifiedCatalogCursor(raw: string | null | undefined): UnifiedCata
   }
 }
 
-function encodePluginCatalogCursor(state: PluginCatalogCursorState) {
-  return `${PLUGIN_CATALOG_CURSOR_PREFIX}${JSON.stringify(state)}`;
+function encodePackagePageCursor(state: PackagePageCursorState) {
+  return `${PACKAGE_PAGE_CURSOR_PREFIX}${JSON.stringify(state)}`;
+}
+
+function parsePrefixedCursorPayload(raw: string | null | undefined, prefix: string): unknown {
+  if (!raw?.startsWith(prefix)) return null;
+  try {
+    return JSON.parse(raw.slice(prefix.length));
+  } catch {
+    return null;
+  }
+}
+
+function hasDownloadsMappedLegacyInstallCursor(raw: string | null | undefined, prefix: string) {
+  const payload = parsePrefixedCursorPayload(raw, prefix);
+  return readObjectField(payload, "legacyInstallSort") === "downloads";
+}
+
+function normalizeLegacyInstallAggregateCursor(raw: string | null, prefix: string) {
+  if (!raw) return null;
+  return hasDownloadsMappedLegacyInstallCursor(raw, prefix) ? raw : null;
+}
+
+function decodeLegacyInstallPageCursor(raw: string | null) {
+  const payload = parsePrefixedCursorPayload(raw, PACKAGE_PAGE_CURSOR_PREFIX);
+  if (readObjectField(payload, "legacyInstallSort") !== "downloads") return null;
+  const cursor = readObjectField(payload, "cursor");
+  return typeof cursor === "string" ? cursor : null;
+}
+
+function legacyInstallSortMarker(isLegacyInstallSortRequest: boolean) {
+  return isLegacyInstallSortRequest ? ("downloads" as const) : undefined;
 }
 
 function decodeMultiPluginCursor(
   raw: string | null | undefined,
   prefix: string,
 ): PluginCatalogCursorState {
-  const normalize = (
-    input: Partial<CatalogSourceCursorState> | undefined,
-  ): CatalogSourceCursorState => ({
-    cursor: typeof input?.cursor === "string" ? input.cursor : null,
-    offset: typeof input?.offset === "number" && input.offset > 0 ? input.offset : 0,
-    pageSize: typeof input?.pageSize === "number" && input.pageSize > 0 ? input.pageSize : null,
-    done: input?.done === true,
-  });
-
   if (!raw?.startsWith(prefix)) {
     return {
       codePlugins: {
@@ -863,10 +752,17 @@ function decodeMultiPluginCursor(
     };
   }
   try {
-    const parsed = JSON.parse(raw.slice(prefix.length)) as Partial<PluginCatalogCursorState>;
+    const parsed: unknown = JSON.parse(raw.slice(prefix.length));
+    const recommendedFallbackValue = readObjectField(parsed, "recommendedFallback");
+    const resetLegacyInstallCursorState = recommendedFallbackValue === "installs";
     return {
-      codePlugins: normalize(parsed.codePlugins),
-      bundlePlugins: normalize(parsed.bundlePlugins),
+      codePlugins: resetLegacyInstallCursorState
+        ? defaultCatalogSourceCursorState()
+        : normalizeCatalogSourceCursorState(readObjectField(parsed, "codePlugins")),
+      bundlePlugins: resetLegacyInstallCursorState
+        ? defaultCatalogSourceCursorState()
+        : normalizeCatalogSourceCursorState(readObjectField(parsed, "bundlePlugins")),
+      recommendedFallback: normalizeRecommendedFallbackSort(recommendedFallbackValue),
     };
   } catch {
     return {
@@ -880,89 +776,8 @@ function decodePluginCatalogCursor(raw: string | null | undefined): PluginCatalo
   return decodeMultiPluginCursor(raw, PLUGIN_CATALOG_CURSOR_PREFIX);
 }
 
-function initCatalogSource<T>(state: CatalogSourceCursorState): CatalogSourceState<T> {
-  return {
-    state: { ...state },
-    page: null,
-    pageCursor: state.cursor,
-    index: state.offset,
-  };
-}
-
-function finalizeCatalogSource<T>(source: CatalogSourceState<T>): CatalogSourceCursorState {
-  if (!source.page) return source.state;
-  if (source.index < source.page.page.length) {
-    return {
-      cursor: source.pageCursor,
-      offset: source.index,
-      pageSize: source.state.pageSize,
-      done: false,
-    };
-  }
-  return {
-    cursor: source.page.continueCursor,
-    offset: 0,
-    pageSize: source.state.pageSize,
-    done: source.page.isDone,
-  };
-}
-
-async function ensureCatalogSourcePage<T>(
-  source: CatalogSourceState<T>,
-  pageSize: number,
-  fetchPage: (cursor: string | null, pageSize: number) => Promise<CatalogPageResult<T>>,
-) {
-  while (true) {
-    if (!source.page) {
-      if (source.state.done && source.state.offset === 0) return null;
-      const effectivePageSize = source.state.pageSize ?? pageSize;
-      source.pageCursor = source.state.cursor;
-      source.page = await fetchPage(source.pageCursor, effectivePageSize);
-      source.state.pageSize = effectivePageSize;
-      source.index = source.state.offset;
-    }
-
-    if (source.index < source.page.page.length) {
-      return source.page.page[source.index];
-    }
-
-    if (source.page.isDone) return null;
-
-    source.state.cursor = source.page.continueCursor;
-    source.state.offset = 0;
-    source.state.done = source.page.isDone;
-    source.page = null;
-    source.pageCursor = source.state.cursor;
-    source.index = 0;
-  }
-}
-
-function compareCatalogItems(a: CatalogListItem, b: CatalogListItem) {
-  if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-  if (a.createdAt !== b.createdAt) return b.createdAt - a.createdAt;
-  if (a.family !== b.family) return a.family.localeCompare(b.family);
-  return a.name.localeCompare(b.name);
-}
-
-function compareCatalogItemsForSort(
-  a: CatalogListItem,
-  b: CatalogListItem,
-  sort: (typeof PACKAGE_LIST_SORT_VALUES)[number] | undefined,
-) {
-  if (sort === "downloads") {
-    const downloads = (b.stats?.downloads ?? 0) - (a.stats?.downloads ?? 0);
-    if (downloads !== 0) return downloads;
-  }
-  return compareCatalogItems(a, b);
-}
-
-function compareCatalogSearchEntries(a: CatalogSearchEntry, b: CatalogSearchEntry) {
-  return (
-    (a.rankTier ?? Number.POSITIVE_INFINITY) - (b.rankTier ?? Number.POSITIVE_INFINITY) ||
-    b.score - a.score ||
-    Number(b.package.isOfficial) - Number(a.package.isOfficial) ||
-    compareCatalogItems(a.package, b.package)
-  );
+function normalizePublicPackageSort(sort: (typeof PACKAGE_LIST_SORT_VALUES)[number] | undefined) {
+  return sort === "installs" ? "downloads" : sort;
 }
 
 function toPublicCatalogSearchEntry(entry: CatalogSearchEntry) {
@@ -977,13 +792,14 @@ async function searchPackageCatalog(
   args: {
     query: string;
     limit: number;
-    family?: "skill" | "code-plugin" | "bundle-plugin";
+    family?: "skill" | "code-plugin" | "bundle-plugin" | "template";
     channel?: "official" | "community" | "private";
     isOfficial?: boolean;
     highlightedOnly?: boolean;
-    executesCode?: boolean;
-    capabilityTag?: string;
+    createdAfter?: number;
     category?: string;
+    topic?: string;
+    excludedScanStatuses?: Array<(typeof PACKAGE_SCAN_STATUS_VALUES)[number]>;
     viewerUserId?: Id<"users">;
   },
 ): Promise<CatalogSearchEntry[]> {
@@ -997,9 +813,10 @@ async function searchPackageCatalog(
       channel: args.channel,
       isOfficial: args.isOfficial,
       highlightedOnly: args.highlightedOnly,
-      executesCode: args.executesCode,
-      capabilityTag: args.capabilityTag,
+      createdAfter: args.createdAfter,
       category: args.category,
+      topic: args.topic,
+      excludedScanStatuses: args.excludedScanStatuses,
       viewerUserId: args.viewerUserId,
     },
   );
@@ -1009,20 +826,20 @@ async function resolveSkillTags(
   ctx: ActionCtx,
   skillId: Id<"skills">,
   tags: Record<string, Id<"skillVersions">>,
-  latestVersion?: SkillVersionLike | null,
 ): Promise<Record<string, string>> {
-  const [resolved] = await resolveTagsBatch(ctx, [tags], [latestVersion], [skillId]);
-  return resolved ?? {};
+  const [resolved] = await resolvePublicSkillVersions(ctx, [{ skillId, tags }]);
+  return resolved.tags;
 }
 
-function isSkillOfficial(skill: SkillPackageDocLike) {
-  return Boolean(skill.badges?.official);
-}
+type SkillPackageOwner = Pick<
+  PublicPublisher,
+  "kind" | "handle" | "displayName" | "image" | "official"
+>;
 
 function toSkillPackageDetail(
   skill: SkillPackageDocLike,
   latestVersion: SkillVersionLike | null,
-  owner: { handle?: string; displayName?: string; image?: string } | null,
+  owner: SkillPackageOwner | null,
   resolvedTags: Record<string, string>,
 ) {
   return {
@@ -1032,15 +849,15 @@ function toSkillPackageDetail(
       family: "skill" as const,
       runtimeId: null,
       channel: isSkillOfficial(skill) ? ("official" as const) : ("community" as const),
-      isOfficial: isSkillOfficial(skill),
+      isOfficial: isEffectivelyOfficialSkill(skill, owner),
       summary: skill.summary ?? null,
+      topics: skill.topics,
       ownerHandle: owner?.handle ?? null,
       createdAt: skill.createdAt,
       updatedAt: skill.updatedAt,
       latestVersion: latestVersion?.version ?? null,
       tags: resolvedTags,
       compatibility: null,
-      capabilities: null,
       verification: null,
     },
     owner: owner
@@ -1048,6 +865,7 @@ function toSkillPackageDetail(
           handle: owner.handle ?? null,
           displayName: owner.displayName ?? null,
           image: owner.image ?? null,
+          ...(owner.official ? { official: true } : {}),
         }
       : null,
   };
@@ -1059,9 +877,6 @@ function skillVersionTags(tags: Record<string, string>, version: string) {
     .map(([tag]) => tag);
 }
 
-type StoredPackagePublishFile = ServerPackagePublishRequest["files"][number];
-type PackagePublishTarballArtifact = NonNullable<ServerPackagePublishRequest["artifact"]>;
-type ParsedPackageClawPack = Awaited<ReturnType<typeof parseClawPack>>;
 type PackagePublishAuth =
   | { kind: "user"; userId: Id<"users"> }
   | { kind: "github-actions"; publishToken: Doc<"packagePublishTokens"> };
@@ -1073,61 +888,21 @@ type PackagePublishTarballPart =
       uploadTicket: Id<"packagePublishUploadTickets">;
     };
 
-function inferStoredPackageContentType(path: string) {
-  const lower = path.toLowerCase();
-  if (lower.endsWith(".json")) return "application/json";
-  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
-    return "text/javascript; charset=utf-8";
-  }
-  if (isTextFile(path)) return "text/plain; charset=utf-8";
-  return "application/octet-stream";
-}
-
-function bytesToArrayBuffer(bytes: Uint8Array) {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
-}
-
-async function storeClawPackFile(
-  ctx: ActionCtx,
-  entry: { path: string; bytes: Uint8Array },
-): Promise<StoredPackagePublishFile> {
-  const contentType = inferStoredPackageContentType(entry.path);
-  const storageId = await ctx.storage.store(
-    new Blob([bytesToArrayBuffer(entry.bytes)], { type: contentType }),
-  );
-  return {
-    path: entry.path,
-    size: entry.bytes.byteLength,
-    storageId,
-    sha256: await sha256Hex(entry.bytes),
-    contentType,
-  };
-}
-
-async function storeClawPackFiles(
-  ctx: ActionCtx,
-  entries: Array<{ path: string; bytes: Uint8Array }>,
-) {
-  const files: StoredPackagePublishFile[] = [];
-  // Convex HTTP actions have a tight memory ceiling; avoid concurrent Blob work.
-  for (const entry of entries) {
-    files.push(await storeClawPackFile(ctx, entry));
-  }
-  return files;
-}
+type StoredPackagePublishFile = ServerPackagePublishRequest["files"][number];
 
 async function storeUploadedPackageFile(
   ctx: ActionCtx,
   entry: File,
+  requestStorageIds: Set<Id<"_storage">>,
 ): Promise<StoredPackagePublishFile> {
   if (entry.size > MAX_PUBLISH_FILE_BYTES) {
     throw new Error(getPublishFileSizeError(entry.name));
   }
   const buffer = new Uint8Array(await entry.arrayBuffer());
-  const contentType = inferStoredPackageContentType(entry.name);
-  const storageId = await ctx.storage.store(
+  const contentType = normalizeContentType(entry.type) ?? defaultStoredPackageContentType();
+  const storageId = await storeRequestPackageBlob(
+    ctx,
+    requestStorageIds,
     new Blob([bytesToArrayBuffer(buffer)], { type: contentType }),
   );
   return {
@@ -1195,41 +970,6 @@ async function consumePackageTarballUploadTicket(
   );
 }
 
-async function readStoredPackageTarball(ctx: ActionCtx, storageId: Id<"_storage">) {
-  const blob = await ctx.storage.get(storageId);
-  if (!blob) throw new Error("Package tarball upload no longer exists");
-  if (blob.size > MAX_CLAWPACK_BYTES) {
-    throw new Error(getClawPackSizeError("uploaded ClawPack"));
-  }
-  return new Uint8Array(await blob.arrayBuffer());
-}
-
-async function buildPackagePublishRequestFromClawPack(
-  ctx: ActionCtx,
-  metadata: PackagePublishMetadata,
-  parsed: ParsedPackageClawPack,
-  artifactBytes: Uint8Array,
-  artifactStorageId: Id<"_storage">,
-): Promise<ServerPackagePublishRequest> {
-  if (parsed.unpackedSize > MAX_PUBLISH_TOTAL_BYTES) {
-    throw new Error(getPublishTotalSizeError("package"));
-  }
-  const artifact: PackagePublishTarballArtifact = {
-    kind: "npm-pack",
-    storageId: artifactStorageId,
-    sha256: parsed.artifactSha256,
-    size: artifactBytes.byteLength,
-    format: "tgz",
-    npmIntegrity: parsed.npmIntegrity,
-    npmShasum: parsed.npmShasum,
-    npmTarballName: parsed.npmTarballName,
-    npmUnpackedSize: parsed.unpackedSize,
-    npmFileCount: parsed.fileCount,
-  };
-  const files = await storeClawPackFiles(ctx, parsed.entries);
-  return { ...metadata, files, artifact };
-}
-
 const PACKAGE_PUBLISH_FILE_FIELDS = ["files"] as const;
 const PACKAGE_PUBLISH_TARBALL_FIELDS = ["clawpack"] as const;
 const PACKAGE_PUBLISH_FORM_FIELDS = new Set([
@@ -1251,6 +991,7 @@ async function parseMultipartPackagePublish(
   ctx: ActionCtx,
   auth: PackagePublishAuth,
   request: Request,
+  requestStorageIds: Set<Id<"_storage">>,
 ): Promise<ServerPackagePublishRequest> {
   const form = await request.formData();
   for (const field of form.keys()) {
@@ -1270,13 +1011,15 @@ async function parseMultipartPackagePublish(
     parsedPayload,
     "Package publish payload",
   );
-
   const tarballPart = getTarballPart(form);
   const fileParts = getFileParts(
     form,
     PACKAGE_PUBLISH_FILE_FIELDS,
     "Package publish file uploads must be files",
   );
+  if (metadata.family === "template" && !tarballPart) {
+    throw new Error("Template publication requires an already-built package tarball (.tgz)");
+  }
 
   if (tarballPart) {
     if (fileParts.length > 0) {
@@ -1284,15 +1027,14 @@ async function parseMultipartPackagePublish(
     }
     if (tarballPart.kind === "storage") {
       await consumePackageTarballUploadTicket(ctx, auth, tarballPart);
-      const artifactBytes = await readStoredPackageTarball(ctx, tarballPart.storageId);
-      const parsed = await parseClawPack(artifactBytes);
-      return await buildPackagePublishRequestFromClawPack(
-        ctx,
-        metadata,
-        parsed,
-        artifactBytes,
-        tarballPart.storageId,
-      );
+      // Keep the compressed archive and its expanded files out of the 64 MiB
+      // HTTP action. The ticket has already authorized this exact storage id.
+      const prepared = await ctx.runAction(internal.packageClawpackNode.prepareClawPackInternal, {
+        artifactStorageId: tarballPart.storageId,
+        metadataJson: JSON.stringify(metadata),
+      });
+      for (const storageId of prepared.requestStorageIds) requestStorageIds.add(storageId);
+      return JSON.parse(prepared.payloadJson) as ServerPackagePublishRequest;
     }
 
     const tarballEntry = tarballPart.file;
@@ -1310,7 +1052,10 @@ async function parseMultipartPackagePublish(
     }
     const artifactBytes = new Uint8Array(await tarballEntry.arrayBuffer());
     const parsed = await parseClawPack(artifactBytes);
-    const artifactStorageId = await ctx.storage.store(
+    assertClawPackPublicationIdentity(metadata, parsed);
+    const artifactStorageId = await storeRequestPackageBlob(
+      ctx,
+      requestStorageIds,
       new Blob([bytesToArrayBuffer(artifactBytes)], { type: "application/octet-stream" }),
     );
     return await buildPackagePublishRequestFromClawPack(
@@ -1319,6 +1064,7 @@ async function parseMultipartPackagePublish(
       parsed,
       artifactBytes,
       artifactStorageId,
+      requestStorageIds,
     );
   }
 
@@ -1333,8 +1079,8 @@ async function parseMultipartPackagePublish(
   }
 
   const packageFileParts = fileParts.filter((entry) => !isMacJunkPath(entry.name));
-  const files = await Promise.all(
-    packageFileParts.map((entry) => storeUploadedPackageFile(ctx, entry)),
+  const files = await settlePackageFileStores(
+    packageFileParts.map((entry) => storeUploadedPackageFile(ctx, entry, requestStorageIds)),
   );
   if (files.length === 0) throw new Error("files required");
   return { ...metadata, files };
@@ -1344,7 +1090,11 @@ async function listPackages(
   ctx: ActionCtx,
   request: Request,
   family?: PackageListQueryArgs["family"],
-  options?: { includeSkills?: boolean; pluginFamilies?: Array<"code-plugin" | "bundle-plugin"> },
+  options?: {
+    defaultSort?: (typeof PACKAGE_LIST_SORT_VALUES)[number];
+    includeSkills?: boolean;
+    pluginFamilies?: Array<"code-plugin" | "bundle-plugin">;
+  },
 ) {
   const rate = await applyRateLimit(ctx, request, "read");
   if (!rate.ok) return rate.response;
@@ -1352,9 +1102,7 @@ async function listPackages(
   const url = new URL(request.url);
   const viewerUserId = await getOptionalViewerUserIdForRequest(ctx, request);
   const limit = Math.max(1, Math.min(toOptionalNumber(url.searchParams.get("limit")) ?? 25, 100));
-  const cursor = url.searchParams.get("cursor");
-  const capabilityTag = getCapabilityTagFromQueryParams(url.searchParams);
-  if (typeof capabilityTag === "object") return text(capabilityTag.error, 400, rate.headers);
+  const rawCursor = url.searchParams.get("cursor");
   const familyParam = parseEnumQueryParam(url.searchParams, "family", PACKAGE_FAMILY_VALUES);
   if (!familyParam.ok) return text(familyParam.message, 400, rate.headers);
   const channelParam = parseEnumQueryParam(url.searchParams, "channel", PACKAGE_CHANNEL_VALUES);
@@ -1365,17 +1113,38 @@ async function listPackages(
   if (!featured.ok) return text(featured.message, 400, rate.headers);
   const highlightedOnlyParam = parseBooleanQueryParam(url.searchParams, "highlightedOnly");
   if (!highlightedOnlyParam.ok) return text(highlightedOnlyParam.message, 400, rate.headers);
-  const executesCode = parseBooleanQueryParam(url.searchParams, "executesCode");
-  if (!executesCode.ok) return text(executesCode.message, 400, rate.headers);
   const sortParam = parseEnumQueryParam(url.searchParams, "sort", PACKAGE_LIST_SORT_VALUES);
   if (!sortParam.ok) return text(sortParam.message, 400, rate.headers);
-  const category = url.searchParams.get("category")?.trim() || undefined;
-  if (category && !isPluginCategorySlug(category)) {
-    return text("Invalid plugin category", 400, rate.headers);
-  }
   const effectiveFamily = family ?? familyParam.value;
+  const rawCategory = url.searchParams.get("category")?.trim() || undefined;
+  const category = resolvePackageCategoryFilter(rawCategory, effectiveFamily);
+  const topic = url.searchParams.get("topic")?.trim().toLowerCase() || undefined;
+  const curated = parseBooleanQueryParam(url.searchParams, "curated");
+  if (!curated.ok) return text(curated.message, 400, rate.headers);
+  const officialFirst = parseBooleanQueryParam(url.searchParams, "officialFirst");
+  if (!officialFirst.ok) return text(officialFirst.message, 400, rate.headers);
+  const excludedScanStatuses = parseExcludedScanStatuses(url.searchParams.get("excludeScanStatus"));
+  if (!excludedScanStatuses.ok) {
+    return text(excludedScanStatuses.message, 400, rate.headers);
+  }
+  if (rawCategory && !category) {
+    return text(
+      effectiveFamily === "template" ? "Invalid Template category" : "Invalid plugin category",
+      400,
+      rate.headers,
+    );
+  }
   const includeSkills = options?.includeSkills ?? effectiveFamily === undefined;
   const highlightedOnly = featured.value === true || highlightedOnlyParam.value === true;
+  const pluginDefaultSort =
+    options?.defaultSort === "recommended" &&
+    options.pluginFamilies?.length &&
+    !includeSkills &&
+    (highlightedOnly || category)
+      ? RECOMMENDED_FALLBACK_SORT
+      : options?.defaultSort;
+  const isLegacyInstallSortRequest = sortParam.value === "installs";
+  const effectiveSort = normalizePublicPackageSort(sortParam.value ?? pluginDefaultSort);
   if (category && (effectiveFamily === "skill" || (!effectiveFamily && includeSkills))) {
     return text(
       "Plugin category is only supported for plugin package endpoints",
@@ -1383,8 +1152,66 @@ async function listPackages(
       rate.headers,
     );
   }
+  if (effectiveSort === "trending" && (includeSkills || effectiveFamily === "template")) {
+    return text(
+      "Trending sort is only supported for plugin package endpoints; use /api/v1/skills?sort=trending for skills.",
+      400,
+      rate.headers,
+    );
+  }
+
+  if (curated.value) {
+    if (
+      !category ||
+      includeSkills ||
+      (effectiveFamily &&
+        effectiveFamily !== "code-plugin" &&
+        effectiveFamily !== "bundle-plugin") ||
+      highlightedOnly ||
+      effectiveSort !== "downloads" ||
+      officialFirst.value
+    ) {
+      return text(
+        "Curated discovery requires a plugin category, downloads sort, and no featured or officialFirst filter",
+        400,
+        rate.headers,
+      );
+    }
+    const result = await runQueryRef<{
+      page: CatalogListItem[];
+      isDone: boolean;
+      continueCursor: string;
+    }>(ctx, internalRefs.packages.listPluginDiscoveryCategoryInternal, {
+      category: resolvePluginCategoryFilter(rawCategory),
+      family: effectiveFamily,
+      channel: channelParam.value,
+      isOfficial: isOfficial.value,
+      topic,
+      excludedScanStatuses: excludedScanStatuses.value,
+      paginationOpts: { cursor: rawCursor, numItems: limit },
+    });
+    return json(
+      {
+        items: result.page,
+        nextCursor: result.isDone ? null : result.continueCursor,
+        categories: getPluginDiscoveryCategories().filter((entry) => entry.slug === category),
+      },
+      200,
+      // Curated discovery always uses public visibility. Only anonymous reads
+      // share its snapshot; credentials and private filters keep fresh responses.
+      !viewerUserId &&
+        !request.headers.has("authorization") &&
+        !request.headers.has("cookie") &&
+        channelParam.value !== "private"
+        ? mergeHeaders(rate.headers, { "Cache-Control": PLUGIN_DISCOVERY_CACHE_CONTROL })
+        : rate.headers,
+    );
+  }
 
   if (effectiveFamily === "skill") {
+    const cursor = isLegacyInstallSortRequest
+      ? decodeLegacyInstallPageCursor(rawCursor)
+      : rawCursor;
     const result = await runQueryRef<{
       page: CatalogListItem[];
       isDone: boolean;
@@ -1393,31 +1220,66 @@ async function listPackages(
       channel: channelParam.value,
       isOfficial: isOfficial.value,
       highlightedOnly: highlightedOnly || undefined,
-      executesCode: executesCode.value,
-      capabilityTag,
-      sort: sortParam.value,
+      topic,
+      sort: effectiveSort,
       paginationOpts: { cursor, numItems: limit },
     });
     return json(
-      { items: result.page, nextCursor: result.isDone ? null : result.continueCursor },
+      {
+        items: result.page,
+        nextCursor: result.isDone
+          ? null
+          : isLegacyInstallSortRequest
+            ? encodePackagePageCursor({
+                cursor: result.continueCursor,
+                legacyInstallSort: "downloads",
+              })
+            : result.continueCursor,
+      },
       200,
       rate.headers,
     );
   }
 
   if (!effectiveFamily && includeSkills) {
-    const packageSource = initCatalogSource<CatalogListItem>(
-      decodeUnifiedCatalogCursor(cursor).packages,
-    );
-    const skillSource = initCatalogSource<CatalogListItem>(
-      decodeUnifiedCatalogCursor(cursor).skills,
-    );
-    const pageSize = limit;
-    const items: CatalogListItem[] = [];
-
-    while (items.length < limit) {
-      const [packageCandidate, skillCandidate] = await Promise.all([
-        ensureCatalogSourcePage(packageSource, pageSize, async (pageCursor, numItems) => {
+    const cursor = isLegacyInstallSortRequest
+      ? normalizeLegacyInstallAggregateCursor(rawCursor, UNIFIED_CATALOG_CURSOR_PREFIX)
+      : rawCursor;
+    const decodedCursor = decodeUnifiedCatalogCursor(cursor);
+    const isFreshRecommendedRequest = effectiveSort === "recommended" && !cursor;
+    const [hasMissingPackageRecommendationScores, hasMissingSkillRecommendationScores] =
+      isFreshRecommendedRequest
+        ? await Promise.all([
+            runQueryRef<boolean>(
+              ctx,
+              internalRefs.packages.hasMissingRecommendationScoresInternal,
+              {},
+            ),
+            runQueryRef<boolean>(
+              ctx,
+              internalRefs.skills.hasMissingPackageCatalogRecommendationScoresInternal,
+              {},
+            ),
+          ])
+        : [false, false];
+    const recommendedFallback =
+      effectiveSort === "recommended"
+        ? (decodedCursor.recommendedFallback ??
+          (isFreshRecommendedRequest &&
+          (hasMissingPackageRecommendationScores || hasMissingSkillRecommendationScores)
+            ? RECOMMENDED_FALLBACK_SORT
+            : undefined))
+        : undefined;
+    const unifiedListSort = recommendedFallback ?? effectiveSort;
+    const packageSource = initCatalogSource<CatalogListItem>(decodedCursor.packages);
+    const skillSource = initCatalogSource<CatalogListItem>(decodedCursor.skills);
+    const items = await mergeCatalogSources({
+      limit,
+      maxPagesPerSource:
+        typeof isOfficial.value === "boolean" ? MAX_OFFICIAL_FILTER_PAGES_PER_SOURCE : undefined,
+      left: {
+        source: packageSource,
+        fetchPage: async (pageCursor, numItems) => {
           const result = await runQueryRef<{
             page: CatalogListItem[];
             isDone: boolean;
@@ -1426,10 +1288,11 @@ async function listPackages(
             channel: channelParam.value,
             isOfficial: isOfficial.value,
             highlightedOnly: highlightedOnly || undefined,
-            executesCode: executesCode.value,
-            capabilityTag,
             category,
-            sort: sortParam.value,
+            topic,
+            officialFirst: officialFirst.value,
+            excludedScanStatuses: excludedScanStatuses.value,
+            sort: unifiedListSort,
             viewerUserId: viewerUserId ?? undefined,
             paginationOpts: { cursor: pageCursor, numItems },
           });
@@ -1438,8 +1301,11 @@ async function listPackages(
             isDone: result.isDone,
             continueCursor: result.continueCursor ?? "",
           };
-        }),
-        ensureCatalogSourcePage(skillSource, pageSize, async (pageCursor, numItems) => {
+        },
+      },
+      right: {
+        source: skillSource,
+        fetchPage: async (pageCursor, numItems) => {
           const result = await runQueryRef<{
             page: CatalogListItem[];
             isDone: boolean;
@@ -1448,9 +1314,8 @@ async function listPackages(
             channel: channelParam.value,
             isOfficial: isOfficial.value,
             highlightedOnly: highlightedOnly || undefined,
-            executesCode: executesCode.value,
-            capabilityTag,
-            sort: sortParam.value,
+            topic,
+            sort: unifiedListSort,
             paginationOpts: { cursor: pageCursor, numItems },
           });
           return {
@@ -1458,26 +1323,16 @@ async function listPackages(
             isDone: result.isDone,
             continueCursor: result.continueCursor ?? "",
           };
-        }),
-      ]);
-
-      if (!packageCandidate && !skillCandidate) break;
-      if (
-        !skillCandidate ||
-        (packageCandidate &&
-          compareCatalogItemsForSort(packageCandidate, skillCandidate, sortParam.value) <= 0)
-      ) {
-        items.push(packageCandidate!);
-        packageSource.index += 1;
-      } else {
-        items.push(skillCandidate);
-        skillSource.index += 1;
-      }
-    }
+        },
+      },
+      compare: (a, b) => compareCatalogItemsForSort(a, b, unifiedListSort),
+    });
 
     const nextState = {
       packages: finalizeCatalogSource(packageSource),
       skills: finalizeCatalogSource(skillSource),
+      recommendedFallback,
+      legacyInstallSort: legacyInstallSortMarker(isLegacyInstallSortRequest),
     };
     const isDoneAll =
       nextState.packages.done &&
@@ -1494,12 +1349,123 @@ async function listPackages(
     );
   }
 
+  if (!effectiveFamily && options?.pluginFamilies?.length && effectiveSort === "trending") {
+    const result = await runQueryRef<{
+      page: CatalogListItem[];
+      isDone: boolean;
+      continueCursor: string | null;
+    }>(ctx, internalRefs.packages.listPageForViewerInternal, {
+      channel: channelParam.value,
+      isOfficial: isOfficial.value,
+      highlightedOnly: highlightedOnly || undefined,
+      category,
+      topic,
+      excludedScanStatuses: excludedScanStatuses.value,
+      sort: "trending",
+      viewerUserId: viewerUserId ?? undefined,
+      paginationOpts: { cursor: rawCursor, numItems: limit },
+    });
+    return json(
+      {
+        items: result.page,
+        nextCursor: result.isDone ? null : result.continueCursor,
+      },
+      200,
+      rate.headers,
+    );
+  }
+
+  if (!effectiveFamily && options?.pluginFamilies?.length && highlightedOnly) {
+    const result = await runQueryRef<{
+      page: CatalogListItem[];
+      isDone: boolean;
+      continueCursor: string | null;
+    }>(ctx, internalRefs.packages.listPageForViewerInternal, {
+      families: options.pluginFamilies,
+      channel: channelParam.value,
+      isOfficial: isOfficial.value,
+      highlightedOnly: true,
+      category,
+      topic,
+      excludedScanStatuses: excludedScanStatuses.value,
+      viewerUserId: viewerUserId ?? undefined,
+      paginationOpts: { cursor: rawCursor, numItems: limit },
+    });
+    return json(
+      {
+        items: result.page,
+        nextCursor: result.isDone ? null : result.continueCursor,
+      },
+      200,
+      rate.headers,
+    );
+  }
+
   if (!effectiveFamily && options?.pluginFamilies?.length) {
+    if (!viewerUserId && getPluginBrowseSnapshotKind(url) === "default") {
+      const result = await readInitialPublicPluginPage({
+        readMetadata: async () => {
+          const totalCount = await runQueryRef<number | null>(
+            ctx,
+            internalRefs.packages.countPublicPluginsInternal,
+            {},
+          );
+          const missingScores = await runQueryRef<boolean>(
+            ctx,
+            internalRefs.packages.hasMissingRecommendationScoresInternal,
+            { families: options.pluginFamilies },
+          );
+          return { totalCount, recommendedFallback: missingScores ? "downloads" : null };
+        },
+        fetchPage: async (args) =>
+          await runQueryRef(ctx, internalRefs.packages.listPageForViewerInternal, args),
+      });
+      return json(
+        result,
+        200,
+        !request.headers.has("authorization") && !request.headers.has("cookie")
+          ? mergeHeaders(rate.headers, { "Cache-Control": "public, max-age=0, s-maxage=30" })
+          : rate.headers,
+      );
+    }
+    const shouldMarkDefaultDownloadCursor =
+      !sortParam.value && pluginDefaultSort === RECOMMENDED_FALLBACK_SORT;
+    const cursor =
+      isLegacyInstallSortRequest || shouldMarkDefaultDownloadCursor
+        ? normalizeLegacyInstallAggregateCursor(rawCursor, PLUGIN_CATALOG_CURSOR_PREFIX)
+        : rawCursor;
+    const includeTotalCount =
+      !includeSkills &&
+      !category &&
+      !topic &&
+      !channelParam.value &&
+      typeof isOfficial.value !== "boolean" &&
+      !highlightedOnly &&
+      !excludedScanStatuses.value?.length;
+    const totalCount = includeTotalCount
+      ? await runQueryRef<number | null>(ctx, internalRefs.packages.countPublicPluginsInternal, {})
+      : null;
     const decodedCursor = decodePluginCatalogCursor(cursor);
     const codePluginSource = initCatalogSource<CatalogListItem>(decodedCursor.codePlugins);
     const bundlePluginSource = initCatalogSource<CatalogListItem>(decodedCursor.bundlePlugins);
-    const pageSize = limit;
-    const items: CatalogListItem[] = [];
+    const isFreshRecommendedRequest = effectiveSort === "recommended" && !cursor;
+    const hasMissingRecommendationScores = isFreshRecommendedRequest
+      ? await runQueryRef<boolean>(
+          ctx,
+          internalRefs.packages.hasMissingRecommendationScoresInternal,
+          {
+            families: options.pluginFamilies,
+          },
+        )
+      : false;
+    const recommendedFallback =
+      effectiveSort === "recommended"
+        ? (decodedCursor.recommendedFallback ??
+          (isFreshRecommendedRequest && hasMissingRecommendationScores
+            ? RECOMMENDED_FALLBACK_SORT
+            : undefined))
+        : undefined;
+    const pluginListSort = recommendedFallback ?? effectiveSort;
     const fetchPluginPage = async (
       pluginFamily: "code-plugin" | "bundle-plugin",
       pageCursor: string | null,
@@ -1514,10 +1480,11 @@ async function listPackages(
         channel: channelParam.value,
         isOfficial: isOfficial.value,
         highlightedOnly: highlightedOnly || undefined,
-        executesCode: executesCode.value,
-        capabilityTag,
         category,
-        sort: sortParam.value,
+        topic,
+        officialFirst: officialFirst.value,
+        excludedScanStatuses: excludedScanStatuses.value,
+        sort: pluginListSort,
         viewerUserId: viewerUserId ?? undefined,
         paginationOpts: { cursor: pageCursor, numItems },
       });
@@ -1528,38 +1495,38 @@ async function listPackages(
       };
     };
 
-    while (items.length < limit) {
-      const [codePluginCandidate, bundlePluginCandidate] = await Promise.all([
-        options.pluginFamilies.includes("code-plugin")
-          ? ensureCatalogSourcePage(codePluginSource, pageSize, (pageCursor, numItems) =>
+    const items = await mergeCatalogSources({
+      limit,
+      maxPagesPerSource:
+        typeof isOfficial.value === "boolean" || officialFirst.value
+          ? MAX_OFFICIAL_FILTER_PAGES_PER_SOURCE
+          : undefined,
+      left: options.pluginFamilies.includes("code-plugin")
+        ? {
+            source: codePluginSource,
+            fetchPage: (pageCursor, numItems) =>
               fetchPluginPage("code-plugin", pageCursor, numItems),
-            )
-          : Promise.resolve(null),
-        options.pluginFamilies.includes("bundle-plugin")
-          ? ensureCatalogSourcePage(bundlePluginSource, pageSize, (pageCursor, numItems) =>
+          }
+        : null,
+      right: options.pluginFamilies.includes("bundle-plugin")
+        ? {
+            source: bundlePluginSource,
+            fetchPage: (pageCursor, numItems) =>
               fetchPluginPage("bundle-plugin", pageCursor, numItems),
-            )
-          : Promise.resolve(null),
-      ]);
-
-      if (!codePluginCandidate && !bundlePluginCandidate) break;
-      if (
-        !bundlePluginCandidate ||
-        (codePluginCandidate &&
-          compareCatalogItemsForSort(codePluginCandidate, bundlePluginCandidate, sortParam.value) <=
-            0)
-      ) {
-        items.push(codePluginCandidate!);
-        codePluginSource.index += 1;
-      } else {
-        items.push(bundlePluginCandidate);
-        bundlePluginSource.index += 1;
-      }
-    }
+          }
+        : null,
+      compare: (a, b) =>
+        (officialFirst.value ? Number(b.isOfficial) - Number(a.isOfficial) : 0) ||
+        compareCatalogItemsForSort(a, b, pluginListSort),
+    });
 
     const nextState = {
       codePlugins: finalizeCatalogSource(codePluginSource),
       bundlePlugins: finalizeCatalogSource(bundlePluginSource),
+      recommendedFallback,
+      legacyInstallSort: legacyInstallSortMarker(
+        isLegacyInstallSortRequest || shouldMarkDefaultDownloadCursor,
+      ),
     };
     const isDoneAll =
       nextState.codePlugins.done &&
@@ -1570,12 +1537,19 @@ async function listPackages(
       {
         items,
         nextCursor: isDoneAll ? null : encodePluginCatalogCursor(nextState),
+        ...(totalCount !== null ? { totalCount } : {}),
       },
       200,
-      rate.headers,
+      !viewerUserId &&
+        !request.headers.has("authorization") &&
+        !request.headers.has("cookie") &&
+        getPluginBrowseSnapshotKind(url) === "default"
+        ? mergeHeaders(rate.headers, { "Cache-Control": "public, max-age=0, s-maxage=30" })
+        : rate.headers,
     );
   }
 
+  const cursor = isLegacyInstallSortRequest ? decodeLegacyInstallPageCursor(rawCursor) : rawCursor;
   const result = await runQueryRef<{
     page: unknown[];
     isDone: boolean;
@@ -1585,15 +1559,26 @@ async function listPackages(
     channel: channelParam.value,
     isOfficial: isOfficial.value,
     highlightedOnly: highlightedOnly || undefined,
-    executesCode: executesCode.value,
-    capabilityTag,
     category,
-    sort: sortParam.value,
+    topic,
+    officialFirst: officialFirst.value,
+    excludedScanStatuses: excludedScanStatuses.value,
+    sort: effectiveSort,
     viewerUserId: viewerUserId ?? undefined,
     paginationOpts: { cursor, numItems: limit },
   } satisfies PackageListQueryArgs);
   return json(
-    { items: result.page, nextCursor: result.isDone ? null : result.continueCursor },
+    {
+      items: result.page,
+      nextCursor: result.isDone
+        ? null
+        : isLegacyInstallSortRequest
+          ? encodePackagePageCursor({
+              cursor: result.continueCursor,
+              legacyInstallSort: "downloads",
+            })
+          : result.continueCursor,
+    },
     200,
     rate.headers,
   );
@@ -1603,8 +1588,422 @@ export async function listPackagesV1Handler(ctx: ActionCtx, request: Request) {
   return await listPackages(ctx, request, undefined, { includeSkills: true });
 }
 
+type PluginsExportPhase =
+  | "list_plugins"
+  | "build_empty_zip"
+  | "load_releases"
+  | "plan_blobs"
+  | "load_blobs"
+  | "assemble_entries"
+  | "build_zip";
+
+type PluginsExportLogContext = {
+  phase: PluginsExportPhase;
+  startDate: number;
+  endDate: number;
+  family: PluginExportFamily | null;
+  limit: number;
+  cursorPresent: boolean;
+  pageLength: number;
+  hasMore: boolean | null;
+  nextCursorPresent: boolean | null;
+  releaseCount: number;
+  blobTaskCount: number;
+  blobCount: number;
+  zipEntryCount: number;
+  manifestCount: number;
+  exportErrorCount: number;
+  totalExportBytes: number;
+};
+
+function logPluginsExportFailure(context: PluginsExportLogContext, error: unknown) {
+  console.error("plugins_export_failed", {
+    ...context,
+    errorName: error instanceof Error ? error.name : typeof error,
+    errorMessage:
+      error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
+  });
+}
+
+function parsePluginExportFamily(value: string | null) {
+  const family = value?.trim();
+  if (!family) return undefined;
+  return PLUGIN_EXPORT_FAMILY_VALUES.includes(family as PluginExportFamily)
+    ? (family as PluginExportFamily)
+    : null;
+}
+
+function isReleaseForPackage(release: ReleaseLike, digest: PluginExportDigest) {
+  return release.packageId === digest.packageId;
+}
+
+function pluginExportRoot(digest: PluginExportDigest) {
+  return `${digest.family}/${digest.name}`;
+}
+
+function pluginExportMetaPath(digest: PluginExportDigest) {
+  return `__clawhub_export/${pluginExportRoot(digest)}/plugin_meta.json`;
+}
+
+export async function exportPluginsV1Handler(ctx: ActionCtx, request: Request) {
+  try {
+    await requireApiTokenUser(ctx, request);
+  } catch (err) {
+    return text(err instanceof Error ? err.message : "Unauthorized", 401);
+  }
+
+  const rate = await applyRateLimit(ctx, request, "export");
+  if (!rate.ok) return rate.response;
+
+  const url = new URL(request.url);
+  const startDate = toOptionalNumber(url.searchParams.get("startDate"));
+  const endDate = toOptionalNumber(url.searchParams.get("endDate"));
+  const requestedLimit = toOptionalNumber(url.searchParams.get("limit"));
+  const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+  const family = parsePluginExportFamily(url.searchParams.get("family"));
+
+  if (family === null) {
+    return text("family must be code-plugin or bundle-plugin", 400, rate.headers);
+  }
+  if (startDate == null || endDate == null) {
+    return text(
+      "startDate and endDate query parameters are required (Unix milliseconds)",
+      400,
+      rate.headers,
+    );
+  }
+  if (startDate > endDate) {
+    return text("startDate must be <= endDate", 400, rate.headers);
+  }
+  if (requestedLimit != null && requestedLimit > MAX_PLUGIN_EXPORT_PAGE_LIMIT) {
+    return text(`limit must be <= ${MAX_PLUGIN_EXPORT_PAGE_LIMIT}`, 400, rate.headers);
+  }
+  const limit = Math.max(1, requestedLimit ?? DEFAULT_PLUGIN_EXPORT_PAGE_LIMIT);
+
+  const logContext: PluginsExportLogContext = {
+    phase: "list_plugins",
+    startDate,
+    endDate,
+    family: family ?? null,
+    limit,
+    cursorPresent: Boolean(cursor),
+    pageLength: 0,
+    hasMore: null,
+    nextCursorPresent: null,
+    releaseCount: 0,
+    blobTaskCount: 0,
+    blobCount: 0,
+    zipEntryCount: 0,
+    manifestCount: 0,
+    exportErrorCount: 0,
+    totalExportBytes: 0,
+  };
+
+  let result: {
+    page: PluginExportDigest[];
+    nextCursor: string | null;
+    hasMore: boolean;
+  };
+  try {
+    result = await runQueryRef(ctx, internalRefs.packages.listPluginExportPageInternal, {
+      startDate,
+      endDate,
+      cursor,
+      numItems: limit,
+      family,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("Invalid cursor format")) {
+      return text("Invalid cursor format", 400, rate.headers);
+    }
+    logPluginsExportFailure(logContext, err);
+    throw err;
+  }
+  logContext.pageLength = result.page.length;
+  logContext.hasMore = result.hasMore;
+  logContext.nextCursorPresent = Boolean(result.nextCursor);
+
+  const familyLabel = family ?? "all";
+  if (result.page.length === 0) {
+    try {
+      logContext.phase = "build_empty_zip";
+      const emptyZip = buildMergedExportZip([], []);
+      return new Response(emptyZip as unknown as BodyInit, {
+        status: 200,
+        headers: mergeHeaders(rate.headers, {
+          "Content-Type": "application/zip",
+          "Content-Disposition": `attachment; filename="plugins-export-${familyLabel}-${startDate}-${endDate}-empty.zip"`,
+          "X-Next-Cursor": result.nextCursor ?? "",
+          "X-Has-More": String(result.hasMore),
+          "X-Total-Returned": "0",
+          "X-Date-Range": `${startDate}-${endDate}`,
+          "X-Export-Errors": "0",
+        }),
+      });
+    } catch (err) {
+      logPluginsExportFailure(logContext, err);
+      throw err;
+    }
+  }
+
+  const exportErrors: Array<{ package: string; error: string }> = [];
+
+  try {
+    logContext.phase = "load_releases";
+    const releases: Array<ReleaseLike | null> = [];
+    // Each query rechecks current parents and release visibility after the digest read.
+    // Keep full-document batches small enough for Convex's transaction read budget.
+    for (let offset = 0; offset < result.page.length; offset += 5) {
+      const page = result.page.slice(offset, offset + 5);
+      const selections = page.flatMap((digest) =>
+        digest.latestReleaseId
+          ? [{ packageId: digest.packageId, releaseId: digest.latestReleaseId }]
+          : [],
+      );
+      const selected = await runQueryRef<Array<ReleaseLike | null>>(
+        ctx,
+        internalRefs.packages.getPublicReleaseSelectionsInternal,
+        { selections },
+      );
+      let index = 0;
+      releases.push(
+        ...page.map((digest) => (digest.latestReleaseId ? (selected[index++] ?? null) : null)),
+      );
+    }
+    logContext.releaseCount = releases.filter(Boolean).length;
+    const exportableReleases: Array<ReleaseLike | null> = Array.from(
+      { length: result.page.length },
+      () => null,
+    );
+
+    type BlobTask = {
+      digestIndex: number;
+      fileIndex: number;
+      storageId: Id<"_storage">;
+      archivePath: string;
+    };
+    const blobTasks: BlobTask[] = [];
+
+    logContext.phase = "plan_blobs";
+    for (let i = 0; i < result.page.length; i++) {
+      const digest = result.page[i];
+      const release = releases[i] ?? null;
+
+      if (!digest.latestReleaseId || !release) {
+        exportErrors.push({
+          package: digest.name,
+          error: "release not available",
+        });
+        continue;
+      }
+      if (!isReleaseForPackage(release, digest)) {
+        exportErrors.push({
+          package: digest.name,
+          error: "release not available",
+        });
+        continue;
+      }
+      const securityBlock = getReleaseSecurityBlock(release);
+      if (securityBlock) {
+        exportErrors.push({
+          package: digest.name,
+          error: `release blocked: ${securityBlock.message}`,
+        });
+        continue;
+      }
+      if (!release.files || release.files.length === 0) {
+        exportErrors.push({
+          package: digest.name,
+          error: `release has no files (latestReleaseId: ${digest.latestReleaseId})`,
+        });
+        continue;
+      }
+      if (!validateFilePath(pluginExportRoot(digest))) {
+        exportErrors.push({
+          package: digest.name,
+          error: "invalid package export path (fails Zip Slip validation)",
+        });
+        continue;
+      }
+      exportableReleases[i] = release;
+
+      const exportRoot = pluginExportRoot(digest);
+      const archivePaths = new Set<string>();
+
+      for (let j = 0; j < release.files.length; j++) {
+        if (blobTasks.length >= MAX_PLUGIN_EXPORT_FILE_COUNT) {
+          exportErrors.push({
+            package: digest.name,
+            error: `file count cap exceeded (${MAX_PLUGIN_EXPORT_FILE_COUNT})`,
+          });
+          break;
+        }
+        const archivePath = `${exportRoot}/${release.files[j].path}`;
+        if (archivePaths.has(archivePath)) {
+          exportErrors.push({
+            package: digest.name,
+            error: `duplicate archive path skipped: "${archivePath}"`,
+          });
+          continue;
+        }
+        archivePaths.add(archivePath);
+        blobTasks.push({
+          digestIndex: i,
+          fileIndex: j,
+          storageId: release.files[j].storageId,
+          archivePath,
+        });
+      }
+    }
+    logContext.blobTaskCount = blobTasks.length;
+    logContext.exportErrorCount = exportErrors.length;
+
+    logContext.phase = "load_blobs";
+    const blobs = await chunkedParallel(blobTasks, 50, (task) => ctx.storage.get(task.storageId));
+    logContext.blobCount = blobs.length;
+
+    const zipEntries: Array<{ path: string; bytes: Uint8Array }> = [];
+    const manifest: Array<
+      MergedExportManifestEntry & {
+        family: PluginExportFamily;
+        packageName: string;
+        latestReleaseId: string | null;
+        artifactKind: ReleaseLike["artifactKind"] | null;
+      }
+    > = [];
+    let totalExportBytes = 0;
+
+    const blobsByDigest = new Map<
+      number,
+      Map<number, { blob: Blob | null; archivePath: string }>
+    >();
+    for (let k = 0; k < blobTasks.length; k++) {
+      const task = blobTasks[k];
+      if (!blobsByDigest.has(task.digestIndex)) {
+        blobsByDigest.set(task.digestIndex, new Map());
+      }
+      blobsByDigest.get(task.digestIndex)!.set(task.fileIndex, {
+        blob: blobs[k],
+        archivePath: task.archivePath,
+      });
+    }
+
+    logContext.phase = "assemble_entries";
+    for (let i = 0; i < result.page.length; i++) {
+      const digest = result.page[i];
+      const release = exportableReleases[i];
+      if (!release?.files) continue;
+      const exportRoot = pluginExportRoot(digest);
+      if (!validateFilePath(exportRoot)) continue;
+      const digestBlobs = blobsByDigest.get(i);
+      if (!digestBlobs) continue;
+
+      let fileCount = 0;
+      for (let j = 0; j < release.files.length; j++) {
+        const filePath = release.files[j].path;
+
+        if (!validateFilePath(filePath)) {
+          exportErrors.push({
+            package: digest.name,
+            error: `invalid file path: "${filePath}" (fails Zip Slip validation)`,
+          });
+          continue;
+        }
+
+        const plannedFile = digestBlobs.get(j);
+        if (!plannedFile) continue;
+        if (!plannedFile.blob) {
+          exportErrors.push({
+            package: digest.name,
+            error: `blob not found for file "${filePath}" (storageId: ${release.files[j].storageId})`,
+          });
+          continue;
+        }
+
+        const buffer = new Uint8Array(await plannedFile.blob.arrayBuffer());
+        if (totalExportBytes + buffer.byteLength > MAX_PLUGIN_EXPORT_TOTAL_BYTES) {
+          exportErrors.push({
+            package: digest.name,
+            error: `byte cap exceeded (${MAX_PLUGIN_EXPORT_TOTAL_BYTES}) at file "${filePath}"`,
+          });
+          continue;
+        }
+        totalExportBytes += buffer.byteLength;
+        zipEntries.push({ path: plannedFile.archivePath, bytes: buffer });
+        fileCount++;
+      }
+
+      const pluginMeta = {
+        name: digest.name,
+        displayName: digest.displayName,
+        family: toPublicPackageFamily(digest.family),
+        version: release.version ?? digest.latestVersion ?? null,
+        latestReleaseId: digest.latestReleaseId ?? null,
+        artifactKind: release.artifactKind ?? null,
+        createdAt: digest.createdAt,
+        updatedAt: digest.updatedAt,
+        stats: digest.stats ?? null,
+        owner: {
+          handle: digest.ownerHandle ?? null,
+          displayName: digest.ownerDisplayName ?? null,
+        },
+      };
+      zipEntries.push({
+        path: pluginExportMetaPath(digest),
+        bytes: new TextEncoder().encode(JSON.stringify(pluginMeta, null, 2)),
+      });
+
+      manifest.push({
+        publisher: digest.ownerHandle ?? String(digest.ownerUserId),
+        slug: digest.name,
+        packageName: digest.name,
+        family: digest.family,
+        version: release.version ?? digest.latestVersion ?? null,
+        displayName: digest.displayName,
+        createdAt: digest.createdAt,
+        updatedAt: digest.updatedAt,
+        stats: digest.stats ?? null,
+        fileCount,
+        latestReleaseId: digest.latestReleaseId ?? null,
+        artifactKind: release.artifactKind ?? null,
+      });
+    }
+
+    if (exportErrors.length > 0) {
+      zipEntries.push({
+        path: "_errors.json",
+        bytes: new TextEncoder().encode(JSON.stringify(exportErrors, null, 2)),
+      });
+    }
+    logContext.zipEntryCount = zipEntries.length;
+    logContext.manifestCount = manifest.length;
+    logContext.exportErrorCount = exportErrors.length;
+    logContext.totalExportBytes = totalExportBytes;
+
+    logContext.phase = "build_zip";
+    const zipBytes = buildMergedExportZip(zipEntries, manifest);
+
+    return new Response(zipBytes as unknown as BodyInit, {
+      status: 200,
+      headers: mergeHeaders(rate.headers, {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="plugins-export-${familyLabel}-${startDate}-${endDate}.zip"`,
+        "X-Next-Cursor": result.nextCursor ?? "",
+        "X-Has-More": String(result.hasMore),
+        "X-Total-Returned": String(manifest.length),
+        "X-Date-Range": `${startDate}-${endDate}`,
+        "X-Export-Errors": String(exportErrors.length),
+      }),
+    });
+  } catch (err) {
+    logPluginsExportFailure(logContext, err);
+    throw err;
+  }
+}
+
 export async function listPluginsV1Handler(ctx: ActionCtx, request: Request) {
   return await listPackages(ctx, request, undefined, {
+    defaultSort: "recommended",
     includeSkills: false,
     pluginFamilies: ["code-plugin", "bundle-plugin"],
   });
@@ -1625,26 +2024,114 @@ export async function publishPackageV1Handler(ctx: ActionCtx, request: Request) 
   const auth = await requirePackagePublishAuthOrResponse(ctx, request, rate.headers);
   if (!auth.ok) return auth.response;
 
+  const requestStorageIds = new Set<Id<"_storage">>();
+  let publicationOwnsCleanup = false;
   try {
     const contentType = request.headers.get("content-type") ?? "";
     if (!contentType.includes("multipart/form-data")) {
       return text("Package publish requires multipart/form-data", 415, rate.headers);
     }
-    const payload = await parseMultipartPackagePublish(ctx, auth.auth, request);
+    const payload = await parseMultipartPackagePublish(ctx, auth.auth, request, requestStorageIds);
+    // After dispatch, only the action can know whether a release adopted these blobs.
+    // An ambiguous RPC failure is not authority for HTTP cleanup.
+    publicationOwnsCleanup = true;
     const result =
       auth.auth.kind === "user"
         ? await runActionRef(ctx, internalRefs.packages.publishPackageForUserInternal, {
             actorUserId: auth.auth.userId,
             payload,
+            requestStorageIds: [...requestStorageIds],
           })
         : await runActionRef(ctx, internalRefs.packages.publishPackageForTrustedPublisherInternal, {
             publishTokenId: auth.auth.publishToken._id,
             payload,
+            requestStorageIds: [...requestStorageIds],
           });
     return json(result, 200, rate.headers);
   } catch (error) {
-    return packagePublishErrorToResponse(error, rate.headers);
+    if (!publicationOwnsCleanup) {
+      // Before dispatch this request owns every stored blob, so reclaiming them
+      // makes a retry of a transient failure a clean, fresh publish attempt.
+      await Promise.allSettled([...requestStorageIds].map((id) => ctx.storage.delete(id)));
+    }
+    return packagePublishErrorToResponse(error, rate.headers, {
+      outcomeUnknown: publicationOwnsCleanup,
+    });
   }
+}
+
+type PackagePublishAttemptStatusResult = {
+  attemptId: Id<"publishAttempts">;
+  userId: Id<"users">;
+  packageId: Id<"packages">;
+  releaseId: Id<"packageReleases">;
+  artifactSha256?: string;
+  name: string;
+  version: string;
+  status:
+    | "pending_checks"
+    | "ready_to_finalize"
+    | "finalizing"
+    | "finalized"
+    | "blocked"
+    | "failed"
+    | "expired";
+  checks: {
+    trufflehog: {
+      status: "pending" | "clean" | "blocked" | "failed";
+      summary?: string;
+    };
+    clawscan: {
+      status: "pending" | "clean" | "blocked" | "failed";
+      summary?: string;
+    };
+  };
+  error?: string;
+};
+
+function normalizePackagePublicationStatus(status: PackagePublishAttemptStatusResult["status"]) {
+  if (status === "finalized") return "published" as const;
+  if (status === "blocked" || status === "failed" || status === "expired") return status;
+  return "pending" as const;
+}
+
+export async function publishAttemptsGetRouterV1Handler(ctx: ActionCtx, request: Request) {
+  const segments = getPathSegments(request, "/api/v1/publish/attempts/");
+  if (segments.length !== 1) return text("Not found", 404);
+
+  const rate = await applyRateLimit(ctx, request, "read");
+  if (!rate.ok) return rate.response;
+  const auth = await requirePackagePublishAuthOrResponse(ctx, request, rate.headers);
+  if (!auth.ok) return auth.response;
+
+  const attempt = await runQueryRef<PackagePublishAttemptStatusResult | null>(
+    ctx,
+    internalRefs.publishAttempts.getPackagePublishAttemptStatusInternal,
+    { attemptId: segments[0] },
+  );
+  const authorized =
+    attempt &&
+    (auth.auth.kind === "user"
+      ? auth.auth.userId === attempt.userId
+      : auth.auth.publishToken.packageId === attempt.packageId &&
+        auth.auth.publishToken.version === attempt.version);
+  if (!authorized) return text("Not found", 404, rate.headers);
+
+  const publicationStatus = normalizePackagePublicationStatus(attempt.status);
+  const response = {
+    attemptId: attempt.attemptId,
+    packageId: attempt.packageId,
+    releaseId: attempt.releaseId,
+    ...(attempt.artifactSha256 ? { artifactSha256: attempt.artifactSha256 } : {}),
+    name: attempt.name,
+    version: attempt.version,
+    status: attempt.status,
+    publicationStatus,
+    terminal: publicationStatus !== "pending",
+    checks: attempt.checks,
+    ...(attempt.error ? { error: attempt.error } : {}),
+  };
+  return json(response, 200, rate.headers);
 }
 
 async function getPackageAndTrustedPublisherByName(ctx: ActionCtx, packageName: string) {
@@ -1664,6 +2151,89 @@ async function getPackageAndTrustedPublisherByName(ctx: ActionCtx, packageName: 
   return { pkg, trustedPublisher };
 }
 
+async function derivePackagePublishAuthorizationTransactionKey(args: {
+  packageId: Id<"packages">;
+  version: string;
+  inventoryDigest: string;
+  verified: Awaited<ReturnType<typeof verifyGitHubActionsTrustedPublishJwt>>;
+}) {
+  return await hashToken(
+    JSON.stringify([
+      "github-actions-package-publish-v1",
+      args.packageId,
+      args.version,
+      args.inventoryDigest,
+      args.verified.repository,
+      args.verified.repositoryId,
+      args.verified.repositoryOwner,
+      args.verified.repositoryOwnerId,
+      args.verified.workflowFilename,
+      args.verified.environment ?? "",
+      args.verified.runId,
+      args.verified.runAttempt,
+      args.verified.sha,
+      args.verified.ref,
+      args.verified.refType ?? "",
+    ]),
+  );
+}
+
+const PUBLISH_TOKEN_REJECTION =
+  "Publish token request could not be verified. Ask a package manager to check the trusted-publisher configuration and the workflow's GitHub Actions OIDC claims.";
+// Fixed text: this response must not carry anything read from the token.
+const PUBLISH_TOKEN_SIGNING_KEYS_UNAVAILABLE =
+  "GitHub Actions OIDC signing keys are temporarily unavailable. The request was not rejected for validation; retrying usually succeeds.";
+const PUBLISH_TOKEN_SIGNING_KEYS_RETRY_AFTER_SECONDS = 2;
+
+const PUBLISH_TOKEN_REJECTION_AUDIT_TEXT_MAX_LENGTH = 1000;
+const UNPAIRED_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+// The rejection audit stores text from an unverified request. Convex rejects a
+// document over 1 MiB and a string with an unpaired surrogate, so unbounded
+// text would fail the write and leave no record of the attempt. Truncate
+// first: a cut can leave half a surrogate pair behind.
+function publishTokenRejectionAuditText(value: string) {
+  const bounded =
+    value.length > PUBLISH_TOKEN_REJECTION_AUDIT_TEXT_MAX_LENGTH
+      ? `${value.slice(0, PUBLISH_TOKEN_REJECTION_AUDIT_TEXT_MAX_LENGTH)}…`
+      : value;
+  return bounded.replace(UNPAIRED_SURROGATE, "\uFFFD");
+}
+
+async function recordPublishTokenRejection(
+  ctx: ActionCtx,
+  ownerUserId: Id<"users">,
+  packageId: Id<"packages">,
+  version: string,
+  trustedPublisher: PackageTrustedPublisherLike,
+  error: unknown,
+) {
+  try {
+    await ctx.runMutation(
+      internalRefs.packages.insertAuditLogInternal as never,
+      {
+        actorUserId: ownerUserId,
+        action: "package.publish_token.mint_rejected",
+        targetType: "package",
+        targetId: String(packageId),
+        metadata: {
+          version: publishTokenRejectionAuditText(version),
+          repository: trustedPublisher.repository,
+          workflowFilename: trustedPublisher.workflowFilename,
+          ...(trustedPublisher.environment ? { environment: trustedPublisher.environment } : {}),
+          decision: "rejected",
+          reason: publishTokenRejectionAuditText(
+            error instanceof Error ? error.message : "Token verification failed",
+          ),
+        },
+      } as never,
+    );
+  } catch (auditError) {
+    if (transientConvexErrorResponse(auditError)) throw auditError;
+  }
+}
+
 export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request) {
   const rate = await applyRateLimit(ctx, request, "trustedPublish");
   if (!rate.ok) return rate.response;
@@ -1676,22 +2246,21 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
       PublishTokenMintRequestSchema,
       parsedBody,
       "Publish token mint payload",
-    ) as {
-      packageName: string;
-      version: string;
-      githubOidcToken: string;
-    };
+    );
     const { pkg, trustedPublisher } = await getPackageAndTrustedPublisherByName(
       ctx,
       payload.packageName,
     );
-    if (!pkg) return text("Package not found", 404, rate.headers);
-    if (!trustedPublisher) {
-      return text("Trusted publisher config is not set for this package", 403, rate.headers);
+    // Same status and body for a missing package, a hidden package, a missing
+    // trusted publisher, and a failed OIDC check. A matching identity still
+    // mints below, including when the package is private.
+    if (!pkg || !trustedPublisher) {
+      return text(PUBLISH_TOKEN_REJECTION, 400, rate.headers);
     }
 
+    let verified: Awaited<ReturnType<typeof verifyGitHubActionsTrustedPublishJwt>>;
     try {
-      const verified = await verifyGitHubActionsTrustedPublishJwt(payload.githubOidcToken, {
+      verified = await verifyGitHubActionsTrustedPublishJwt(payload.githubOidcToken, {
         repository: trustedPublisher.repository,
         repositoryId: trustedPublisher.repositoryId,
         repositoryOwner: trustedPublisher.repositoryOwner,
@@ -1699,6 +2268,65 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
         workflowFilename: trustedPublisher.workflowFilename,
         ...(trustedPublisher.environment ? { environment: trustedPublisher.environment } : {}),
       });
+    } catch (error) {
+      // Only the typed signing-key outage is retryable. Every other verifier
+      // error quotes the unverified token (`alg`, `kid`, `aud`, ...), whose
+      // text can imitate a Convex platform message. Classifying those by
+      // message would answer 503 only when the package and its trusted
+      // publisher exist, and would skip the audit record.
+      if (error instanceof GitHubActionsOidcJwksUnavailableError) {
+        console.warn("publish_token_mint_jwks_unavailable", { reason: error.message });
+        return text(
+          PUBLISH_TOKEN_SIGNING_KEYS_UNAVAILABLE,
+          503,
+          mergeHeaders(rate.headers, {
+            "Retry-After": String(PUBLISH_TOKEN_SIGNING_KEYS_RETRY_AFTER_SECONDS),
+          }),
+        );
+      }
+      await recordPublishTokenRejection(
+        ctx,
+        pkg.ownerUserId,
+        pkg._id,
+        payload.version,
+        trustedPublisher,
+        error,
+      );
+      return text(PUBLISH_TOKEN_REJECTION, 400, rate.headers);
+    }
+
+    try {
+      const scope = payload.scope ?? "publish";
+      if (payload.scope !== undefined && payload.inventoryDigest === undefined) {
+        throw new Error("Scoped trusted publishes require an inventory digest");
+      }
+      let openClawAuthorization = null;
+      if (verified.repository === "openclaw/openclaw") {
+        if (
+          payload.scope === undefined ||
+          payload.inventoryDigest === undefined ||
+          !payload.trustedToolingIdentityJson?.trim()
+        ) {
+          throw new Error("OpenClaw trusted publishes require authorization version 2");
+        }
+        openClawAuthorization = await verifyOpenClawPublishAuthorization({
+          rawIdentity: payload.trustedToolingIdentityJson,
+          packageName: payload.packageName,
+          version: payload.version,
+          inventoryDigest: payload.inventoryDigest,
+          oidc: verified,
+        });
+      }
+      const authorizationTransactionKey =
+        payload.scope === undefined
+          ? undefined
+          : (openClawAuthorization?.transactionKey ??
+            (await derivePackagePublishAuthorizationTransactionKey({
+              packageId: pkg._id,
+              version: payload.version,
+              inventoryDigest: payload.inventoryDigest!,
+              verified,
+            })));
       const { token, prefix } = generateToken();
       const tokenHash = await hashToken(token);
       const expiresAt = Date.now() + 15 * 60_000;
@@ -1724,6 +2352,29 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
           ...(verified.refType ? { refType: verified.refType } : {}),
           ...(verified.actor ? { actor: verified.actor } : {}),
           ...(verified.actorId ? { actorId: verified.actorId } : {}),
+          ...(payload.scope ? { scope } : {}),
+          ...(payload.inventoryDigest ? { inventoryDigest: payload.inventoryDigest } : {}),
+          ...(openClawAuthorization
+            ? {
+                authorizationVersion: 2,
+                authorizationRoute: openClawAuthorization.authorizationRoute,
+                authorizationArtifactId: openClawAuthorization.artifactId,
+                authorizationArtifactDigest: openClawAuthorization.artifactDigest,
+                trustedToolingIdentityJson: payload.trustedToolingIdentityJson,
+                candidateRepository: openClawAuthorization.identity.candidateRepository,
+                candidateSha: openClawAuthorization.identity.candidateSha,
+                parentRepository: openClawAuthorization.identity.parentRepository,
+                parentWorkflow: openClawAuthorization.identity.parentWorkflow,
+                parentRunId: openClawAuthorization.identity.parentRunId,
+                parentRunAttempt: openClawAuthorization.identity.parentRunAttempt,
+              }
+            : {}),
+          ...(authorizationTransactionKey
+            ? {
+                authorizationTransactionKey,
+                authorizationKey: `${authorizationTransactionKey}:${scope}`,
+              }
+            : {}),
           expiresAt,
         } as never,
       );
@@ -1743,74 +2394,142 @@ export async function mintPublishTokenV1Handler(ctx: ActionCtx, request: Request
             runAttempt: verified.runAttempt,
             sha: verified.sha,
             ref: verified.ref,
+            scope,
+            ...(payload.inventoryDigest ? { inventoryDigest: payload.inventoryDigest } : {}),
+            ...(openClawAuthorization
+              ? {
+                  authorizationVersion: 2,
+                  authorizationRoute: openClawAuthorization.authorizationRoute,
+                  authorizationArtifactId: openClawAuthorization.artifactId,
+                  candidateSha: openClawAuthorization.identity.candidateSha,
+                  parentRunId: openClawAuthorization.identity.parentRunId,
+                  parentRunAttempt: openClawAuthorization.identity.parentRunAttempt,
+                }
+              : {}),
             decision: "allowed",
           },
         } as never,
       );
       return json({ token, expiresAt }, 200, rate.headers);
     } catch (error) {
-      await ctx.runMutation(
-        internalRefs.packages.insertAuditLogInternal as never,
-        {
-          actorUserId: pkg.ownerUserId,
-          action: "package.publish_token.mint_rejected",
-          targetType: "package",
-          targetId: String(pkg._id),
-          metadata: {
-            version: payload.version,
-            repository: trustedPublisher.repository,
-            workflowFilename: trustedPublisher.workflowFilename,
-            ...(trustedPublisher.environment ? { environment: trustedPublisher.environment } : {}),
-            decision: "rejected",
-            reason: error instanceof Error ? error.message : "Token verification failed",
-          },
-        } as never,
+      await recordPublishTokenRejection(
+        ctx,
+        pkg.ownerUserId,
+        pkg._id,
+        payload.version,
+        trustedPublisher,
+        error,
       );
       throw error;
     }
   } catch (error) {
+    const transient = transientConvexErrorResponse(error, rate.headers);
+    if (transient) return transient;
     return text(error instanceof Error ? error.message : "Token mint failed", 400, rate.headers);
   }
 }
 
 export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Request) {
   const segments = getPathSegments(request, "/api/v1/packages/");
-  if (segments[0] === "backfill" && segments[1] === "artifacts" && segments.length === 2) {
+  if (segments[0] === "-" && segments[1] === "managed-mcp")
+    return managedMcpV1Handler(ctx, request, segments);
+  if (
+    segments[0] === "-" &&
+    segments[1] === "scan" &&
+    segments[2] === "batch" &&
+    (segments.length === 3 || (segments.length === 4 && segments[3] === "status"))
+  ) {
     const rate = await applyRateLimit(ctx, request, "write");
     if (!rate.ok) return rate.response;
     const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
     if (!auth.ok) return auth.response;
-
+    const admin = requireAdminOrResponse(auth.user, rate.headers);
+    if (!admin.ok) return admin.response;
     try {
+      if (segments[3] === "status") {
+        const body = parseArk(
+          ApiV1PackageScanBatchStatusRequestSchema,
+          await request.json(),
+          "Package scan batch status payload",
+        );
+        const result = await runQueryRef(
+          ctx,
+          internalRefs.securityScan.getBulkPackageRescanBatchStatusForAdminInternal,
+          {
+            actorUserId: auth.userId,
+            jobIds: body.jobIds,
+          },
+        );
+        return json(result, 200, rate.headers);
+      }
       const body = parseArk(
-        PackageArtifactBackfillRequestSchema,
-        await request.json().catch(() => ({})),
-        "Package artifact backfill payload",
-      ) as {
-        cursor?: string | null;
-        batchSize?: number;
-        dryRun?: boolean;
-      };
+        ApiV1PackageScanBatchRequestSchema,
+        await request.json(),
+        "Package scan batch payload",
+      );
       const result = await runMutationRef(
         ctx,
-        internalRefs.packages.backfillPackageArtifactKindsInternal,
+        internalRefs.securityScan.enqueueBulkPackageRescanBatchForAdminInternal,
         {
+          ...body,
           actorUserId: auth.userId,
-          ...(body.cursor !== undefined ? { cursor: body.cursor } : {}),
-          ...(typeof body.batchSize === "number" ? { batchSize: body.batchSize } : {}),
-          ...(typeof body.dryRun === "boolean" ? { dryRun: body.dryRun } : {}),
         },
       );
       return json(result, 200, rate.headers);
     } catch (error) {
+      if (error instanceof SyntaxError) return text("Invalid JSON", 400, rate.headers);
+      return packageOperationErrorToResponse(error, rate.headers, "Package bulk rescan failed");
+    }
+  }
+
+  if (segments[0] === "categories:batch" && segments.length === 1) {
+    const rate = await applyRateLimit(ctx, request, "read");
+    if (!rate.ok) return rate.response;
+
+    let body: ApiV1PackageCategoriesBatchRequest;
+    try {
+      body = parseArk(
+        ApiV1PackageCategoriesBatchRequestSchema,
+        await request.json(),
+        "Package category batch payload",
+      );
+      if (body.packages.length > PACKAGE_CATEGORY_BATCH_LIMIT) {
+        throw new Error(
+          `Package category batches are limited to ${PACKAGE_CATEGORY_BATCH_LIMIT} packages`,
+        );
+      }
+      if (
+        body.packages.some(
+          ({ name, version }) =>
+            !name.trim() || !version.trim() || tryNormalizePackageName(name) === null,
+        )
+      ) {
+        throw new Error("Package names and versions must be non-empty valid package identities");
+      }
+    } catch (error) {
       return text(
-        error instanceof Error ? error.message : "Package artifact backfill failed",
+        error instanceof Error ? error.message : "Invalid package category batch payload",
         400,
         rate.headers,
       );
     }
-  }
 
+    try {
+      const packages = await runQueryRef<
+        Array<{ name: string; version: string; categories: string[] | null }>
+      >(ctx, internalRefs.packages.resolveVersionCategoriesBatchInternal, {
+        packages: body.packages,
+      });
+      const response = parseArk(
+        ApiV1PackageCategoriesBatchResponseSchema,
+        { packages },
+        "Package category batch response",
+      );
+      return json(response, 200, rate.headers);
+    } catch {
+      return text("Internal Server Error", 500, rate.headers);
+    }
+  }
   if (segments[0] === "migrations" && segments.length === 1) {
     const rate = await applyRateLimit(ctx, request, "write");
     if (!rate.ok) return rate.response;
@@ -1857,35 +2576,18 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
     const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
     if (!auth.ok) return auth.response;
 
-    try {
-      const body = parseArk(
-        PackageReportTriageRequestSchema,
-        await request.json(),
-        "Package report triage payload",
-      ) as {
-        status: "open" | "confirmed" | "dismissed";
-        note?: string;
-        finalAction?: "none" | "quarantine" | "revoke";
-      };
-      const result = await runMutationRef(
-        ctx,
-        internalRefs.packages.triagePackageReportForUserInternal,
-        {
-          actorUserId: auth.userId,
-          reportId: segments[1] as Id<"packageReports">,
-          status: body.status,
-          ...(body.note ? { note: body.note } : {}),
-          ...(body.finalAction ? { finalAction: body.finalAction } : {}),
-        },
-      );
-      return json(result, 200, rate.headers);
-    } catch (error) {
-      return text(
-        error instanceof Error ? error.message : "Package report triage failed",
-        400,
-        rate.headers,
-      );
-    }
+    return moderationDecisionResponse(
+      ctx,
+      request,
+      rate.headers,
+      PackageReportTriageRequestSchema,
+      "Package report triage payload",
+      "Package report triage failed",
+      () => ({
+        ref: internalRefs.packages.triagePackageReportForUserInternal,
+        args: { actorUserId: auth.userId, reportId: segments[1] as Id<"packageReports"> },
+      }),
+    );
   }
 
   if (
@@ -1899,41 +2601,53 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
     const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
     if (!auth.ok) return auth.response;
 
-    try {
-      const body = parseArk(
-        PackageAppealResolveRequestSchema,
-        await request.json(),
-        "Package appeal resolve payload",
-      ) as {
-        status: "open" | "accepted" | "rejected";
-        note?: string;
-        finalAction?: "none" | "approve";
-      };
-      const result = await runMutationRef(
-        ctx,
-        internalRefs.packages.resolvePackageAppealForUserInternal,
-        {
-          actorUserId: auth.userId,
-          appealId: segments[1] as Id<"packageAppeals">,
-          status: body.status,
-          ...(body.note ? { note: body.note } : {}),
-          ...(body.finalAction ? { finalAction: body.finalAction } : {}),
-        },
-      );
-      return json(result, 200, rate.headers);
-    } catch (error) {
-      return text(
-        error instanceof Error ? error.message : "Package appeal resolve failed",
-        400,
-        rate.headers,
-      );
-    }
+    return moderationDecisionResponse(
+      ctx,
+      request,
+      rate.headers,
+      PackageAppealResolveRequestSchema,
+      "Package appeal resolve payload",
+      "Package appeal resolve failed",
+      () => ({
+        ref: internalRefs.packages.resolvePackageAppealForUserInternal,
+        args: { actorUserId: auth.userId, appealId: segments[1] as Id<"packageAppeals"> },
+      }),
+    );
   }
 
   const packageRoute = parsePackagePathSegments(segments);
   if (!packageRoute) return text("Not found", 404);
   const packageName = packageRoute.packageName;
   const packageSegments = packageRoute.rest;
+
+  if (packageSegments[0] === "hard-delete" && packageSegments.length === 1) {
+    const rate = await applyRateLimit(ctx, request, "write");
+    if (!rate.ok) return rate.response;
+    const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
+    if (!auth.ok) return auth.response;
+    const admin = requireAdminOrResponse(auth.user, rate.headers);
+    if (!admin.ok) return admin.response;
+
+    try {
+      const body = parseArk(
+        PackageHardDeleteRequestSchema,
+        await request.json(),
+        "Package hard-delete payload",
+      );
+      const result = await runMutationRef(ctx, internalRefs.packages.hardDeleteForAdminInternal, {
+        actorUserId: auth.userId,
+        name: packageName,
+        ownerHandle: body.ownerHandle,
+        reason: body.reason,
+        ...(body.dryRun !== undefined ? { dryRun: body.dryRun } : {}),
+        ...(body.confirmationToken ? { confirmationToken: body.confirmationToken } : {}),
+      });
+      return json(result, 200, rate.headers);
+    } catch (error) {
+      if (error instanceof SyntaxError) return text("Invalid JSON", 400, rate.headers);
+      return packageOperationErrorToResponse(error, rate.headers, "Package hard delete failed");
+    }
+  }
 
   if (packageSegments[0] === "rescan" && packageSegments.length === 1) {
     const rate = await applyRateLimit(ctx, request, "write");
@@ -1973,13 +2687,7 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
         PackageRepairNameRequestSchema,
         await request.json(),
         "Package name repair payload",
-      ) as {
-        nextName: string;
-        retireTarget?: boolean;
-        owner?: string;
-        reason: string;
-        dryRun?: boolean;
-      };
+      );
       const nextName = tryNormalizePackageName(body.nextName);
       if (!nextName) {
         return text(
@@ -2119,6 +2827,70 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
     }
   }
 
+  if (packageSegments[0] === "repair-runtime-id" && packageSegments.length === 1) {
+    const rate = await applyRateLimit(ctx, request, "write");
+    if (!rate.ok) return rate.response;
+    const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
+    if (!auth.ok) return auth.response;
+    const admin = requireAdminOrResponse(auth.user, rate.headers);
+    if (!admin.ok) return admin.response;
+
+    try {
+      const body = parseArk(
+        PackageRepairRuntimeIdRequestSchema,
+        await request.json(),
+        "Package runtime id repair payload",
+      );
+      const nextRuntimeId = body.nextRuntimeId.trim();
+      if (!nextRuntimeId) return text("Runtime id required", 400, rate.headers);
+      const reason = body.reason.trim();
+      if (!reason) return text("Repair reason required", 400, rate.headers);
+      const dryRun = body.dryRun !== false;
+
+      const source = await runQueryRef<AdminRepairPackageLike | null>(
+        ctx,
+        internalRefs.packages.getPackageByNameInternal,
+        { name: packageName },
+      );
+      if (!source || source.softDeletedAt) return text("Package not found", 404, rate.headers);
+
+      const operations = [
+        {
+          action: "repair-runtime-id",
+          packageId: String(source._id),
+          from: source.runtimeId ?? null,
+          to: nextRuntimeId,
+        },
+      ];
+
+      if (!dryRun) {
+        await runMutationRef(ctx, internalRefs.packages.repairPackageIdentityInternal, {
+          actorUserId: auth.userId,
+          name: packageName,
+          nextRuntimeId,
+          reason,
+        });
+      }
+
+      return json(
+        {
+          ok: true,
+          dryRun,
+          source: toRepairPackageSnapshot(source),
+          operations,
+        },
+        200,
+        rate.headers,
+      );
+    } catch (error) {
+      return packageOperationErrorToResponse(
+        error,
+        rate.headers,
+        "Package runtime id repair failed",
+      );
+    }
+  }
+
   if (
     packageSegments[0] === "versions" &&
     packageSegments[1] &&
@@ -2135,10 +2907,7 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
         PackageReleaseModerationRequestSchema,
         await request.json(),
         "Package release moderation payload",
-      ) as {
-        state: "approved" | "quarantined" | "revoked";
-        reason: string;
-      };
+      );
       const result = await runMutationRef(
         ctx,
         internalRefs.packages.moderatePackageReleaseForUserInternal,
@@ -2160,6 +2929,37 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
     }
   }
 
+  if (packageSegments[0] === "featured" && packageSegments.length === 1) {
+    const rate = await applyRateLimit(ctx, request, "write");
+    if (!rate.ok) return rate.response;
+    const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
+    if (!auth.ok) return auth.response;
+
+    try {
+      const body = await readOptionalJson(request);
+      const featured =
+        body && typeof body === "object" && !Array.isArray(body)
+          ? (body as Record<string, unknown>).featured
+          : undefined;
+      if (typeof featured !== "boolean") {
+        return text("featured must be a boolean", 400, rate.headers);
+      }
+      const result = await runMutationRef(
+        ctx,
+        internalRefs.packages.setPackageFeaturedForUserInternal,
+        {
+          actorUserId: auth.userId,
+          name: packageName,
+          featured,
+        },
+      );
+      return json(result, 200, rate.headers);
+    } catch (error) {
+      if (error instanceof SyntaxError) return text("Invalid JSON", 400, rate.headers);
+      return packageOperationErrorToResponse(error, rate.headers, "Package feature update failed");
+    }
+  }
+
   if (packageSegments[0] === "report" && packageSegments.length === 1) {
     const rate = await applyRateLimit(ctx, request, "write");
     if (!rate.ok) return rate.response;
@@ -2171,10 +2971,7 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
         PackageReportRequestSchema,
         await request.json(),
         "Package report payload",
-      ) as {
-        reason: string;
-        version?: string;
-      };
+      );
       const result = await runMutationRef(ctx, internalRefs.packages.reportPackageForUserInternal, {
         actorUserId: auth.userId,
         name: packageName,
@@ -2202,10 +2999,7 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
         PackageAppealRequestSchema,
         await request.json(),
         "Package appeal payload",
-      ) as {
-        version: string;
-        message: string;
-      };
+      );
       const result = await runMutationRef(
         ctx,
         internalRefs.packages.submitPackageAppealForUserInternal,
@@ -2243,6 +3037,33 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
     }
   }
 
+  if (
+    packageSegments[0] === "versions" &&
+    packageSegments[1] &&
+    packageSegments[2] === "restore" &&
+    packageSegments.length === 3
+  ) {
+    const rate = await applyRateLimit(ctx, request, "write");
+    if (!rate.ok) return rate.response;
+    const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
+    if (!auth.ok) return auth.response;
+
+    try {
+      const result = await runMutationRef(
+        ctx,
+        internalRefs.packages.restoreOwnedReleaseForUserInternal,
+        {
+          actorUserId: auth.userId,
+          name: packageName,
+          version: packageSegments[1],
+        },
+      );
+      return json(result, 200, rate.headers);
+    } catch (error) {
+      return packageOperationErrorToResponse(error, rate.headers, "Package version restore failed");
+    }
+  }
+
   if (packageSegments[0] === "transfer" && packageSegments.length === 1) {
     const rate = await applyRateLimit(ctx, request, "write");
     if (!rate.ok) return rate.response;
@@ -2254,7 +3075,7 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
         PackageTransferRequestSchema,
         await request.json(),
         "Package transfer payload",
-      ) as { toOwner: string; reason?: string };
+      );
       const result = await runMutationRef(
         ctx,
         internalRefs.packages.transferPackageOwnerForUserInternal,
@@ -2284,11 +3105,7 @@ export async function packagesPostRouterV1Handler(ctx: ActionCtx, request: Reque
       PackageTrustedPublisherUpsertRequestSchema,
       await request.json(),
       "Trusted publisher payload",
-    ) as {
-      repository: string;
-      workflowFilename: string;
-      environment?: string;
-    };
+    );
     const repositoryIdentity = await fetchGitHubRepositoryIdentity(body.repository);
     const trustedPublisher = await runMutationRef<PackageTrustedPublisherLike | null>(
       ctx,
@@ -2329,14 +3146,44 @@ export async function packagesDeleteRouterV1Handler(ctx: ActionCtx, request: Req
   const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
   if (!auth.ok) return auth.response;
 
+  if (packageSegments.length === 2 && packageSegments[0] === "versions" && packageSegments[1]) {
+    try {
+      const body = await readOptionalJson(request);
+      const versionTarget = resolveVersionPathTarget(packageSegments[1], request, body);
+      if (versionTarget.error) return text(versionTarget.error, 400, rate.headers);
+      await runMutationRef(ctx, internalRefs.packages.deleteOwnedReleaseForUserInternal, {
+        actorUserId: auth.userId,
+        name: packageName,
+        version: versionTarget.version!,
+      });
+      return json({ ok: true }, 200, rate.headers);
+    } catch (error) {
+      if (error instanceof SyntaxError) return text("Invalid JSON", 400, rate.headers);
+      return packageOperationErrorToResponse(error, rate.headers, "Package version delete failed");
+    }
+  }
+
   if (packageSegments.length === 0) {
     try {
+      const body = await readOptionalJson(request);
+      if (hasVersionDeleteSelector(request, body)) {
+        return text(
+          versionDeleteRouteGuidance(
+            `${ApiRoutes.packages}/${encodeURIComponent(packageName)}`,
+            request,
+            body,
+          ),
+          400,
+          rate.headers,
+        );
+      }
       await runMutationRef(ctx, internalRefs.packages.softDeletePackageInternal, {
         userId: auth.userId,
         name: packageName,
       });
       return json({ ok: true }, 200, rate.headers);
     } catch (error) {
+      if (error instanceof SyntaxError) return text("Invalid JSON", 400, rate.headers);
       return softDeleteErrorToResponse("package", error, rate.headers);
     }
   }
@@ -2362,40 +3209,67 @@ export async function packagesDeleteRouterV1Handler(ctx: ActionCtx, request: Req
 
 async function getReleaseForRequest(
   ctx: ActionCtx,
-  pkg: Pick<PublicPackageDocLike, "_id" | "tags" | "latestReleaseId">,
+  pkg: Pick<PublicPackageDocLike, "_id" | "name">,
   request: Request,
+  viewerUserId?: Id<"users">,
 ): Promise<ReleaseLike | null> {
   const url = new URL(request.url);
-  const versionParam = url.searchParams.get("version")?.trim();
-  const tagParam = url.searchParams.get("tag")?.trim();
-
-  if (versionParam) {
-    return toVisibleRelease(
-      await runQueryRef<ReleaseLike | null>(
-        ctx,
-        internalRefs.packages.getReleaseByPackageAndVersionInternal,
-        {
-          packageId: pkg._id,
-          version: versionParam,
-        },
-      ),
-    );
-  }
-  if (tagParam) {
-    const releaseId = pkg.tags[tagParam];
-    if (!releaseId) return null;
-    return toVisibleRelease(
-      await runQueryRef<ReleaseLike | null>(ctx, internalRefs.packages.getReleaseByIdInternal, {
-        releaseId,
-      }),
-    );
-  }
-  if (!pkg.latestReleaseId) return null;
-  return toVisibleRelease(
-    await runQueryRef<ReleaseLike | null>(ctx, internalRefs.packages.getReleaseByIdInternal, {
-      releaseId: pkg.latestReleaseId,
-    }),
+  const snapshot = await runQueryRef<{ release: ReleaseLike } | null>(
+    ctx,
+    internalRefs.packages.getReleaseForViewerInternal,
+    {
+      name: pkg.name,
+      packageId: pkg._id,
+      version: url.searchParams.get("version")?.trim() || undefined,
+      tag: url.searchParams.get("tag")?.trim() || undefined,
+      viewerUserId,
+    },
   );
+  return snapshot?.release ?? null;
+}
+
+function streamPackageZip(zip: Uint8Array) {
+  // A BufferSource body is snapshotted; Convex also copies each stream chunk
+  // into its HTTP transport. Hand it bounded views of the already-hashed ZIP.
+  const chunkBytes = 64 * 1024;
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset < zip.byteLength) {
+        const chunk = zip.subarray(offset, offset + chunkBytes);
+        controller.enqueue(chunk);
+        offset += chunk.byteLength;
+      }
+      if (offset === zip.byteLength) controller.close();
+    },
+  });
+}
+
+async function packageFileResponse(
+  ctx: ActionCtx,
+  release: ReleaseLike,
+  path: string,
+  preview: boolean,
+  headers: HeadersInit,
+) {
+  const securityBlock = getReleaseSecurityBlock(release);
+  if (securityBlock) return text(securityBlock.message, securityBlock.status, headers);
+  const file = resolvePackageFilePath(release, path);
+  if (!file) return text("File not found", 404, headers);
+  const maxBytes = preview ? MAX_RAW_FILE_BYTES : MAX_PUBLISH_FILE_BYTES;
+  const result = await readBoundedPackageBlob(ctx, file, maxBytes);
+  if (result.status !== 200) return text(result.message, result.status, headers);
+  const responseParams = {
+    blob: result.blob,
+    path: file.path,
+    contentType: file.contentType,
+    sha256: file.sha256,
+    size: file.size,
+    headers: headers,
+  };
+  return preview
+    ? await safeStoredFilePreviewResponse(responseParams)
+    : await safeStoredFileResponse(responseParams);
 }
 
 function isReadmeVariantPath(path: string) {
@@ -2440,60 +3314,120 @@ function resolvePackageFilePath(release: ReleaseLike, requestedPath: string) {
   );
 }
 
-async function getSkillDetailForRequest(ctx: ActionCtx, slug: string) {
-  return (await runQueryRef(ctx, apiRefs.skills.getBySlug, { slug })) as {
+function getOwnerHandleParam(request: Request) {
+  const url = new URL(request.url);
+  const value = url.searchParams.get("ownerHandle") ?? url.searchParams.get("owner");
+  return value?.trim().replace(/^@+/, "") || undefined;
+}
+
+async function getSkillDetailForRequest(ctx: ActionCtx, slug: string, ownerHandle?: string) {
+  return (await runQueryRef(ctx, apiRefs.skills.getBySlug, {
+    slug,
+    ...(ownerHandle ? { ownerHandle } : {}),
+  })) as {
     skill: SkillPackageDocLike | null;
     latestVersion: SkillVersionLike | null;
-    owner: { handle?: string; displayName?: string; image?: string } | null;
+    owner: SkillPackageOwner | null;
+    ambiguous?: boolean;
+    ambiguousMatches?: Array<{ slug: string; ownerHandle?: string | null }>;
     moderationInfo?: {
       isPendingScan?: boolean | null;
       isMalwareBlocked?: boolean | null;
       isHiddenByMod?: boolean | null;
       isRemoved?: boolean | null;
+      sourceVersionId?: Id<"skillVersions"> | null;
     } | null;
   } | null;
 }
 
+function ambiguousSkillChoicesForPackageRequest(
+  request: Request,
+  matches: Array<{ slug: string; ownerHandle?: string | null }> | undefined,
+): AmbiguousSkillSlugChoice[] {
+  return (matches ?? []).flatMap((match) => {
+    const ownerHandle = match.ownerHandle?.trim().replace(/^@+/, "");
+    if (!ownerHandle) return [];
+    const slug = match.slug.trim().toLowerCase();
+    if (!slug) return [];
+    return [
+      {
+        ownerHandle,
+        slug,
+        ref: `@${ownerHandle}/${slug}`,
+        url: new URL(
+          `/${encodeURIComponent(ownerHandle)}/skills/${encodeURIComponent(slug)}`,
+          request.url,
+        ).toString(),
+      },
+    ];
+  });
+}
+
+type PackageExactVersionModeratedSkill = Pick<
+  Doc<"skills">,
+  | "_id"
+  | "softDeletedAt"
+  | "latestVersionId"
+  | "tags"
+  | "moderationStatus"
+  | "moderationReason"
+  | "moderationFlags"
+  | "moderationVerdict"
+  | "moderationSourceVersionId"
+>;
+
+async function getUnavailableSkillPackageVersionBlock(
+  ctx: ActionCtx,
+  slug: string,
+  ownerHandle: string | undefined,
+  versionName: string,
+) {
+  const skill = await runQueryRef<PackageExactVersionModeratedSkill | null>(
+    ctx,
+    internalRefs.skills.getSkillBySlugInternal,
+    { slug, ...(ownerHandle ? { ownerHandle } : {}) },
+  );
+  if (!skill || skill.softDeletedAt) return null;
+
+  const selection = await runQueryRef<PublicSkillVersionSelection>(
+    ctx,
+    internalRefs.skills.getPublicVersionSelectionInternal,
+    { skillId: skill._id, version: versionName },
+  );
+  if (selection.status === "deleted") return { status: 410, message: "Version not available" };
+  if (selection.status !== "available") return null;
+  return getPublicSkillVersionAccessBlock(
+    getSkillFileModerationInfoFromSkill(selection.skill),
+    selection.version._id,
+    selection.skill.latestVersionId ?? selection.skill.tags?.latest,
+  );
+}
+
 async function getSkillVersionForRequest(
   ctx: ActionCtx,
-  skill: Pick<SkillPackageDocLike, "_id" | "latestVersionId" | "tags">,
+  skill: Pick<SkillPackageDocLike, "_id">,
   request: Request,
 ) {
   const url = new URL(request.url);
-  const versionParam = url.searchParams.get("version")?.trim();
-  const tagParam = url.searchParams.get("tag")?.trim();
-
-  if (versionParam) {
-    const version = (await runQueryRef(
-      ctx,
-      internalRefs.skills.getVersionBySkillAndVersionInternal,
-      {
-        skillId: skill._id,
-        version: versionParam,
-      },
-    )) as SkillVersionLike | null;
-    return isSkillVersionForSkill(version, skill._id) ? version : null;
-  }
-  if (tagParam) {
-    const versionId = skill.tags[tagParam];
-    if (!versionId) return null;
-    const version = (await runQueryRef(ctx, internalRefs.skills.getVersionByIdInternal, {
-      versionId,
-    })) as SkillVersionLike | null;
-    return isSkillVersionForSkill(version, skill._id) ? version : null;
-  }
-  const latestVersionId = skill.latestVersionId ?? skill.tags.latest;
-  if (!latestVersionId) return null;
-  const version = (await runQueryRef(ctx, internalRefs.skills.getVersionByIdInternal, {
-    versionId: latestVersionId,
-  })) as SkillVersionLike | null;
-  return isSkillVersionForSkill(version, skill._id) ? version : null;
+  return await runQueryRef<PublicSkillVersionSelection>(
+    ctx,
+    internalRefs.skills.getPublicVersionSelectionInternal,
+    {
+      skillId: skill._id,
+      version: url.searchParams.get("version")?.trim() || undefined,
+      tag: url.searchParams.get("tag")?.trim() || undefined,
+    },
+  );
 }
 
 async function searchPackages(
   ctx: ActionCtx,
   request: Request,
-  options?: { includeSkills?: boolean; pluginFamilies?: Array<"code-plugin" | "bundle-plugin"> },
+  options?: {
+    includeSkills?: boolean;
+    pluginFamilies?: Array<"code-plugin" | "bundle-plugin">;
+    pluginConnectors?: readonly PluginConnector[];
+  },
 ) {
   const rate = await applyRateLimit(ctx, request, "read");
   if (!rate.ok) return rate.response;
@@ -2501,10 +3435,11 @@ async function searchPackages(
   const url = new URL(request.url);
   const viewerUserId = await getOptionalViewerUserIdForRequest(ctx, request);
   const queryText = url.searchParams.get("q")?.trim() ?? "";
+  if (options?.pluginConnectors && !url.searchParams.has("q")) {
+    return json({ results: [], connections: [], connectionsIncomplete: false }, 200, rate.headers);
+  }
   if (!queryText) return text("Missing q query parameter", 400, rate.headers);
   const limit = Math.max(1, Math.min(toOptionalNumber(url.searchParams.get("limit")) ?? 20, 100));
-  const capabilityTag = getCapabilityTagFromQueryParams(url.searchParams);
-  if (typeof capabilityTag === "object") return text(capabilityTag.error, 400, rate.headers);
   const familyParam = parseEnumQueryParam(url.searchParams, "family", PACKAGE_FAMILY_VALUES);
   if (!familyParam.ok) return text(familyParam.message, 400, rate.headers);
   const channelParam = parseEnumQueryParam(url.searchParams, "channel", PACKAGE_CHANNEL_VALUES);
@@ -2515,14 +3450,30 @@ async function searchPackages(
   if (!featured.ok) return text(featured.message, 400, rate.headers);
   const highlightedOnlyParam = parseBooleanQueryParam(url.searchParams, "highlightedOnly");
   if (!highlightedOnlyParam.ok) return text(highlightedOnlyParam.message, 400, rate.headers);
-  const executesCode = parseBooleanQueryParam(url.searchParams, "executesCode");
-  if (!executesCode.ok) return text(executesCode.message, 400, rate.headers);
   const highlightedOnly = featured.value === true || highlightedOnlyParam.value === true;
-  const category = url.searchParams.get("category")?.trim() || undefined;
-  if (category && !isPluginCategorySlug(category)) {
-    return text("Invalid plugin category", 400, rate.headers);
+  const rawCreatedAfter = url.searchParams.get("createdAfter")?.trim();
+  const createdAfter = rawCreatedAfter ? Number(rawCreatedAfter) : undefined;
+  if (
+    rawCreatedAfter &&
+    (createdAfter === undefined || !Number.isSafeInteger(createdAfter) || createdAfter < 0)
+  ) {
+    return text("Invalid createdAfter", 400, rate.headers);
   }
   const family = familyParam.value;
+  const rawCategory = url.searchParams.get("category")?.trim() || undefined;
+  const category = resolvePackageCategoryFilter(rawCategory, family);
+  const topic = url.searchParams.get("topic")?.trim().toLowerCase() || undefined;
+  const excludedScanStatuses = parseExcludedScanStatuses(url.searchParams.get("excludeScanStatus"));
+  if (!excludedScanStatuses.ok) {
+    return text(excludedScanStatuses.message, 400, rate.headers);
+  }
+  if (rawCategory && !category) {
+    return text(
+      family === "template" ? "Invalid Template category" : "Invalid plugin category",
+      400,
+      rate.headers,
+    );
+  }
   const includeSkills = options?.includeSkills ?? family === undefined;
   if (category && (family === "skill" || (!family && includeSkills))) {
     return text(
@@ -2531,7 +3482,16 @@ async function searchPackages(
       rate.headers,
     );
   }
+  if (
+    createdAfter !== undefined &&
+    (family === "skill" || family === "template" || (!family && includeSkills))
+  ) {
+    return text("createdAfter is only supported for plugin package endpoints", 400, rate.headers);
+  }
 
+  const connections = options?.pluginConnectors
+    ? searchPluginConnections(ctx, request, queryText, options.pluginConnectors)
+    : undefined;
   let results: CatalogSearchEntry[];
   if (family === "skill") {
     results = await runQueryRef<CatalogSearchEntry[]>(
@@ -2543,8 +3503,7 @@ async function searchPackages(
         channel: channelParam.value,
         isOfficial: isOfficial.value,
         highlightedOnly: highlightedOnly || undefined,
-        executesCode: executesCode.value,
-        capabilityTag,
+        topic,
       },
     );
   } else if (family || !includeSkills) {
@@ -2558,9 +3517,10 @@ async function searchPackages(
             channel: channelParam.value,
             isOfficial: isOfficial.value,
             highlightedOnly: highlightedOnly || undefined,
-            executesCode: executesCode.value,
-            capabilityTag,
+            createdAfter,
             category,
+            topic,
+            excludedScanStatuses: excludedScanStatuses.value,
             viewerUserId: viewerUserId ?? undefined,
           }),
         ),
@@ -2584,9 +3544,10 @@ async function searchPackages(
         channel: channelParam.value,
         isOfficial: isOfficial.value,
         highlightedOnly: highlightedOnly || undefined,
-        executesCode: executesCode.value,
-        capabilityTag,
+        createdAfter,
         category,
+        topic,
+        excludedScanStatuses: excludedScanStatuses.value,
         viewerUserId: viewerUserId ?? undefined,
       });
     }
@@ -2598,9 +3559,10 @@ async function searchPackages(
         channel: channelParam.value,
         isOfficial: isOfficial.value,
         highlightedOnly: highlightedOnly || undefined,
-        executesCode: executesCode.value,
-        capabilityTag,
+        createdAfter,
         category,
+        topic,
+        excludedScanStatuses: excludedScanStatuses.value,
         viewerUserId: viewerUserId ?? undefined,
       }),
       runQueryRef<CatalogSearchEntry[]>(
@@ -2612,8 +3574,7 @@ async function searchPackages(
           channel: channelParam.value,
           isOfficial: isOfficial.value,
           highlightedOnly: highlightedOnly || undefined,
-          executesCode: executesCode.value,
-          capabilityTag,
+          topic,
         },
       ),
     ]);
@@ -2628,14 +3589,67 @@ async function searchPackages(
       .sort(compareCatalogSearchEntries)
       .slice(0, limit);
   }
-  return json({ results: results.map(toPublicCatalogSearchEntry) }, 200, rate.headers);
+  const publicResults = results.map(toPublicCatalogSearchEntry);
+  if (
+    options?.pluginConnectors &&
+    !request.signal.aborted &&
+    (!family || family === "code-plugin" || family === "bundle-plugin")
+  ) {
+    await recordCatalogSearchObservation(ctx, request, {
+      artifactKind: "plugin",
+      query: queryText,
+      category,
+      topic,
+      filtered: Boolean(
+        category ||
+        topic ||
+        highlightedOnly ||
+        isOfficial.value !== undefined ||
+        createdAfter !== undefined,
+      ),
+      officialResults: publicResults.map((entry) => entry.package.isOfficial === true),
+    });
+  }
+  return json({ results: publicResults, ...(await connections) }, 200, rate.headers);
 }
 
 export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Request) {
   const segments = getPathSegments(request, "/api/v1/packages/");
+  if (segments[0] === "-" && segments[1] === "managed-mcp")
+    return managedMcpV1Handler(ctx, request, segments);
   if (segments.length === 0) return text("Not found", 404);
   if (segments[0] === "search" && segments.length === 1) {
     return await searchPackages(ctx, request, { includeSkills: true });
+  }
+
+  if (segments[0] === "validation-report" && segments.length === 1) {
+    const rate = await applyRateLimit(ctx, request, "read");
+    if (!rate.ok) return rate.response;
+    const auth = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
+    if (!auth.ok) return auth.response;
+    const moderator = requireModeratorOrResponse(auth.user, rate.headers);
+    if (!moderator.ok) return moderator.response;
+
+    const url = new URL(request.url);
+    const limit = Math.max(
+      1,
+      Math.min(toOptionalNumber(url.searchParams.get("limit")) ?? 100, 100),
+    );
+    const cursor = url.searchParams.get("cursor")?.trim() || undefined;
+    const result = await runQueryRef(
+      ctx,
+      internalRefs.packages.listPluginValidationReportPageInternal,
+      { cursor, numItems: limit },
+    );
+    return json(
+      parseArk(
+        ApiV1PackageValidationReportPageSchema,
+        result,
+        "Package validation report response",
+      ),
+      200,
+      rate.headers,
+    );
   }
 
   if (segments[0] === "moderation" && segments[1] === "queue" && segments.length === 2) {
@@ -2778,6 +3792,55 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
   if (!normalizedPackageName) return text("Package not found", 404, rate.headers);
 
   const viewerUserId = await getOptionalViewerUserIdForRequest(ctx, request);
+  if (packageSegments[0] === "detail" && packageSegments.length === 1) {
+    const version = new URL(request.url).searchParams.get("version")?.trim() || undefined;
+    const snapshot = await ctx.runQuery(internal.packages.getPluginDetailForViewerInternal, {
+      name: normalizedPackageName,
+      viewerUserId: viewerUserId ?? undefined,
+      version,
+    });
+    if (!snapshot) return text("Package not found", 404, rate.headers);
+    const release = snapshot.release;
+    if (version && !release) return text("Version not found", 404, rate.headers);
+    let readme: string | null = null;
+    let security: ApiV1PackageSecurityResponse | null = null;
+    if (release) {
+      const preview = await packageFileResponse(ctx, release, "README.md", true, rate.headers);
+      if (preview.ok) readme = await preview.text();
+      else if (![403, 404, 415, 423].includes(preview.status)) return preview;
+      try {
+        security = parseArk(
+          ApiV1PackageSecurityResponseSchema,
+          toPackageReleaseSecurityResponse({
+            request,
+            pkg: snapshot.package,
+            release,
+            ownerHandle: snapshot.owner?.handle,
+          }),
+          "Package security response",
+        );
+      } catch {
+        // Security is optional in the detail view; malformed historical scan
+        // metadata must not hide an otherwise readable package and README.
+      }
+    }
+    const { publicDownloadBlocked: _publicDownloadBlocked, ...pkg } = snapshot.package;
+    return json(
+      parseArk(
+        ApiV1PluginDetailResponseSchema,
+        {
+          ...toPackageMetadataResponse(pkg, snapshot.owner, snapshot.tags),
+          versions: snapshot.versions,
+          version: release ? toPackageVersionResponse(release, pkg.name) : null,
+          readme,
+          security,
+        },
+        "Plugin detail response",
+      ),
+      200,
+      rate.headers,
+    );
+  }
   if (
     packageSegments[0] === "versions" &&
     packageSegments[1] &&
@@ -2792,28 +3855,86 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         version: packageSegments[1],
         viewerUserId: viewerUserId ?? undefined,
       },
-    )) as { package: PublicPackageDocLike; version: ReleaseLike } | null;
+    )) as {
+      package: PublicPackageDocLike;
+      version: ReleaseLike;
+      ownerHandle?: string | null;
+    } | null;
     if (!result) return text("Package security not found", 404, rate.headers);
     const parsed = parseArk(
       ApiV1PackageSecurityResponseSchema,
-      toPackageReleaseSecurityResponse({ pkg: result.package, release: result.version }),
+      toPackageReleaseSecurityResponse({
+        request,
+        pkg: result.package,
+        release: result.version,
+        ownerHandle: result.ownerHandle,
+      }),
       "Package security response",
     );
     return json(parsed, 200, rate.headers);
   }
 
-  const detail = (await runQueryRef(ctx, internalRefs.packages.getByNameForViewerInternal, {
-    name: normalizedPackageName,
-    viewerUserId: viewerUserId ?? undefined,
-  })) as {
-    package: PublicPackageDocLike | null;
-    latestRelease: ReleaseLike | null;
-    owner: { _id: Id<"users">; handle?: string; displayName?: string; image?: string } | null;
-  } | null;
+  if (
+    packageSegments[0] === "versions" &&
+    packageSegments[1] &&
+    packageSegments[2] === "publication" &&
+    packageSegments.length === 3
+  ) {
+    const result = await ctx.runQuery(internal.packages.getVersionPublicationStateInternal, {
+      name: normalizedPackageName,
+      version: packageSegments[1],
+      viewerUserId: viewerUserId ?? undefined,
+    });
+    if ("error" in result) return text(result.error, 404, rate.headers);
+    return json(
+      parseArk(ApiV1PackageVersionPublicationResponseSchema, result, "Package publication state"),
+      200,
+      rate.headers,
+    );
+  }
+
+  const ownerHandle = getOwnerHandleParam(request);
+  if (
+    !packageSegments.length &&
+    new URL(request.url).searchParams.get("view") === "template-inventory"
+  ) {
+    const { templateInventoryViewResponse } = await import("../lib/templateInventoryView");
+    return templateInventoryViewResponse(ctx, request, normalizedPackageName, rate.headers);
+  }
+  const isExactVersionRequest =
+    packageSegments[0] === "versions" && packageSegments[1] && packageSegments.length === 2;
+  const detail = await readPackageDetailForRequest(
+    ctx,
+    request,
+    normalizedPackageName,
+    viewerUserId ?? undefined,
+    packageSegments.length === 0 && isTemplateDetailRequest(request),
+  );
   const skillDetail = detail?.package
     ? null
-    : await getSkillDetailForRequest(ctx, normalizedPackageName);
-  if (!detail?.package && !skillDetail?.skill) return text("Package not found", 404, rate.headers);
+    : await getSkillDetailForRequest(ctx, normalizedPackageName, ownerHandle);
+  if (!detail?.package && !skillDetail?.skill) {
+    if (isExactVersionRequest) {
+      const moderationBlock = await getUnavailableSkillPackageVersionBlock(
+        ctx,
+        normalizedPackageName,
+        ownerHandle,
+        packageSegments[1],
+      );
+      if (moderationBlock) {
+        return text(moderationBlock.message, moderationBlock.status, rate.headers);
+      }
+    }
+    if (skillDetail?.ambiguous) {
+      return ambiguousSkillSlugResponse(
+        normalizedPackageName,
+        `/api/v1/packages/${encodeURIComponent(normalizedPackageName)}?ownerHandle=<owner>`,
+        rate.headers,
+        ambiguousSkillChoicesForPackageRequest(request, skillDetail.ambiguousMatches),
+      );
+    }
+    return text("Package not found", 404, rate.headers);
+  }
   const packageDetail = detail?.package ? detail : null;
   const publicPackage = packageDetail?.package ?? null;
   const packageOwner = packageDetail?.owner ?? null;
@@ -2825,34 +3946,24 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
           skillDetail.skill,
           skillDetail.latestVersion,
           skillDetail.owner,
-          await resolveSkillTags(
-            ctx,
-            skillDetail.skill._id,
-            skillDetail.skill.tags,
-            skillDetail.latestVersion,
-          ),
+          await resolveSkillTags(ctx, skillDetail.skill._id, skillDetail.skill.tags),
         ),
         200,
         rate.headers,
       );
     }
-    return json(
-      {
-        package: {
-          ...publicPackage!,
-          tags: await resolvePackageTags(ctx, publicPackage!.tags),
-        },
-        owner: packageOwner
-          ? {
-              handle: packageOwner.handle ?? null,
-              displayName: packageOwner.displayName ?? null,
-              image: packageOwner.image ?? null,
-            }
-          : null,
-      },
-      200,
-      rate.headers,
-    );
+    if (packageDetail?.templateDetail && publicPackage) {
+      return templateDetailViewResponse(
+        ctx,
+        publicPackage,
+        packageOwner,
+        packageDetail.templateDetail,
+        rate.headers,
+      );
+    }
+    const tags = await resolvePackageTags(ctx, publicPackage!, viewerUserId ?? undefined);
+
+    return json(toPackageMetadataResponse(publicPackage!, packageOwner, tags), 200, rate.headers);
   }
 
   if (packageSegments[0] === "trusted-publisher" && packageSegments.length === 1) {
@@ -2934,15 +4045,13 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
     packageSegments[2] === "artifact"
   ) {
     if (skillDetail?.skill) return text("Artifact not found", 404, rate.headers);
-    const result = (await runQueryRef(
+    const result = await readPackageVersionForRequest(
       ctx,
-      internalRefs.packages.getVersionByNameForViewerInternal,
-      {
-        name: packageName,
-        version: packageSegments[1],
-        viewerUserId: viewerUserId ?? undefined,
-      },
-    )) as { package: PublicPackageDocLike; version: ReleaseLike } | null;
+      request,
+      packageName,
+      packageSegments[1],
+      viewerUserId ?? undefined,
+    );
     const release = result?.version ?? null;
     if (!release) return text("Version not found", 404, rate.headers);
     if (packageSegments[3] === "download") {
@@ -2971,7 +4080,7 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         package: {
           name: publicPackage!.name,
           displayName: publicPackage!.displayName,
-          family: publicPackage!.family,
+          family: toPublicPackageFamily(result!.package.family),
         },
         version: release.version,
         artifact: {
@@ -2986,15 +4095,20 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
 
   if (packageSegments[0] === "versions" && packageSegments[1]) {
     if (skillDetail?.skill) {
-      const version = (await runQueryRef(
+      const selection = await runQueryRef<PublicSkillVersionSelection>(
         ctx,
-        internalRefs.skills.getVersionBySkillAndVersionInternal,
-        {
-          skillId: skillDetail.skill._id,
-          version: packageSegments[1],
-        },
-      )) as SkillVersionLike | null;
-      if (!version || version.softDeletedAt) return text("Version not found", 404, rate.headers);
+        internalRefs.skills.getPublicVersionSelectionInternal,
+        { skillId: skillDetail.skill._id, version: packageSegments[1] },
+      );
+      if (selection.status !== "available") return text("Version not found", 404, rate.headers);
+      const { skill, version } = selection;
+      const moderationBlock = getPublicSkillVersionAccessBlock(
+        getSkillFileModerationInfoFromSkill(skill),
+        version._id,
+        skill.latestVersionId ?? skill.tags?.latest,
+      );
+      if (moderationBlock)
+        return text(moderationBlock.message, moderationBlock.status, rate.headers);
       const tags = await resolveSkillTags(ctx, skillDetail.skill._id, skillDetail.skill.tags);
       return json(
         {
@@ -3015,7 +4129,6 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
               contentType: file.contentType,
             })),
             compatibility: null,
-            capabilities: null,
             verification: null,
             artifact: null,
           },
@@ -3024,48 +4137,22 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         rate.headers,
       );
     }
-    const result = (await runQueryRef(
+    const result = await readPackageVersionForRequest(
       ctx,
-      internalRefs.packages.getVersionByNameForViewerInternal,
-      {
-        name: packageName,
-        version: packageSegments[1],
-        viewerUserId: viewerUserId ?? undefined,
-      },
-    )) as { package: PublicPackageDocLike; version: ReleaseLike } | null;
+      request,
+      packageName,
+      packageSegments[1],
+      viewerUserId ?? undefined,
+    );
     if (!result) return text("Version not found", 404, rate.headers);
-    const scanStatus = resolvePackageReleaseScanStatus(result.version);
-    const verification = result.version.verification
-      ? { ...result.version.verification, scanStatus }
-      : null;
     return json(
       {
         package: {
           name: result.package.name,
           displayName: result.package.displayName,
-          family: result.package.family,
+          family: toPublicPackageFamily(result.package.family),
         },
-        version: {
-          version: result.version.version,
-          createdAt: result.version.createdAt,
-          changelog: result.version.changelog,
-          distTags: result.version.distTags ?? [],
-          files: result.version.files.map((file) => ({
-            path: file.path,
-            size: file.size,
-            sha256: file.sha256,
-            contentType: file.contentType,
-          })),
-          compatibility: result.version.compatibility ?? null,
-          capabilities: result.version.capabilities ?? null,
-          verification,
-          artifact: toReleaseArtifact(result.version, result.package.name),
-          sha256hash: result.version.sha256hash ?? null,
-          vtAnalysis: result.version.vtAnalysis ?? null,
-          skillSpectorAnalysis: result.version.skillSpectorAnalysis ?? null,
-          llmAnalysis: result.version.llmAnalysis ?? null,
-          staticScan: result.version.staticScan ?? null,
-        },
+        version: toPackageVersionResponse(result.version, result.package.name),
       },
       200,
       rate.headers,
@@ -3073,55 +4160,65 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
   }
 
   if (packageSegments[0] === "file") {
-    const path = new URL(request.url).searchParams.get("path")?.trim();
+    const requestUrl = new URL(request.url);
+    const path = requestUrl.searchParams.get("path")?.trim();
     if (!path) return text("Missing path", 400, rate.headers);
+    const preview = requestUrl.searchParams.get("preview") === "1";
     if (skillDetail?.skill) {
-      const moderationBlock = getPublicSkillFileAccessBlock(skillDetail.moderationInfo);
+      const selection = await getSkillVersionForRequest(ctx, skillDetail.skill, request);
+      if (selection.status !== "available") return text("Version not found", 404, rate.headers);
+      const { skill, version } = selection;
+      const moderationBlock = getPublicSkillVersionDownloadBlock(
+        getSkillFileModerationInfoFromSkill(skill),
+        version,
+        skill.latestVersionId ?? skill.tags?.latest,
+      );
       if (moderationBlock)
         return text(moderationBlock.message, moderationBlock.status, rate.headers);
-      const version = await getSkillVersionForRequest(ctx, skillDetail.skill, request);
-      if (!version || version.softDeletedAt) return text("Version not found", 404, rate.headers);
       const file = resolveSkillFilePath(version, path);
       if (!file) return text("File not found", 404, rate.headers);
       if (!("storageId" in file) || !file.storageId)
         return text("File not found", 404, rate.headers);
-      if (!isTextFile(file.path, file.contentType)) {
-        return text("Binary files are not served inline", 415, rate.headers);
-      }
-      if (file.size > MAX_RAW_FILE_BYTES) return text("File too large", 413, rate.headers);
+      const maxBytes = preview ? MAX_RAW_FILE_BYTES : MAX_PUBLISH_FILE_BYTES;
+      if (file.size > maxBytes) return text("File too large", 413, rate.headers);
       const blob = await ctx.storage.get(file.storageId);
       if (!blob) return text("File not found", 404, rate.headers);
-      return safeStoredTextFileResponse({
+      if (preview) {
+        return await safeStoredFilePreviewResponse({
+          blob,
+          path: file.path,
+          contentType: file.contentType,
+          sha256: file.sha256,
+          size: file.size,
+          headers: rate.headers,
+        });
+      }
+      return await safeStoredFileResponse({
         blob,
         path: file.path,
         contentType: file.contentType,
+        sha256: file.sha256,
+        size: file.size,
         headers: rate.headers,
       });
     }
-    const release = await getReleaseForRequest(ctx, publicPackage!, request);
+    const release = await getReleaseForRequest(
+      ctx,
+      publicPackage!,
+      request,
+      viewerUserId ?? undefined,
+    );
     if (!release) return text("Version not found", 404, rate.headers);
-    const securityBlock = getReleaseSecurityBlock(release);
-    if (securityBlock) return text(securityBlock.message, securityBlock.status, rate.headers);
-    const file = resolvePackageFilePath(release, path);
-    if (!file) return text("File not found", 404, rate.headers);
-    if (!isTextFile(file.path, file.contentType)) {
-      return text("Binary files are not served inline", 415, rate.headers);
-    }
-    if (file.size > MAX_RAW_FILE_BYTES) return text("File too large", 413, rate.headers);
-    const blob = await ctx.storage.get(file.storageId);
-    if (!blob) return text("File not found", 404, rate.headers);
-    return safeStoredTextFileResponse({
-      blob,
-      path: file.path,
-      contentType: file.contentType,
-      headers: rate.headers,
-    });
+    return packageFileResponse(ctx, release, path, preview, rate.headers);
   }
 
   if (packageSegments[0] === "download") {
     if (skillDetail?.skill) {
       const url = new URL("/api/v1/download", request.url);
       url.searchParams.set("slug", skillDetail.skill.slug);
+      if (skillDetail.owner?.handle) {
+        url.searchParams.set("ownerHandle", skillDetail.owner.handle);
+      }
       const requestUrl = new URL(request.url);
       const version = requestUrl.searchParams.get("version")?.trim();
       const tag = requestUrl.searchParams.get("tag")?.trim();
@@ -3132,24 +4229,42 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
         headers: mergeHeaders(rate.headers, { Location: url.toString() }, corsHeaders()),
       });
     }
-    const release = await getReleaseForRequest(ctx, publicPackage!, request);
+    const release = await getReleaseForRequest(
+      ctx,
+      publicPackage!,
+      request,
+      viewerUserId ?? undefined,
+    );
     if (!release) return text("Version not found", 404, rate.headers);
     const securityBlock = getReleaseSecurityBlock(release);
     if (securityBlock) return text(securityBlock.message, securityBlock.status, rate.headers);
-    const entries: Array<{ path: string; bytes: Uint8Array }> = [];
-    for (const file of release.files) {
-      const blob = await ctx.storage.get(file.storageId);
-      if (!blob) return text(`Missing stored file: ${file.path}`, 500, rate.headers);
-      entries.push({
-        path: file.path,
-        bytes: new Uint8Array(await blob.arrayBuffer()),
-      });
+    const storedZip =
+      release.artifactKind === "legacy-zip" && release.clawpackStorageId
+        ? await ctx.storage.get(release.clawpackStorageId)
+        : null;
+    if (release.artifactKind === "legacy-zip" && release.clawpackStorageId && !storedZip) {
+      return text("Missing stored package artifact", 500, rate.headers);
     }
-    const zip = buildDeterministicPackageZip(entries);
+    let zip: Uint8Array;
+    if (storedZip) {
+      zip = new Uint8Array(await storedZip.arrayBuffer());
+    } else {
+      // Historical legacy releases and npm packs need a compatibility ZIP projection.
+      const entries: Array<{ path: string; bytes: Uint8Array }> = [];
+      for (const file of release.files) {
+        const blob = await ctx.storage.get(file.storageId);
+        if (!blob) return text(`Missing stored file: ${file.path}`, 500, rate.headers);
+        entries.push({
+          path: file.path,
+          bytes: new Uint8Array(await blob.arrayBuffer()),
+        });
+      }
+      zip = buildDeterministicPackageZip(entries);
+    }
     const [zipSha256, zipSha256Base64] = await Promise.all([sha256Hex(zip), sha256Base64(zip)]);
     try {
       const identity = getDownloadIdentity(request, viewerUserId ? String(viewerUserId) : null);
-      if (identity) {
+      if (identity && !areDownloadMetricsPaused()) {
         await runMutationRef(
           ctx,
           internalRefs.downloadMetrics.recordDownloadMetricInternal,
@@ -3163,13 +4278,16 @@ export async function packagesGetRouterV1Handler(ctx: ActionCtx, request: Reques
     } catch {
       // Best-effort metric path; never fail package downloads.
     }
-    return new Response(new Blob([zip], { type: "application/zip" }), {
+    return new Response(streamPackageZip(zip), {
       status: 200,
       headers: mergeHeaders(
         rate.headers,
         {
           "Content-Type": "application/zip",
-          "Content-Disposition": `attachment; filename="${publicPackage!.name.replaceAll("/", "-")}-${release.version}.zip"`,
+          "Content-Length": String(zip.byteLength),
+          "Content-Disposition": contentDispositionAttachment(
+            `${publicPackage!.name.replaceAll("/", "-")}-${release.version}.zip`,
+          ),
           ETag: `"sha256:${zipSha256}"`,
           Digest: `sha-256=${zipSha256Base64}`,
           "X-ClawHub-Artifact-Type": "legacy-plugin-zip",
@@ -3189,44 +4307,6 @@ function parseNpmMirrorPath(request: Request) {
   return parsePackagePathSegments(segments);
 }
 
-function decodePackagePathSegment(segment: string) {
-  let decoded = segment;
-  for (let i = 0; i < 2 && decoded.includes("%"); i += 1) {
-    try {
-      const next = decodeURIComponent(decoded);
-      if (next === decoded) break;
-      decoded = next;
-    } catch {
-      break;
-    }
-  }
-  return decoded;
-}
-
-function parsePackagePathSegments(segments: string[]) {
-  if (segments.length === 0) return null;
-  const firstSegment = decodePackagePathSegment(segments[0]!);
-  if (firstSegment.startsWith("@")) {
-    if (firstSegment.includes("/")) {
-      const [scope, name, ...encodedRest] = firstSegment.split("/");
-      if (!scope || !name) return null;
-      return {
-        packageName: `${scope}/${name}`,
-        rest: [...encodedRest, ...segments.slice(1)],
-      };
-    }
-    if (segments.length < 2) return null;
-    return {
-      packageName: `${firstSegment}/${decodePackagePathSegment(segments[1]!)}`,
-      rest: segments.slice(2),
-    };
-  }
-  return {
-    packageName: firstSegment,
-    rest: segments.slice(1),
-  };
-}
-
 type NpmPackReleasePage = {
   page: ReleaseLike[];
   isDone: boolean;
@@ -3241,18 +4321,26 @@ async function listNpmPackReleases(
   const releases: ReleaseLike[] = [];
   let cursor: string | null = null;
   let done = false;
-  let pages = 0;
-  while (!done && pages < 20) {
-    pages += 1;
+  // Full plugin releases include manifests, files, and scan reports. A 100-row
+  // page can exhaust the query CPU budget even below the read-byte limit. Keep
+  // the existing 2,000-version bound, not a page bound that truncates small pages.
+  let remainingVersions = 2_000;
+  while (!done && remainingVersions > 0) {
     const result: NpmPackReleasePage = await runQueryRef(
       ctx,
       internalRefs.packages.listVersionsForViewerInternal,
       {
         name: packageName,
         viewerUserId: viewerUserId ?? undefined,
-        paginationOpts: { cursor, numItems: 100 },
+        paginationOpts: {
+          cursor,
+          numItems: Math.min(5, remainingVersions),
+          maximumBytesRead: 512 * 1024,
+        },
       },
     );
+    // Filtered native pages may be empty; charge those too to bound the loop.
+    remainingVersions -= Math.max(result.page.length, 1);
     releases.push(
       ...result.page.filter(
         (release: ReleaseLike) =>
@@ -3296,7 +4384,7 @@ export async function npmMirrorGetHandler(ctx: ActionCtx, request: Request) {
   })) as {
     package: PublicPackageDocLike | null;
     latestRelease: ReleaseLike | null;
-    owner: { _id: Id<"users">; handle?: string; displayName?: string; image?: string } | null;
+    owner: PublicPublisher | null;
   } | null;
   if (!detail?.package) return text("Package not found", 404, rate.headers);
 
@@ -3319,7 +4407,6 @@ export async function npmMirrorGetHandler(ctx: ActionCtx, request: Request) {
 
   const versions = Object.fromEntries(
     releases.map((release) => {
-      const artifact = toReleaseArtifact(release, detail.package!.name);
       const urls = releaseArtifactUrls(request, detail.package!.name, release);
       return [
         release.version,
@@ -3330,8 +4417,8 @@ export async function npmMirrorGetHandler(ctx: ActionCtx, request: Request) {
           dependencies: packageJsonDependencies(release.extractedPackageJson),
           dist: {
             tarball: urls.tarballUrl,
-            integrity: artifact.npmIntegrity,
-            shasum: artifact.npmShasum,
+            integrity: release.npmIntegrity,
+            shasum: release.npmShasum,
           },
         },
       ];
@@ -3350,50 +4437,25 @@ export async function npmMirrorGetHandler(ctx: ActionCtx, request: Request) {
   );
 }
 
-export async function pluginsGetRouterV1Handler(ctx: ActionCtx, request: Request) {
+export async function pluginsGetRouterV1Handler(
+  ctx: ActionCtx,
+  request: Request,
+  connectors: readonly PluginConnector[] = PLUGIN_CONNECTORS,
+) {
   const segments = getPathSegments(request, "/api/v1/plugins/");
   if (segments.length === 0) return text("Not found", 404);
-  if (segments[0] === "search" && new URL(request.url).searchParams.has("q")) {
+  if (
+    segments[0] === "search" &&
+    (segments.length === 1 || new URL(request.url).searchParams.has("q"))
+  ) {
     return await searchPackages(ctx, request, {
       includeSkills: false,
       pluginFamilies: ["code-plugin", "bundle-plugin"],
+      pluginConnectors: connectors,
     });
   }
   return text("Not found", 404);
 }
-
-type PublicPackageDocLike = {
-  _id: Id<"packages">;
-  name: string;
-  displayName: string;
-  family: "skill" | "code-plugin" | "bundle-plugin";
-  tags: Record<string, Id<"packageReleases">>;
-  latestReleaseId?: Id<"packageReleases">;
-  channel: "official" | "community" | "private";
-  isOfficial: boolean;
-  scanStatus?: Doc<"packages">["scanStatus"];
-  publicDownloadBlocked?: boolean;
-  runtimeId?: string;
-  summary?: string;
-  latestVersion?: string | null;
-  compatibility?: Doc<"packages">["compatibility"];
-  capabilities?: Doc<"packages">["capabilities"];
-  verification?: Doc<"packages">["verification"];
-  artifact?: {
-    kind: "legacy-zip" | "npm-pack";
-    sha256?: string;
-    size?: number;
-    format?: string;
-    npmIntegrity?: string;
-    npmShasum?: string;
-    npmTarballName?: string;
-    npmUnpackedSize?: number;
-    npmFileCount?: number;
-  };
-  stats?: { downloads: number; installs: number; stars: number; versions: number };
-  createdAt: number;
-  updatedAt: number;
-};
 
 type PackageReadinessCheck = {
   id: string;
@@ -3405,9 +4467,6 @@ type PackageReadinessCheck = {
 function buildPackageReadiness(pkg: PublicPackageDocLike) {
   const checks: PackageReadinessCheck[] = [];
   const add = (check: PackageReadinessCheck) => checks.push(check);
-  const hostTargets = pkg.capabilities?.hostTargets ?? [];
-  const capabilityTags = pkg.capabilities?.capabilityTags ?? [];
-  const hasEnvironmentMetadata = capabilityTags.includes("environment:declared");
   const scanStatus = pkg.verification?.scanStatus ?? "not-run";
 
   add({
@@ -3459,23 +4518,6 @@ function buildPackageReadiness(pkg: PublicPackageDocLike) {
         : "pluginApi range and build OpenClaw version are required.",
   });
   add({
-    id: "host-targets",
-    label: "Host targets",
-    status: hostTargets.length > 0 ? "pass" : "warn",
-    message:
-      hostTargets.length > 0
-        ? `Targets: ${hostTargets.join(", ")}.`
-        : "Host targets are optional and not declared.",
-  });
-  add({
-    id: "environment",
-    label: "Environment metadata",
-    status: hasEnvironmentMetadata ? "pass" : "warn",
-    message: hasEnvironmentMetadata
-      ? "Runtime environment requirements are declared."
-      : "Runtime environment metadata is optional and not declared.",
-  });
-  add({
     id: "scan",
     label: "Security scan",
     status:
@@ -3492,7 +4534,7 @@ function buildPackageReadiness(pkg: PublicPackageDocLike) {
     package: {
       name: pkg.name,
       displayName: pkg.displayName,
-      family: pkg.family,
+      family: toPublicPackageFamily(pkg.family),
       isOfficial: pkg.isOfficial,
       latestVersion: pkg.latestVersion ?? null,
     },

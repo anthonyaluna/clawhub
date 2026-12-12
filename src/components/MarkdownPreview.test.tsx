@@ -64,6 +64,36 @@ describe("MarkdownPreview — raw HTML passthrough", () => {
     );
   });
 
+  it.each([
+    "//unlisted.example/pixel.png",
+    "/\\unlisted.example/pixel.png",
+    "\\\\unlisted.example/pixel.png",
+    "\\/unlisted.example/pixel.png",
+    "/&#9;/unlisted.example/pixel.png",
+    "/&#10;/unlisted.example/pixel.png",
+    "&#1;//unlisted.example/pixel.png",
+    "https:/\\unlisted.example/pixel.png",
+  ])("proxies browser-normalized external HTML image source %s after sanitization", (src) => {
+    const container = renderMarkdown(`<img src="${src}" alt="external image"/>`);
+    const rewritten = container.querySelector("img")?.getAttribute("src");
+    expect(rewritten).toBe(
+      "/_vercel/image?url=https%3A%2F%2Funlisted.example%2Fpixel.png&w=1024&q=75",
+    );
+  });
+
+  it("proxies protocol-relative Markdown images and picture sources", () => {
+    const container = renderMarkdown(
+      `![external](//unlisted.example/pixel.png)\n\n<picture><source srcset="//unlisted.example/dark.png 1x, /site.png 2x"/><img src="/site.png" alt="local"/></picture>`,
+    );
+    expect(container.querySelector('img[alt="external"]')?.getAttribute("src")).toBe(
+      "/_vercel/image?url=https%3A%2F%2Funlisted.example%2Fpixel.png&w=1024&q=75",
+    );
+    expect(container.querySelector("source")?.getAttribute("srcset")).toBe(
+      "/_vercel/image?url=https%3A%2F%2Funlisted.example%2Fdark.png&w=1024&q=75 1x, /site.png 2x",
+    );
+    expect(container.querySelector('img[alt="local"]')?.getAttribute("src")).toBe("/site.png");
+  });
+
   it("leaves relative <img src> alone when no assetBaseUrl is provided", () => {
     const { container } = render(
       <MarkdownPreview highlight={false}>{`![diagram](./images/foo.png)`}</MarkdownPreview>,
@@ -195,6 +225,31 @@ describe("MarkdownPreview — standard markdown still renders", () => {
     expect(code).not.toBeNull();
     expect(code?.textContent).toContain("const x = 1;");
   });
+
+  it("renders mermaid fenced code blocks as diagrams instead of plain code", () => {
+    const container = renderMarkdown("```mermaid\ngraph TD\n  A --> B\n```");
+
+    expect(container.querySelector("[data-mermaid-diagram]")).not.toBeNull();
+    expect(container.querySelector("pre code.language-mermaid")).toBeNull();
+  });
+
+  it("cleans up temporary Mermaid nodes when rendering falls back", async () => {
+    const { container } = render(
+      <MarkdownPreview highlight={false}>{"```mermaid\nnot a diagram\n```"}</MarkdownPreview>,
+    );
+
+    await waitFor(
+      () => {
+        expect(container.querySelector(".mermaid-diagram-error")).not.toBeNull();
+      },
+      { timeout: 8000 },
+    );
+    expect(
+      document.body.querySelector(
+        '[id^="clawhub-mermaid-"], [id^="dclawhub-mermaid-"], [id^="iclawhub-mermaid-"]',
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("MarkdownPreview — syntax highlighting", () => {
@@ -215,8 +270,42 @@ describe("MarkdownPreview — syntax highlighting", () => {
       { timeout: 8000 },
     );
 
+    expect(container.querySelector("code")?.className).toContain("language-ts");
+    expect(container.querySelector(".markdown-code-block-language")?.textContent).toBe("ts");
     // Raw code text must still be present after highlighting
     expect(container.querySelector("pre")?.textContent).toContain("const x");
+  });
+
+  it("uses github-light tokens when data-theme-resolved is light", async () => {
+    document.documentElement.dataset.themeResolved = "light";
+
+    const { container } = render(
+      <MarkdownPreview>{"```ts\nconst x: number = 1;\n```"}</MarkdownPreview>,
+    );
+
+    await waitFor(
+      () => {
+        const pre = container.querySelector("pre.shiki");
+        expect(pre?.className ?? "").toMatch(/github-light/);
+      },
+      { timeout: 8000 },
+    );
+  });
+
+  it("uses github-dark tokens when data-theme-resolved is dark", async () => {
+    document.documentElement.dataset.themeResolved = "dark";
+
+    const { container } = render(
+      <MarkdownPreview>{"```ts\nconst x: number = 1;\n```"}</MarkdownPreview>,
+    );
+
+    await waitFor(
+      () => {
+        const pre = container.querySelector("pre.shiki");
+        expect(pre?.className ?? "").toMatch(/github-dark/);
+      },
+      { timeout: 8000 },
+    );
   });
 
   it("leaves the highlight prop honored — highlight={false} renders plain <pre><code>", () => {
@@ -232,6 +321,14 @@ describe("MarkdownPreview — syntax highlighting", () => {
 });
 
 describe("MarkdownPreview — sanitization of malicious HTML", () => {
+  it("does not let user Markdown opt into or replace application analytics ownership", () => {
+    const container = renderMarkdown(
+      '<div data-analytics-public-detail=""><a href="https://example.test/" data-analytics-selection-owner="promotion">Resource</a></div>',
+    );
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("https://example.test/");
+    expect(container.querySelector("[data-analytics-public-detail]")).toBeNull();
+    expect(container.querySelector("[data-analytics-selection-owner]")).toBeNull();
+  });
   it("strips <script> tags", () => {
     const container = renderMarkdown(`hello<script>window.__pwn = 1;</script>world`);
     expect(container.querySelector("script")).toBeNull();

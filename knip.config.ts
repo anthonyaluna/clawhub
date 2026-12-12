@@ -34,9 +34,11 @@ const config = {
     ".": {
       entry: [
         "src/router.tsx!",
+        "src/server.ts!",
         "src/routes/**/*.{ts,tsx}!",
         "src/styles.css!",
         "server/**/*.{ts,tsx}!",
+        "emails/**/*.{ts,tsx}!",
         "scripts/**/*.{ts,mjs,js}!",
         "*.{config,setup}.{ts,mjs,js}!",
         ...convexRegisteredFunctionEntries,
@@ -45,33 +47,43 @@ const config = {
               "src/**/*.test.{ts,tsx}!",
               "src/__tests__/**/*.{ts,tsx}!",
               "convex/**/*.test.{ts,tsx}!",
-              "scripts/**/*.test.{ts,mjs,js}!",
+              "emails/**/*.test.{ts,tsx}!",
               "server/**/*.test.{ts,tsx}!",
             ]
           : []),
       ],
       ignoreDependencies: [
+        // Production email rendering imports the React Email TSX templates from Convex;
+        // Knip's production dependency pass does not trace that cross-root preview tree.
+        "@react-email/components",
         "@fontsource/bricolage-grotesque",
         "@fontsource/ibm-plex-mono",
-        "@fontsource/manrope",
         "@fontsource/noto-sans-sc",
         "tailwindcss",
         "tw-animate-css",
+        // The Convex skill frontmatter parser imports this through the
+        // convex/lib/skills directory index, which Knip's production pass does not trace.
+        "yaml",
       ],
       project: [
         "src/**/*.{ts,tsx}!",
         "src/**/*.css!",
         "convex/**/*.{ts,tsx}!",
+        "emails/**/*.{ts,tsx}!",
         "server/**/*.{ts,tsx}!",
         "scripts/**/*.{ts,mjs,js}!",
         "*.{config,setup}.{ts,mjs,js}!",
       ],
     },
     "packages/clawhub": {
+      // Copied canonical template implementations import these at runtime; dist is ignored.
+      ignoreDependencies: ["croner", "unicode-case-folding"],
       entry: [
         "bin/clawdhub.js!",
         "scripts/build.mjs!",
         "src/cli.ts!",
+        // Published compatibility entrypoint; the CLI imports its owner directly.
+        "src/cli/commands/unstar.ts!",
         "src/http.ts!",
         "src/schema/**/*.ts!",
         "vitest*.ts!",
@@ -85,9 +97,9 @@ const config = {
         "vitest*.ts!",
       ],
     },
-    "packages/clawhub-mod": {
+    "packages/clawhub-admin": {
       entry: [
-        "bin/clawhub-mod.js!",
+        "bin/clawhub-admin.js!",
         "scripts/build.mjs!",
         "scripts/typecheck.mjs!",
         "src/cli.ts!",
@@ -104,7 +116,7 @@ const config = {
         "../clawhub/src/**/*.ts!",
         "vitest*.ts!",
       ],
-      // The moderator build emits selected public CLI helpers into its own dist.
+      // The admin build emits selected public CLI helpers into its own dist.
       ignoreDependencies: [
         "arktype",
         "fflate",

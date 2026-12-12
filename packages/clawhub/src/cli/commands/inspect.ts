@@ -1,18 +1,29 @@
-import { apiRequest, fetchText, registryUrl } from "../../http.js";
+import { apiRequest, fetchBinary, fetchText, getHttpErrorStatus, registryUrl } from "../../http.js";
 import {
   ApiRoutes,
   PLATFORM_SKILL_LICENSE,
   PLATFORM_SKILL_LICENSE_SUMMARY,
   ApiV1SkillModerationResponseSchema,
+  ApiV1SkillPublicationResponseSchema,
   ApiV1SkillResponseSchema,
   ApiV1SkillVerifyResponseSchema,
   ApiV1SkillVersionListResponseSchema,
   ApiV1SkillVersionResponseSchema,
+  decodeUtf8Text,
+  type ApiV1SkillPublicationResponse,
 } from "../../schema/index.js";
 import { getOptionalAuthToken } from "../authToken.js";
+import { withLoaderErrorHandling } from "../loader.js";
+import { writeJsonIfRequested } from "../output.js";
 import { getRegistry } from "../registry.js";
+import {
+  parsePublishedSkillRef,
+  parseSkillsShCliReference,
+  SKILLS_SH_SCANNED_LABEL,
+  SKILLS_SH_UNSCANNED_LABEL,
+} from "../skillReference.js";
 import type { GlobalOpts } from "../types.js";
-import { createSpinner, fail, formatError } from "../ui.js";
+import { createCrabLoader, fail, formatError, styleText } from "../ui.js";
 
 type InspectOptions = {
   version?: string;
@@ -60,20 +71,39 @@ type ModerationDiagnostics = {
 } | null;
 
 export async function cmdInspect(opts: GlobalOpts, slug: string, options: InspectOptions = {}) {
-  const trimmed = slug.trim();
-  if (!trimmed) fail("Slug required");
+  const requested = parsePublishedSkillRef(slug);
+  const trimmed = requested.slug;
+  if (!trimmed) fail("Skill required");
   if (options.version && options.tag) fail("Use either --version or --tag");
 
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner("Fetching skill");
-  try {
+  const token = await getOptionalAuthToken(registry);
+  const spinner = createCrabLoader("Fetching skill");
+  return await withLoaderErrorHandling(spinner, async () => {
     let skillResult: Awaited<ReturnType<typeof fetchSkillDetail>> | null = null;
     let moderationDiagnostics: ModerationDiagnostics = null;
     try {
-      skillResult = await fetchSkillDetail(registry, trimmed, token);
+      skillResult = await fetchSkillDetail(registry, trimmed, requested.ownerHandle, token);
     } catch (error) {
-      moderationDiagnostics = await fetchModerationDiagnostics(registry, trimmed, token);
+      const publication = await fetchPublicationAfterReadFailure(
+        registry,
+        trimmed,
+        requested.ownerHandle,
+        options.version,
+        token,
+        error,
+      );
+      if (publication) {
+        spinner.stop();
+        printOwnerPublication(publication, requested.ownerHandle, options);
+        return;
+      }
+      moderationDiagnostics = await fetchModerationDiagnostics(
+        registry,
+        trimmed,
+        requested.ownerHandle,
+        token,
+      );
       if (moderationDiagnostics?.moderation) {
         spinner.stop();
         const output = {
@@ -100,15 +130,20 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
       return;
     }
 
-    moderationDiagnostics = await fetchModerationDiagnostics(registry, trimmed, token);
+    moderationDiagnostics = await fetchModerationDiagnostics(
+      registry,
+      trimmed,
+      requested.ownerHandle,
+      token,
+    );
 
     const skill = skillResult.skill;
     const tags = normalizeTags(skill.tags);
     const latestVersion = skillResult.latestVersion?.version ?? tags.latest ?? null;
     const taggedVersion = options.tag ? (tags[options.tag] ?? null) : null;
     if (options.tag && !taggedVersion) {
-      spinner.fail(`Unknown tag "${options.tag}"`);
-      return;
+      spinner.stop();
+      fail(`Unknown tag "${options.tag}"`);
     }
     const requestedVersion = options.version ?? taggedVersion ?? null;
 
@@ -117,17 +152,36 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
       const targetVersion = requestedVersion ?? latestVersion;
       if (!targetVersion) fail("Could not resolve latest version");
       spinner.text = `Fetching ${trimmed}@${targetVersion}`;
-      versionResult = await apiRequest(
-        registry,
-        {
-          method: "GET",
-          path: `${ApiRoutes.skills}/${encodeURIComponent(trimmed)}/versions/${encodeURIComponent(
-            targetVersion,
-          )}`,
+      try {
+        versionResult = await apiRequest(
+          registry,
+          {
+            method: "GET",
+            url: ownerScopedUrl(
+              registry,
+              `${ApiRoutes.skills}/${encodeURIComponent(trimmed)}/versions/${encodeURIComponent(
+                targetVersion,
+              )}`,
+              requested.ownerHandle,
+            ),
+            token,
+          },
+          ApiV1SkillVersionResponseSchema,
+        );
+      } catch (error) {
+        const publication = await fetchPublicationAfterReadFailure(
+          registry,
+          trimmed,
+          requested.ownerHandle,
+          options.version,
           token,
-        },
-        ApiV1SkillVersionResponseSchema,
-      );
+          error,
+        );
+        if (!publication) throw error;
+        spinner.stop();
+        printOwnerPublication(publication, requested.ownerHandle, options, skillResult);
+        return;
+      }
     }
 
     let versionsList: { items?: unknown[]; nextCursor?: string | null } | null = null;
@@ -137,6 +191,7 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
         `${ApiRoutes.skills}/${encodeURIComponent(trimmed)}/versions`,
         registry,
       );
+      if (requested.ownerHandle) url.searchParams.set("ownerHandle", requested.ownerHandle);
       url.searchParams.set("limit", String(limit));
       spinner.text = `Fetching versions (${limit})`;
       versionsList = await apiRequest(
@@ -146,9 +201,10 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
       );
     }
 
-    let fileContent: string | null = null;
+    let fileBytes: Uint8Array | null = null;
     if (options.file) {
       const url = registryUrl(`${ApiRoutes.skills}/${encodeURIComponent(trimmed)}/file`, registry);
+      if (requested.ownerHandle) url.searchParams.set("ownerHandle", requested.ownerHandle);
       url.searchParams.set("path", options.file);
       if (options.version) {
         url.searchParams.set("version", options.version);
@@ -158,7 +214,7 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
         url.searchParams.set("version", latestVersion);
       }
       spinner.text = `Fetching ${options.file}`;
-      fileContent = await fetchText(registry, { url: url.toString(), token });
+      fileBytes = await fetchBinary(registry, { url: url.toString(), token });
     }
 
     spinner.stop();
@@ -170,7 +226,14 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
       moderation: moderationDiagnostics?.moderation ?? skillResult.moderation ?? null,
       version: versionResult?.version ?? null,
       versions: versionsList?.items ?? null,
-      file: options.file ? { path: options.file, content: fileContent } : null,
+      file:
+        options.file && fileBytes
+          ? {
+              path: options.file,
+              content: decodeUtf8Text(fileBytes),
+              contentBase64: Buffer.from(fileBytes).toString("base64"),
+            }
+          : null,
     };
 
     if (options.json) {
@@ -194,6 +257,7 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
       printVersionSummary(versionResult.version);
       printSecuritySummary(versionResult.version);
     }
+    if (shouldPrintMeta) printInspectFooter();
 
     if (versionsList?.items && Array.isArray(versionsList.items)) {
       if (versionsList.items.length === 0) {
@@ -220,15 +284,11 @@ export async function cmdInspect(opts: GlobalOpts, slug: string, options: Inspec
       }
     }
 
-    if (options.file && fileContent !== null) {
+    if (options.file && fileBytes !== null) {
       if (shouldPrintMeta) console.log(`\n${options.file}:\n`);
-      process.stdout.write(fileContent);
-      if (!fileContent.endsWith("\n")) process.stdout.write("\n");
+      process.stdout.write(fileBytes);
     }
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
-  }
+  });
 }
 
 export async function cmdVerifySkill(
@@ -236,15 +296,25 @@ export async function cmdVerifySkill(
   slug: string,
   options: VerifySkillOptions = {},
 ) {
-  const trimmed = slug.trim();
-  if (!trimmed) fail("Slug required");
+  const skillsShRef = parseSkillsShCatalogRef(slug);
+  if (skillsShRef && (options.version || options.tag || options.card)) {
+    fail("skills.sh verification does not support --version, --tag, or --card");
+  }
+  const requested = skillsShRef ? { slug: skillsShRef.slug } : parsePublishedSkillRef(slug);
+  const trimmed = requested.slug;
+  if (!trimmed) fail("Skill required");
   if (options.version && options.tag) fail("Use either --version or --tag");
 
-  const token = await getOptionalAuthToken();
   const registry = await getRegistry(opts, { cache: true });
-  const spinner = createSpinner("Fetching skill verification");
-  try {
+  const token = await getOptionalAuthToken(registry);
+  const spinner = createCrabLoader("Fetching skill verification");
+  return await withLoaderErrorHandling(spinner, async () => {
     const url = registryUrl(`${ApiRoutes.skills}/${encodeURIComponent(trimmed)}/verify`, registry);
+    if (skillsShRef) {
+      url.searchParams.set("reference", skillsShRef.sourceRef);
+    } else if (requested.ownerHandle) {
+      url.searchParams.set("ownerHandle", requested.ownerHandle);
+    }
     if (options.version) {
       url.searchParams.set("version", options.version);
     } else if (options.tag) {
@@ -256,6 +326,7 @@ export async function cmdVerifySkill(
       { method: "GET", url: url.toString(), token },
       ApiV1SkillVerifyResponseSchema,
     );
+    if (skillsShRef) validateSkillsShVerification(result, skillsShRef.sourceRef);
 
     if (options.card) {
       const cardUrl = readSkillCardUrl(result);
@@ -273,16 +344,255 @@ export async function cmdVerifySkill(
 
     console.log(JSON.stringify(result, null, 2));
     if (!readBoolean(result, "ok")) process.exitCode = 1;
-  } catch (error) {
-    spinner.fail(formatError(error));
-    throw error;
+  });
+}
+
+function parseSkillsShCatalogRef(raw: string) {
+  return parseSkillsShCliReference(raw);
+}
+
+function validateSkillsShVerification(result: unknown, requestedRef: string) {
+  const record = asRecord(result);
+  const provenance = asRecord(record.provenance);
+  const security = asRecord(record.security);
+  if (provenance.source !== "skills.sh" || provenance.reference !== requestedRef) {
+    fail("skills.sh verification did not preserve the requested external provenance");
+  }
+  const scanState = security.clawhubScan;
+  const label = typeof security.label === "string" ? security.label.trim() : "";
+  if (scanState !== "unscanned" && scanState !== "scanned") {
+    fail("skills.sh verification did not return a ClawHub scan state");
+  }
+  if (!label) fail("skills.sh verification did not return a trust label");
+  if (scanState === "unscanned") {
+    const reasons = Array.isArray(record.reasons) ? record.reasons : [];
+    if (
+      record.ok !== false ||
+      record.decision !== "fail" ||
+      label !== SKILLS_SH_UNSCANNED_LABEL ||
+      !reasons.includes(SKILLS_SH_UNSCANNED_LABEL)
+    ) {
+      fail(`skills.sh verification must report "${SKILLS_SH_UNSCANNED_LABEL}" rather than pass`);
+    }
+  } else {
+    if (label !== SKILLS_SH_SCANNED_LABEL) {
+      fail(`scanned skills.sh verification must report "${SKILLS_SH_SCANNED_LABEL}"`);
+    }
+    if (!isCanonicalNativeSkillRef(record.canonicalRef)) {
+      fail("scanned skills.sh verification must return a canonical native reference");
+    }
   }
 }
 
-function fetchSkillDetail(registry: string, slug: string, token: string | undefined) {
+function isCanonicalNativeSkillRef(value: unknown) {
+  if (typeof value !== "string") return false;
+  const canonicalRef = value.trim();
+  if (!canonicalRef.startsWith("@")) return false;
+  try {
+    const parsed = parsePublishedSkillRef(canonicalRef);
+    return Boolean(
+      parsed.ownerHandle &&
+      isSafeNativeSkillSegment(parsed.ownerHandle) &&
+      isSafeNativeSkillSegment(parsed.slug) &&
+      canonicalRef === `@${parsed.ownerHandle}/${parsed.slug}`,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isSafeNativeSkillSegment(value: string) {
+  return Boolean(value) && !value.includes("/") && !value.includes("\\") && !value.includes("..");
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function ownerScopedUrl(registry: string, path: string, ownerHandle: string | undefined) {
+  const url = registryUrl(path, registry);
+  if (ownerHandle) url.searchParams.set("ownerHandle", ownerHandle);
+  return url.toString();
+}
+
+async function fetchPublicationAfterReadFailure(
+  registry: string,
+  slug: string,
+  ownerHandle: string | undefined,
+  version: string | undefined,
+  token: string | undefined,
+  error: unknown,
+): Promise<ApiV1SkillPublicationResponse | null> {
+  if (!token || !version || ![403, 404, 423].includes(getHttpErrorStatus(error) ?? 0)) return null;
+  try {
+    const result = await apiRequest(
+      registry,
+      {
+        method: "GET",
+        url: ownerScopedUrl(
+          registry,
+          `${ApiRoutes.skills}/${encodeURIComponent(slug)}/versions/${encodeURIComponent(version)}/publication`,
+          ownerHandle,
+        ),
+        token,
+      },
+      ApiV1SkillPublicationResponseSchema,
+    );
+    return result.publication.stage === "published" ? null : result;
+  } catch (statusError) {
+    if ([401, 403, 404].includes(getHttpErrorStatus(statusError) ?? 0)) return null;
+    throw statusError;
+  }
+}
+
+export async function cmdSkillPublication(
+  opts: GlobalOpts,
+  skillArg: string,
+  options: { version?: string; json?: boolean } = {},
+) {
+  const requested = parsePublishedSkillRef(skillArg);
+  const version = options.version?.trim();
+  if (!version) {
+    fail(
+      "Pass --version. Publication status is for one exact version, not the public latest version.",
+    );
+  }
+  const registry = await getRegistry(opts, { cache: true });
+  const token = await getOptionalAuthToken(registry);
+  if (!token) fail("Not logged in to this registry. Run: clawhub login");
+  const result = await apiRequest(
+    registry,
+    {
+      method: "GET",
+      url: ownerScopedUrl(
+        registry,
+        `${ApiRoutes.skills}/${encodeURIComponent(requested.slug)}/versions/${encodeURIComponent(version)}/publication`,
+        requested.ownerHandle,
+      ),
+      token,
+    },
+    ApiV1SkillPublicationResponseSchema,
+  );
+  if (writeJsonIfRequested(options.json, result)) return;
+  const skillRef = requested.ownerHandle
+    ? `@${requested.ownerHandle}/${result.skill.slug}`
+    : result.skill.slug;
+  console.log(`${result.skill.displayName} (${skillRef}) ${result.publication.version}`);
+  if (result.publication.stage === "published") {
+    console.log("Published");
+    console.log(
+      "Publication of this version is complete. Current visibility can still be restricted.",
+    );
+    return;
+  }
+  printPublicationGuidance(result, skillRef);
+}
+
+function printOwnerPublication(
+  result: ApiV1SkillPublicationResponse,
+  ownerHandle: string | undefined,
+  options: InspectOptions,
+  publicDetail?: Awaited<ReturnType<typeof fetchSkillDetail>>,
+) {
+  const publication = result.publication;
+  const skillRef = ownerHandle ? `@${ownerHandle}/${result.skill.slug}` : result.skill.slug;
+  const nextSteps = {
+    scanReport: `clawhub scan download ${skillRef} --version ${publication.version}`,
+    supportUrl: "https://github.com/openclaw/clawhub/issues/new",
+  };
+  if (options.file || options.files) process.exitCode = 1;
+  if (options.json) {
+    console.log(
+      JSON.stringify(
+        {
+          skill: publicDetail?.skill ?? result.skill,
+          latestVersion: publicDetail?.latestVersion ?? null,
+          owner: publicDetail?.owner ?? null,
+          moderation: publicDetail?.moderation ?? null,
+          version: null,
+          versions: null,
+          file: null,
+          publication,
+          nextSteps,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+  console.log(`${result.skill.displayName} (${skillRef}) — ${publication.version}`);
+  printPublicationGuidance(result, skillRef, publicDetail);
+}
+
+function printPublicationGuidance(
+  result: ApiV1SkillPublicationResponse,
+  skillRef: string,
+  publicDetail?: Awaited<ReturnType<typeof fetchSkillDetail>>,
+) {
+  const publication = result.publication;
+  const nextSteps = {
+    scanReport: `clawhub scan download ${skillRef} --version ${publication.version}`,
+    supportUrl: "https://github.com/openclaw/clawhub/issues/new",
+  };
+  const labels: Record<ApiV1SkillPublicationResponse["publication"]["stage"], string> = {
+    pending_checks: "Pending publication",
+    checks_failed: "Publication checks failed",
+    checks_incomplete: "Publication checks incomplete",
+    ready_to_finalize: "Publication queued",
+    finalizing: "Publishing version",
+    failed: "Publication failed",
+    blocked: "Publication blocked",
+    expired: "Publication expired",
+    unavailable: "Publication status unavailable",
+    published: "Published",
+  };
+  console.log(labels[publication.stage]);
+  console.log(
+    "This version is not public or installable. The submitted version is still recorded.",
+  );
+  if (publication.stage === "checks_failed") {
+    console.log("One or more required security checks could not complete.");
+  } else if (publication.stage === "checks_incomplete") {
+    console.log("Required supporting security evidence is still missing.");
+  } else if (publication.stage === "blocked") {
+    console.log(
+      "Security checks blocked this version. Review its stored findings before making changes.",
+    );
+  }
+  if (publicDetail?.latestVersion?.version) {
+    console.log(
+      `Current public version: ${publicDetail.latestVersion.version}. Its security result describes that release.`,
+    );
+  }
+  if (publication.checks) {
+    console.log(`Secret check: ${publication.checks.trufflehog}`);
+    console.log(`Security check: ${publication.checks.clawscan}`);
+  }
+  if (publication.retrying) {
+    console.log("This upload is waiting for another check attempt; you do not need a new version.");
+  }
+  console.log(`Retrieve any stored scan results: ${nextSteps.scanReport}`);
+  console.log(
+    `For recovery or an appeal, contact support with this version: ${nextSteps.supportUrl}`,
+  );
+}
+
+function fetchSkillDetail(
+  registry: string,
+  slug: string,
+  ownerHandle: string | undefined,
+  token: string | undefined,
+) {
   return apiRequest(
     registry,
-    { method: "GET", path: `${ApiRoutes.skills}/${encodeURIComponent(slug)}`, token },
+    {
+      method: "GET",
+      url: ownerScopedUrl(registry, `${ApiRoutes.skills}/${encodeURIComponent(slug)}`, ownerHandle),
+      token,
+    },
     ApiV1SkillResponseSchema,
   );
 }
@@ -290,6 +600,7 @@ function fetchSkillDetail(registry: string, slug: string, token: string | undefi
 async function fetchModerationDiagnostics(
   registry: string,
   slug: string,
+  ownerHandle: string | undefined,
   token: string | undefined,
 ): Promise<ModerationDiagnostics> {
   if (!token) return null;
@@ -298,7 +609,11 @@ async function fetchModerationDiagnostics(
       registry,
       {
         method: "GET",
-        path: `${ApiRoutes.skills}/${encodeURIComponent(slug)}/moderation`,
+        url: ownerScopedUrl(
+          registry,
+          `${ApiRoutes.skills}/${encodeURIComponent(slug)}/moderation`,
+          ownerHandle,
+        ),
         token,
       },
       ApiV1SkillModerationResponseSchema,
@@ -334,23 +649,61 @@ function printSkillSummary(result: {
   owner?: { handle?: string | null; displayName?: string | null; image?: string | null } | null;
 }) {
   const { skill } = result;
-  console.log(`${skill.slug}  ${skill.displayName}`);
-  if (skill.summary) console.log(`Summary: ${skill.summary}`);
-  const owner = result.owner?.handle || result.owner?.displayName;
-  if (owner) console.log(`Owner: ${owner}`);
-  console.log(`Created: ${formatTimestamp(skill.createdAt)}`);
-  console.log(`Updated: ${formatTimestamp(skill.updatedAt)}`);
-  if (result.latestVersion?.version) {
-    console.log(`Latest: ${result.latestVersion.version}`);
-  }
+  console.log("");
   console.log(
-    `License: ${result.versionLicense ?? result.latestVersion?.license ?? PLATFORM_SKILL_LICENSE} (${PLATFORM_SKILL_LICENSE_SUMMARY})`,
+    `${inspectRail("┌─")} ${styleText("inspect", "brand")} ${styleText("─".repeat(43), "muted")}`,
   );
+  console.log(
+    `${inspectRail("│")} ${styleText(skill.slug, "brand")}  ${styleText(
+      skill.displayName,
+      "strong",
+    )}`,
+  );
+  const owner = formatOwner(result.owner);
   const tags = normalizeTags(skill.tags);
   const tagEntries = Object.entries(tags);
-  if (tagEntries.length > 0) {
-    console.log(`Tags: ${tagEntries.map(([tag, version]) => `${tag}=${version}`).join(", ")}`);
+  const compactMeta = [
+    owner,
+    result.latestVersion?.version ? `v${result.latestVersion.version}` : null,
+    tagEntries.map(([tag, version]) => `${tag}=${version}`).join(", "),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  if (compactMeta) console.log(`${inspectRail("│")} ${styleText(compactMeta, "muted")}`);
+  console.log(inspectRail("│"));
+  if (skill.summary) printInspectRow("Summary", skill.summary);
+  if (owner) printInspectRow("Owner", owner);
+  if (result.latestVersion?.version) {
+    printInspectRow("Latest", result.latestVersion.version);
   }
+  printInspectRow(
+    "License",
+    `${result.versionLicense ?? result.latestVersion?.license ?? PLATFORM_SKILL_LICENSE} (${PLATFORM_SKILL_LICENSE_SUMMARY})`,
+  );
+  printInspectRow("Updated", formatTimestamp(skill.updatedAt));
+  printInspectRow("Created", formatTimestamp(skill.createdAt));
+  if (tagEntries.length > 0) {
+    printInspectRow("Tags", tagEntries.map(([tag, version]) => `${tag}=${version}`).join(", "));
+  }
+}
+
+function printInspectRow(label: string, value: string) {
+  console.log(`${inspectRail("│")} ${styleText(label.padEnd(8), "brand")} ${value}`);
+}
+
+function printInspectFooter() {
+  console.log(`${inspectRail("└")}${styleText("─".repeat(54), "muted")}`);
+}
+
+function inspectRail(value: string) {
+  return styleText(value, "brand");
+}
+
+function formatOwner(
+  owner?: { handle?: string | null; displayName?: string | null; image?: string | null } | null,
+) {
+  if (owner?.handle) return `@${owner.handle}`;
+  return owner?.displayName ?? null;
 }
 
 function printVersionSummary(version: unknown) {
@@ -358,12 +711,12 @@ function printVersionSummary(version: unknown) {
   const entry = version as { version?: unknown; createdAt?: unknown; changelog?: unknown };
   const value = typeof entry.version === "string" ? entry.version : null;
   if (!value) return;
-  console.log(`Selected: ${value}`);
+  printInspectRow("Selected", value);
   if (typeof entry.createdAt === "number") {
-    console.log(`Selected At: ${formatTimestamp(entry.createdAt)}`);
+    printInspectRow("Sel Time", formatTimestamp(entry.createdAt));
   }
   if (typeof entry.changelog === "string" && entry.changelog.trim()) {
-    console.log(`Changelog: ${truncate(entry.changelog, 120)}`);
+    printInspectRow("Change", truncate(entry.changelog, 120));
   }
 }
 
@@ -375,24 +728,25 @@ function printModerationSummary(moderation: unknown) {
     : status.isSuspicious
       ? "SUSPICIOUS"
       : (status.verdict ?? "clean").toUpperCase();
-  console.log(`Moderation: ${label}`);
+  printInspectRow("Moderate", label);
   if (status.reasonCodes?.length) {
-    console.log(`Reasons: ${status.reasonCodes.join(", ")}`);
+    printInspectRow("Reasons", status.reasonCodes.join(", "));
   }
   if (status.legacyReason) {
-    console.log(`Moderation Reason: ${status.legacyReason}`);
+    printInspectRow("Reason", status.legacyReason);
   }
   if (typeof status.updatedAt === "number") {
-    console.log(`Moderation Updated: ${formatTimestamp(status.updatedAt)}`);
+    printInspectRow("Mod Time", formatTimestamp(status.updatedAt));
   }
   if (status.engineVersion) {
-    console.log(`Moderation Engine: ${status.engineVersion}`);
+    printInspectRow("Engine", status.engineVersion);
   }
   if (status.summary) {
-    console.log(`Moderation Summary: ${truncate(status.summary, 160)}`);
+    printInspectRow("Mod Note", truncate(status.summary, 160));
   }
   if (status.legacyReason === "quality.low") {
-    console.log(
+    printInspectRow(
+      "Guidance",
       "Visibility Guidance: publish a substantive update that passes quality assessment, then re-run inspect.",
     );
   }
@@ -504,15 +858,15 @@ function printSecuritySummary(version: unknown) {
   if (!version || typeof version !== "object") return;
   const sec = normalizeSecurity((version as { security?: unknown }).security);
   if (!sec) return;
-  console.log(`Security: ${sec.status.toUpperCase()}`);
+  printInspectRow("Security", sec.status.toUpperCase());
   if (sec.hasWarnings) {
-    console.log("Warnings: yes");
+    printInspectRow("Warnings", "yes");
   }
   if (typeof sec.checkedAt === "number") {
-    console.log(`Checked: ${formatTimestamp(sec.checkedAt)}`);
+    printInspectRow("Checked", formatTimestamp(sec.checkedAt));
   }
   if (sec.model) {
-    console.log(`Model: ${sec.model}`);
+    printInspectRow("Model", sec.model);
   }
 }
 
@@ -553,7 +907,13 @@ function formatFileLine(file: FileEntry) {
 
 function formatTimestamp(timestamp: number) {
   if (!Number.isFinite(timestamp)) return "unknown";
-  return new Date(timestamp).toISOString();
+  const date = new Date(timestamp);
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const hours = String(date.getUTCHours()).padStart(2, "0");
+  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day} ${hours}:${minutes} UTC`;
 }
 
 function formatBytes(bytes: number) {

@@ -1,0 +1,215 @@
+name: Test Template Canary Prepublication Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Exact pending publication or fixed nonpublishing native qualification
+        required: true
+        type: choice
+        default: publication
+        options:
+          - publication
+          - qualification
+      attempt_id:
+        description: Exact Test publish attempt ID for @openclaw/hosted-e2e-canary
+        required: false
+        type: string
+
+concurrency:
+  group: test-template-canary-prepublication-${{ inputs.mode }}-${{ inputs.attempt_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate-request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      MODE: ${{ inputs.mode }}
+      ATTEMPT_ID: ${{ inputs.attempt_id }}
+    steps:
+      - name: Require a protected branch and an explicit bounded mode
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REPOSITORY:-}" != "openclaw/clawhub" ||
+                "${GITHUB_REF_PROTECTED:-}" != "true" ]]; then
+            echo "::error::Test canary checks require a protected openclaw/clawhub branch"
+            exit 1
+          fi
+          case "$MODE" in
+            publication)
+              if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+                echo "::error::Test publication checks must run from main"
+                exit 1
+              fi
+              if ! [[ "$ATTEMPT_ID" =~ ^[a-z0-9]{32}$ ]]; then
+                echo "::error::attempt_id must be one exact Convex document ID"
+                exit 1
+              fi
+              ;;
+            qualification)
+              if [[ "$GITHUB_REF" != "refs/heads/main" && "$GITHUB_REF" != "refs/heads/next" ]]; then
+                echo "::error::Nonpublishing qualification requires main or next"
+                exit 1
+              fi
+              if [[ -n "$ATTEMPT_ID" ]]; then
+                echo "::error::Nonpublishing qualification cannot accept an attempt ID"
+                exit 1
+              fi
+              ;;
+            *) echo "::error::Unknown qualification mode"; exit 1 ;;
+          esac
+
+  check-test-attempt:
+    needs: validate-request
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 100
+    environment:
+      name: Test
+    env:
+      CONVEX_URL: https://academic-chihuahua-392.convex.cloud
+      PREPUBLICATION_CLAWSCAN_TIMEOUT_MS: "900000"
+      PREPUBLICATION_CLAWSCAN_SANDBOX: "off"
+      PREPUBLICATION_TRUFFLEHOG_IMAGE: ghcr.io/trufflesecurity/trufflehog:3.95.6@sha256:96f8429082cb2d4ae73b1096dcdb2f5aa139881d97042b0c5e5fa226a392e056
+      PREPUBLICATION_WORKER_ID: github-actions:test-canary:${{ github.run_id }}:${{ github.run_attempt }}
+    steps:
+      - name: Reserve hosted worker drain deadline
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+          fs.appendFileSync(process.env.GITHUB_ENV, 'SECURITY_SCAN_WORKER_HOST_DEADLINE_MS=' + (Date.now() + 100 * 60000 - 120000) + String.fromCharCode(10));
+          NODE
+
+      - uses: actions/checkout@v7.0.1
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Verify permanent Test backend
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          TEST_CONVEX_DEPLOYMENT: ${{ vars.CONVEX_DEPLOYMENT }}
+          TEST_CONVEX_URL: ${{ vars.VITE_CONVEX_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "$TEST_CONVEX_DEPLOYMENT" != "prod:academic-chihuahua-392" ||
+                "$TEST_CONVEX_URL" != "$CONVEX_URL" ||
+                "$CONVEX_DEPLOY_KEY" != prod:academic-chihuahua-392\|* ]]; then
+            echo "::error::Test deployment configuration does not target academic-chihuahua-392"
+            exit 1
+          fi
+          test_env="$(bunx convex env get CLAWHUB_ENV --prod)"
+          if [[ "$test_env" != "test" ]]; then
+            echo "::error::Target Convex deployment is not marked Test"
+            exit 1
+          fi
+          deployment_json="$(bunx convex run --no-push appMeta:getDeploymentInfo --prod)"
+          build_sha="$(jq -r '.appBuildSha // empty' <<< "$deployment_json")"
+          if [[ "$build_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Test backend build SHA does not match this workflow commit"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12.16"
+
+      - name: Install Codex CLI
+        uses: ./.github/actions/setup-codex
+
+      - name: Install ClawScan CLI
+        run: |
+          set -euo pipefail
+          sh scripts/security/install-clawscan.sh
+
+      - name: Install SkillSpector
+        run: |
+          set -euo pipefail
+          sh scripts/security/install-clawscan-scanners.sh skillspector
+
+      - name: Install A.I.G scanner
+        run: |
+          set -euo pipefail
+          sh scripts/security/install-clawscan-scanners.sh aig
+
+      - name: Prepare qualified plugin Docker runtime
+        run: |
+          set -eu
+          . scripts/security/clawscan-install-source.sh
+          if [ "$(cat scripts/security/clawscan-source-commit.txt)" != "$qualified_source_commit" ]; then
+            echo 'Default source has no qualified plugin Docker runtime; retaining legacy setup.'
+            exit 0
+          fi
+          sh scripts/security/install-clawscan-scanners.sh aig-mcp
+
+      - name: Run exact Test Template publish checks
+        if: inputs.mode == 'publication' && github.ref == 'refs/heads/main'
+        timeout-minutes: 75
+        env:
+          ATTEMPT_ID: ${{ inputs.attempt_id }}
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DEFAULT_BASE_URL: https://api.openai.com/v1
+          DEFAULT_MODEL: ${{ vars.DEFAULT_MODEL || 'gpt-6.1-sol' }}
+          REASONING_EFFORT: ${{ vars.REASONING_EFFORT || 'medium' }}
+          SKILLSPECTOR_MODEL: ${{ vars.SKILLSPECTOR_MODEL || 'gpt-6.1-sol' }}
+          SKILLSPECTOR_REASONING_EFFORT: ${{ vars.SKILLSPECTOR_REASONING_EFFORT || 'medium' }}
+          LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OPENAI_API_KEY" ]]; then
+            echo "::error::Repository OPENAI_API_KEY is required for ClawScan"
+            exit 1
+          fi
+          attempt_json="$(bunx convex run --no-push publishAttempts:getPackagePublishAttemptStatusInternal "{\"attemptId\":\"$ATTEMPT_ID\"}" --prod)"
+          if ! jq -e --arg attempt "$ATTEMPT_ID" '
+            .attemptId == $attempt and
+            .name == "@openclaw/hosted-e2e-canary" and
+            (.status == "pending_checks" or .status == "ready_to_finalize")
+          ' <<< "$attempt_json" >/dev/null; then
+            echo "::error::Attempt is not a pending Test @openclaw Template canary publish"
+            exit 1
+          fi
+
+          worker_token="$(bunx convex env get SECURITY_SCAN_WORKER_TOKEN --prod)"
+          if [[ -z "$worker_token" ]]; then
+            echo "::error::Test SECURITY_SCAN_WORKER_TOKEN is missing"
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$worker_token"
+          SECURITY_SCAN_WORKER_TOKEN="$worker_token" \
+            bun run publish:prepublication-worker \
+              --attempt-id "$ATTEMPT_ID" \
+              --kind package \
+              --batch-limit 1 \
+              --max-jobs 1 \
+              --max-runtime-minutes 70
+          unset worker_token
+
+          attempt_json="$(bunx convex run --no-push publishAttempts:getPackagePublishAttemptStatusInternal "{\"attemptId\":\"$ATTEMPT_ID\"}" --prod)"
+          if ! jq -e --arg attempt "$ATTEMPT_ID" '
+            .attemptId == $attempt and
+            .status == "finalized" and
+            .checks.trufflehog.status == "clean" and
+            .checks.clawscan.status == "clean"
+          ' <<< "$attempt_json" >/dev/null; then
+            echo "::error::Test canary did not finalize with clean prepublication checks"
+            jq '{attemptId, status, checks, error}' <<< "$attempt_json"
+            exit 1
+          fi
+          jq '{attemptId, status, checks: {trufflehog: .checks.trufflehog.status, clawscan: .checks.clawscan.status}}' <<< "$attempt_json"
+
+      - name: Qualify fixed Template without publication
+        if: inputs.mode == 'qualification'
+        timeout-minutes: 75
+        env:
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DEFAULT_BASE_URL: https://api.openai.com/v1
+          DEFAULT_MODEL: ${{ vars.DEFAULT_MODEL || 'gpt-6.1-sol' }}
+          REASONING_EFFORT: ${{ vars.REASONING_EFFORT || 'medium' }}
+          LLM_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: bun scripts/security/qualify-test-template.ts

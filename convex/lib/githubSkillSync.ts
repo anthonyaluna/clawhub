@@ -1,17 +1,26 @@
-import { getFrontmatterValue, parseFrontmatter } from "./skills";
+import { ConvexError, type Infer, v } from "convex/values";
+import type { DisplayManifest, DisplayManifestStatus } from "./displayManifest";
+import { normalizeGitHubSkillKey } from "./githubSkillKey";
+import { sha256Hex } from "./hash";
+import {
+  shouldPreserveSecurityScanStateForUnchangedContent,
+  type SourceBackedSkillScanStatus,
+} from "./securityScanPolicy";
+import {
+  buildSkillPresentationIconPath,
+  OPENAI_SKILL_PRESENTATION_PATH,
+  parseOpenAiSkillPresentation,
+  resolveSkillPresentation,
+  validateSkillPresentationIcon,
+} from "./skillPresentation";
+import { getFrontmatterValue } from "./skills/frontmatterValue";
+import { parseFrontmatter } from "./skills/skillMarkdown";
+import { createInitialSkillStats } from "./skillStats";
 
-export type GitHubSkillScanStatus = "clean" | "suspicious" | "malicious" | "pending" | "failed";
+export type { DisplayManifest, DisplayManifestStatus } from "./displayManifest";
+
+export type GitHubSkillScanStatus = SourceBackedSkillScanStatus;
 export type GitHubCurrentStatus = "present" | "missing" | "unknown";
-export type DisplayManifestStatus = "ok" | "missing" | "invalid" | "failed";
-
-export type DisplayManifest = {
-  notGrouped?: "top" | "bottom";
-  groupings: Array<{
-    title: string;
-    description?: string;
-    skills: string[];
-  }>;
-};
 
 export type GitHubSkillSourceSnapshot = {
   repo: string;
@@ -27,29 +36,44 @@ export type GitHubSkillSourceMetadataSnapshot = Omit<GitHubSkillSourceSnapshot, 
   skills: DiscoveredGitHubSkillMetadata[];
 };
 
-export type DiscoveredGitHubSkill = {
-  slug: string;
-  displayName: string;
-  summary?: string;
-  upstreamVersion?: string;
-  path: string;
-  skillMarkdownPath: string;
-  skillMarkdown: string;
-  skillCardMarkdownPath?: string;
-  skillCardMarkdown?: string;
-  contentHash: string;
+export const discoveredGitHubSkillContentValidator = v.object({
+  slug: v.string(),
+  displayName: v.string(),
+  summary: v.optional(v.string()),
+  upstreamVersion: v.optional(v.string()),
+  path: v.string(),
+  skillMarkdownPath: v.string(),
+  skillMarkdown: v.string(),
+  skillCardMarkdownPath: v.optional(v.string()),
+  skillCardMarkdown: v.optional(v.string()),
+  iconAsset: v.optional(
+    v.object({
+      path: v.string(),
+      sha256: v.string(),
+      contentType: v.string(),
+      size: v.number(),
+    }),
+  ),
+  contentHash: v.string(),
+});
+
+export const discoveredGitHubSkillMetadataValidator = discoveredGitHubSkillContentValidator.omit(
+  "skillMarkdown",
+  "skillCardMarkdown",
+);
+
+export type DiscoveredGitHubSkill = Infer<typeof discoveredGitHubSkillContentValidator> & {
+  iconBytes?: Uint8Array;
 };
 
-export type DiscoveredGitHubSkillMetadata = Omit<
-  DiscoveredGitHubSkill,
-  "skillMarkdown" | "skillCardMarkdown"
->;
+export type DiscoveredGitHubSkillMetadata = Infer<typeof discoveredGitHubSkillMetadataValidator>;
 
 export type ExistingGitHubSkillForSync = {
   _id: string;
   slug: string;
   displayName: string;
   summary?: string;
+  icon?: string;
   latestVersionSummary?: {
     version: string;
     createdAt: number;
@@ -161,11 +185,16 @@ export async function buildGitHubSkillSourceSnapshot({
   defaultBranch,
   commit,
   entries,
+  validateRasterIcon,
 }: {
   repo: string;
   defaultBranch: string;
   commit: string;
   entries: Record<string, Uint8Array>;
+  validateRasterIcon?: (args: {
+    bytes: Uint8Array;
+    contentType: "image/png" | "image/jpeg" | "image/webp";
+  }) => Promise<boolean>;
 }): Promise<GitHubSkillSourceSnapshot> {
   const normalizedEntries = normalizeEntryMap(entries);
   const manifestBytes = normalizedEntries["skills.sh.json"];
@@ -182,12 +211,63 @@ export async function buildGitHubSkillSourceSnapshot({
     const markdown = decodeUtf8(markdownBytes);
     const frontmatter = parseFrontmatter(markdown);
     const folderName = path.split("/").filter(Boolean).at(-1) ?? "";
-    const slug = slugFromPathSegment(folderName);
+    const slug = normalizeGitHubSkillKey(folderName);
     if (!slug) continue;
     const frontmatterName = getFrontmatterValue(frontmatter, "name")?.trim();
     const frontmatterDescription = getFrontmatterValue(frontmatter, "description")?.trim();
     const frontmatterVersion = getFrontmatterValue(frontmatter, "version")?.trim();
     const heading = firstMarkdownHeading(markdown);
+    const skillDisplayName = frontmatterName || heading || titleizeSlug(slug);
+    const openAiPresentationPath = findSkillRelativeFilePath(
+      normalizedEntries,
+      path,
+      OPENAI_SKILL_PRESENTATION_PATH,
+    );
+    const openAiPresentationBytes = openAiPresentationPath
+      ? normalizedEntries[openAiPresentationPath]
+      : undefined;
+    const openAiPresentation = openAiPresentationBytes
+      ? parseOpenAiSkillPresentation(decodeUtf8(openAiPresentationBytes))
+      : null;
+    const presentation = resolveSkillPresentation({
+      openAi: openAiPresentation,
+      skillDisplayName,
+      skillDescription: frontmatterDescription,
+      slug,
+    });
+    let iconBytes: Uint8Array | undefined;
+    let iconAsset: DiscoveredGitHubSkill["iconAsset"];
+    for (const iconPath of presentation.iconPaths ?? []) {
+      const iconAssetPath = findSkillRelativeFilePath(normalizedEntries, path, iconPath);
+      const candidateBytes = iconAssetPath ? normalizedEntries[iconAssetPath] : undefined;
+      if (!candidateBytes) continue;
+      try {
+        const validated = validateSkillPresentationIcon({
+          path: iconPath,
+          bytes: candidateBytes,
+        });
+        if (
+          validated.contentType !== "image/svg+xml" &&
+          validateRasterIcon &&
+          !(await validateRasterIcon({
+            bytes: candidateBytes,
+            contentType: validated.contentType,
+          }))
+        ) {
+          continue;
+        }
+        iconAsset = {
+          path: iconPath,
+          sha256: await sha256Hex(candidateBytes),
+          contentType: validated.contentType,
+          size: validated.size,
+        };
+        iconBytes = candidateBytes;
+        break;
+      } catch {
+        continue;
+      }
+    }
     const skillCardMarkdownPath = findFolderFilePath(
       normalizedEntries,
       path,
@@ -206,14 +286,15 @@ export async function buildGitHubSkillSourceSnapshot({
 
     skills.push({
       slug,
-      displayName: frontmatterName || heading || titleizeSlug(slug),
-      ...(frontmatterDescription ? { summary: frontmatterDescription } : {}),
+      displayName: presentation.displayName,
+      ...(presentation.summary ? { summary: presentation.summary } : {}),
       ...(frontmatterVersion ? { upstreamVersion: frontmatterVersion } : {}),
       path,
       skillMarkdownPath: skillMdPath,
       skillMarkdown: markdown,
       ...(skillCardMarkdownPath ? { skillCardMarkdownPath } : {}),
       ...(skillCardMarkdown !== undefined ? { skillCardMarkdown } : {}),
+      ...(iconAsset && iconBytes ? { iconAsset, iconBytes: new Uint8Array(iconBytes) } : {}),
       contentHash: await computeGitHubSkillFolderContentHash(normalizedEntries, path),
     });
   }
@@ -310,6 +391,9 @@ export function buildGitHubSkillSyncPlan({
           slug: discovered.slug,
           displayName: discovered.displayName,
           summary: discovered.summary,
+          icon: discovered.iconAsset
+            ? buildSkillPresentationIconPath(discovered.iconAsset.sha256)
+            : undefined,
           ownerUserId,
           ownerPublisherId,
           installKind: "github",
@@ -325,21 +409,9 @@ export function buildGitHubSkillSyncPlan({
           latestVersionId: undefined,
           latestVersionSummary: latestVersionSummary(discovered.upstreamVersion, now),
           tags: {},
-          capabilityTags: [],
           softDeletedAt: undefined,
           badges: undefined,
-          statsDownloads: 0,
-          statsStars: 0,
-          statsInstallsCurrent: 0,
-          statsInstallsAllTime: 0,
-          stats: {
-            downloads: 0,
-            stars: 0,
-            installsCurrent: 0,
-            installsAllTime: 0,
-            versions: 0,
-            comments: 0,
-          },
+          ...createInitialSkillStats(),
           ...moderation,
           createdAt: now,
           updatedAt: now,
@@ -365,11 +437,18 @@ export function buildGitHubSkillSyncPlan({
       !currentContentUnchanged ||
       existing.displayName !== discovered.displayName ||
       (existing.summary ?? undefined) !== (discovered.summary ?? undefined) ||
+      (existing.icon ?? undefined) !==
+        (discovered.iconAsset
+          ? buildSkillPresentationIconPath(discovered.iconAsset.sha256)
+          : undefined) ||
       (existing.githubPath ?? undefined) !== discovered.path ||
       !sameLatestVersionSummary(existing.latestVersionSummary, nextLatestVersionSummary);
     const patch = {
       displayName: discovered.displayName,
       summary: discovered.summary,
+      icon: discovered.iconAsset
+        ? buildSkillPresentationIconPath(discovered.iconAsset.sha256)
+        : undefined,
       ownerUserId,
       ...(ownerPublisherId ? { ownerPublisherId } : {}),
       githubSourceId: sourceId,
@@ -426,14 +505,7 @@ export function buildGitHubSkillSyncPlan({
 function githubScanStatusForUnchangedContent(
   status: GitHubSkillScanStatus | undefined,
 ): GitHubSkillScanStatus {
-  if (
-    status === "clean" ||
-    status === "failed" ||
-    status === "malicious" ||
-    status === "suspicious"
-  ) {
-    return status;
-  }
+  if (shouldPreserveSecurityScanStateForUnchangedContent(status)) return status;
   return "pending";
 }
 
@@ -495,7 +567,17 @@ export function githubBackedSkillModeration(
   };
 }
 
-function latestVersionSummary(version: string | undefined, now: number) {
+export function getGitHubSyncErrorMessage(error: unknown) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+  }
+  return String(error);
+}
+
+export function latestVersionSummary(version: string | undefined, now: number) {
   if (!version) return undefined;
   return {
     version,
@@ -516,13 +598,13 @@ function sameLatestVersionSummary(
 
 function assertStoredMarkdownSize(path: string, bytes: Uint8Array) {
   if (bytes.byteLength > MAX_STORED_MARKDOWN_BYTES) {
-    throw new Error(`GitHub skill markdown file is too large to cache: ${path}`);
+    throw new ConvexError(`GitHub skill markdown file is too large to cache: ${path}`);
   }
 }
 
 function assertStoredSkillContentSize(totalBytes: number) {
   if (totalBytes > MAX_STORED_SKILL_CONTENT_BYTES) {
-    throw new Error("GitHub skill cached markdown is too large");
+    throw new ConvexError("GitHub skill cached markdown is too large");
   }
 }
 
@@ -556,7 +638,7 @@ function discoverSkillPaths(entries: Record<string, Uint8Array>) {
   for (const skillMdPath of candidates) {
     const path = parentPath(skillMdPath);
     const folderName = path.split("/").filter(Boolean).at(-1) ?? "";
-    const slug = slugFromPathSegment(folderName);
+    const slug = normalizeGitHubSkillKey(folderName);
     if (!slug) continue;
     const paths = pathsBySlug.get(slug) ?? [];
     paths.push(skillMdPath);
@@ -570,11 +652,9 @@ function discoverSkillPaths(entries: Record<string, Uint8Array>) {
       continue;
     }
 
-    const canonicalPath = `skills/${slug}/${SKILL_MARKDOWN_BASENAME}`;
-    const exactTopLevelMatches = paths.filter((path) => path.toLowerCase() === canonicalPath);
-    const topLevelSkillMatches = paths.filter((path) => path.toLowerCase().startsWith("skills/"));
-    if (exactTopLevelMatches.length === 1 && topLevelSkillMatches.length === 1) {
-      selected.push(exactTopLevelMatches[0] as string);
+    const catalogSkillMatches = paths.filter((path) => path.toLowerCase().startsWith("skills/"));
+    if (catalogSkillMatches.length === 1) {
+      selected.push(catalogSkillMatches[0] as string);
       continue;
     }
 
@@ -589,7 +669,7 @@ function discoverSkillPaths(entries: Record<string, Uint8Array>) {
 }
 
 function duplicateSkillSlugError(slug: string, firstPath: string, secondPath: string) {
-  return new Error(
+  return new ConvexError(
     `GitHub skill source has duplicate normalized slug "${slug}" at ${firstPath} and ${secondPath}`,
   );
 }
@@ -610,7 +690,16 @@ function findFolderFilePath(
   });
 }
 
-function normalizeRepoPath(path: string) {
+function findSkillRelativeFilePath(
+  entries: Record<string, Uint8Array>,
+  folderPath: string,
+  relativePath: string,
+) {
+  const expected = folderPath ? `${folderPath}/${relativePath}` : relativePath;
+  return Object.hasOwn(entries, expected) ? expected : undefined;
+}
+
+export function normalizeRepoPath(path: string) {
   if (path.includes("\u0000")) return "";
   const normalized = path
     .replaceAll("\\", "/")
@@ -629,29 +718,6 @@ function parentPath(path: string) {
 
 function decodeUtf8(bytes: Uint8Array) {
   return new TextDecoder().decode(bytes);
-}
-
-async function sha256Hex(bytes: Uint8Array) {
-  const safe = new Uint8Array(bytes);
-  const buffer = safe.buffer.slice(safe.byteOffset, safe.byteOffset + safe.byteLength);
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return toHex(new Uint8Array(digest));
-}
-
-function toHex(bytes: Uint8Array) {
-  let out = "";
-  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
-  return out;
-}
-
-function slugFromPathSegment(value: string) {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-")
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
 }
 
 function titleizeSlug(slug: string) {

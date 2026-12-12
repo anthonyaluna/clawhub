@@ -18,7 +18,7 @@ Each public listing is a registry record with:
 - one or more published versions
 - metadata, summary, files, and source attribution
 - changelog and tag information such as `latest`
-- download, install, star, and comment signals
+- download, install, and star signals
 - security scan and moderation status
 
 The listing page is the canonical place for users to inspect what a skill or
@@ -46,12 +46,18 @@ metadata before installing. Package records can include API compatibility,
 minimum gateway version, host targets, environment requirements, and artifact
 digests.
 
-Use an explicit ClawHub install source when you want the registry to be the
-source of truth:
+Released OpenClaw versions through `2026.10.4` select ClawHub with a prefix:
 
 ```bash
 openclaw plugins install clawhub:<package>
 ```
+
+Updated main/dev builds with ClawHub-default support also accept
+`openclaw plugins install @composio/composio` without a prefix. Unscoped package
+names use `@latest`, such as `episodic-claw@latest`, to avoid bundled plugin
+shortcuts. Keep the explicit `clawhub:` form on released versions through
+`2026.10.4`; it also works on updated builds. Use
+`openclaw plugins install npm:<package>` to install directly from npm.
 
 ## Publishing
 
@@ -72,7 +78,7 @@ surface the published metadata, files, source attribution, and scan status.
 OpenClaw install commands use ClawHub as a package source:
 
 ```bash
-openclaw skills install <skill-slug>
+openclaw skills install @openclaw/demo
 openclaw plugins install clawhub:<package>
 ```
 
@@ -90,7 +96,7 @@ Public pages show scan summaries when available. Content that is held, hidden,
 or blocked may disappear from public search and install flows while remaining
 visible to the owner for diagnostics.
 
-See [Security Audits](./security-audits.md),
+See [Security](./security.md), [Security Audits](./security-audits.md),
 [Moderation and Account Safety](./moderation.md), and
 [Acceptable usage](./acceptable-usage.md).
 

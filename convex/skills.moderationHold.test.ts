@@ -1,26 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 import {
   applyUserModerationToOwnedSkillsBatchInternal,
   restoreOwnedSkillsForModerationLiftBatchInternal,
 } from "./skills";
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
+const applyHoldHandler = getTestHandler<
+  { ownerUserId: string; hiddenAt: number; cursor?: string },
+  { hiddenCount: number; scheduled: boolean }
+>(applyUserModerationToOwnedSkillsBatchInternal);
 
-const applyHoldHandler = (
-  applyUserModerationToOwnedSkillsBatchInternal as unknown as WrappedHandler<
-    { ownerUserId: string; hiddenAt: number; cursor?: string },
-    { hiddenCount: number; scheduled: boolean }
-  >
-)._handler;
-
-const restoreHoldHandler = (
-  restoreOwnedSkillsForModerationLiftBatchInternal as unknown as WrappedHandler<
-    { ownerUserId: string; holdPlacedAt: number; cursor?: string },
-    { restoredCount: number; scheduled: boolean; aborted?: boolean }
-  >
-)._handler;
+const restoreHoldHandler = getTestHandler<
+  { ownerUserId: string; holdPlacedAt: number; cursor?: string },
+  { restoredCount: number; scheduled: boolean; aborted?: boolean }
+>(restoreOwnedSkillsForModerationLiftBatchInternal);
 
 function makeCtx({
   user = { _id: "users:owner", requiresModerationAt: 1_000 },
@@ -107,19 +100,48 @@ describe("skills moderation holds", () => {
     );
   });
 
-  it("restores clean hold-hidden skills but keeps unscanned skills hidden pending scan", async () => {
+  it("restores from current ClawScan verdicts but keeps unscanned skills pending", async () => {
     vi.spyOn(Date, "now").mockReturnValue(2_000);
-    const { ctx, patch } = makeCtx({
+    const { ctx, patch, scheduler } = makeCtx({
       user: { _id: "users:owner", requiresModerationAt: undefined },
       versions: {
-        "versions:clean": { _id: "versions:clean", vtAnalysis: { status: "clean" } },
+        // Retired VirusTotal results no longer count as a completed scan.
+        "versions:vt-only": { _id: "versions:vt-only", vtAnalysis: { status: "clean" } },
+        "versions:clawscan-clean": {
+          _id: "versions:clawscan-clean",
+          llmAnalysis: { status: "clean" },
+        },
+        "versions:malicious": {
+          _id: "versions:malicious",
+          llmAnalysis: { status: "malicious" },
+        },
         "versions:pending": { _id: "versions:pending" },
       },
       skills: [
         {
-          _id: "skills:clean",
+          _id: "skills:vt-only",
           ownerUserId: "users:owner",
-          latestVersionId: "versions:clean",
+          latestVersionId: "versions:vt-only",
+          moderationStatus: "hidden",
+          moderationReason: "user.moderation",
+          moderationFlags: undefined,
+          softDeletedAt: undefined,
+          hiddenAt: 1_000,
+        },
+        {
+          _id: "skills:clawscan-clean",
+          ownerUserId: "users:owner",
+          latestVersionId: "versions:clawscan-clean",
+          moderationStatus: "hidden",
+          moderationReason: "user.moderation",
+          moderationFlags: undefined,
+          softDeletedAt: undefined,
+          hiddenAt: 1_000,
+        },
+        {
+          _id: "skills:malicious",
+          ownerUserId: "users:owner",
+          latestVersionId: "versions:malicious",
           moderationStatus: "hidden",
           moderationReason: "user.moderation",
           moderationFlags: undefined,
@@ -144,13 +166,28 @@ describe("skills moderation holds", () => {
       holdPlacedAt: 1_000,
     });
 
-    expect(result.restoredCount).toBe(2);
+    expect(result.restoredCount).toBe(4);
     expect(patch).toHaveBeenCalledWith(
-      "skills:clean",
+      "skills:vt-only",
+      expect.objectContaining({
+        moderationStatus: "hidden",
+        moderationReason: "pending.scan",
+        hiddenAt: undefined,
+      }),
+    );
+    expect(patch).toHaveBeenCalledWith(
+      "skills:clawscan-clean",
       expect.objectContaining({
         moderationStatus: "active",
-        moderationReason: "restored.moderation_lift",
+        moderationReason: "scanner.llm.clean",
         hiddenAt: undefined,
+      }),
+    );
+    expect(patch).toHaveBeenCalledWith(
+      "skills:malicious",
+      expect.objectContaining({
+        moderationStatus: "hidden",
+        moderationReason: "scanner.llm.malicious",
       }),
     );
     expect(patch).toHaveBeenCalledWith(
@@ -161,6 +198,11 @@ describe("skills moderation holds", () => {
         hiddenAt: undefined,
       }),
     );
+    // Versions without a completed ClawScan result get a scan so they can resolve.
+    const enqueuedVersionIds = scheduler.runAfter.mock.calls
+      .filter(([, , args]) => (args as { source?: string })?.source === "backfill")
+      .map(([, , args]) => (args as { versionId: string }).versionId);
+    expect(enqueuedVersionIds).toEqual(["versions:vt-only", "versions:pending"]);
   });
 
   it("aborts restore when the user was re-held", async () => {

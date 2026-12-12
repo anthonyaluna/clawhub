@@ -1,4 +1,14 @@
-import { PLUGIN_CATEGORY_DEFINITIONS } from "clawhub-schema";
+import type { PluginCategorySlug, SkillCategorySlug } from "clawhub-schema";
+import {
+  catalogBrowseIcon,
+  isPluginCategorySlug,
+  isSkillCategorySlug,
+  LEGACY_PLUGIN_CATEGORY_DEFINITIONS,
+  normalizeCatalogTopic,
+  PLUGIN_CATEGORY_DEFINITIONS,
+  resolveStoredSkillCategories,
+  SKILL_CATEGORY_DEFINITIONS,
+} from "clawhub-schema/catalogMetadata";
 
 export type SkillCategory = {
   slug: string;
@@ -13,138 +23,104 @@ export type BrowseCategory = {
   icon: string;
 };
 
-export const SKILL_CATEGORIES: SkillCategory[] = [
-  { slug: "mcp-tools", label: "MCP Tools", icon: "plug", keywords: ["mcp", "tool", "server"] },
-  {
-    slug: "prompts",
-    label: "Prompts",
-    icon: "message-square",
-    keywords: ["prompt", "template", "system"],
-  },
-  {
-    slug: "workflows",
-    label: "Workflows",
-    icon: "git-branch",
-    keywords: ["workflow", "pipeline", "chain"],
-  },
-  {
-    slug: "dev-tools",
-    label: "Dev Tools",
-    icon: "wrench",
-    keywords: ["dev", "debug", "lint", "test", "build"],
-  },
-  {
-    slug: "data",
-    label: "Data & APIs",
-    icon: "database",
-    keywords: ["api", "data", "fetch", "http", "rest", "graphql"],
-  },
-  {
-    slug: "security",
-    label: "Security",
-    icon: "shield",
-    keywords: ["security", "scan", "auth", "encrypt"],
-  },
-  {
-    slug: "automation",
-    label: "Automation",
-    icon: "zap",
-    keywords: ["auto", "cron", "schedule", "bot"],
-  },
-  { slug: "other", label: "Other", icon: "package", keywords: [] },
-];
+export const SKILL_CATEGORIES: SkillCategory[] = SKILL_CATEGORY_DEFINITIONS.map(
+  ({ slug, label, icon, keywords }) => ({
+    slug,
+    label,
+    icon: catalogBrowseIcon(slug, icon),
+    keywords: [...keywords],
+  }),
+);
 
 export const PLUGIN_CATEGORIES: BrowseCategory[] = PLUGIN_CATEGORY_DEFINITIONS.map(
   ({ slug, label, icon }) => ({
     slug,
     label,
-    icon,
+    icon: catalogBrowseIcon(slug, icon),
   }),
 );
 
 export const ALL_CATEGORY_KEYWORDS = SKILL_CATEGORIES.flatMap((c) => c.keywords);
 
-type SkillCategoryCandidate = {
-  slug: string;
-  displayName: string;
-  summary?: string | null;
-  capabilityTags?: string[] | null;
-};
+const LEGACY_PLUGIN_BROWSE_CATEGORY_ALIASES = {
+  "mcp-tooling": "tools",
+  data: "tools",
+  observability: "gateway",
+  automation: "tools",
+  deployment: "gateway",
+  "dev-tools": "runtime",
+} as const satisfies Record<string, PluginCategorySlug>;
 
-const OTHER_SKILL_CATEGORY = SKILL_CATEGORIES.find((category) => category.slug === "other") ?? null;
+const LEGACY_SKILL_BROWSE_CATEGORY_ALIASES = {
+  "mcp-tools": "integrations",
+  prompts: "agents",
+  workflows: "automation",
+  "dev-tools": "development",
+  data: "integrations",
+} as const satisfies Record<string, SkillCategorySlug>;
 
-function normalizeCategoryText(value: string) {
-  return value.trim().toLowerCase();
+const SKILL_CATEGORIES_BY_SLUG = new Map(
+  SKILL_CATEGORIES.map((category) => [category.slug, category]),
+);
+const PLUGIN_CATEGORIES_BY_SLUG = new Map(
+  [...PLUGIN_CATEGORIES, ...LEGACY_PLUGIN_CATEGORY_DEFINITIONS].map((category) => [
+    category.slug,
+    category,
+  ]),
+);
+
+export function resolvePluginBrowseCategorySlug(
+  value: string | null | undefined,
+): PluginCategorySlug | undefined {
+  if (!value) return undefined;
+  if (isPluginCategorySlug(value)) return value;
+  if (!Object.hasOwn(LEGACY_PLUGIN_BROWSE_CATEGORY_ALIASES, value)) return undefined;
+  return LEGACY_PLUGIN_BROWSE_CATEGORY_ALIASES[
+    value as keyof typeof LEGACY_PLUGIN_BROWSE_CATEGORY_ALIASES
+  ];
 }
 
-function tokenizeCategoryText(value: string) {
-  return normalizeCategoryText(value).match(/[a-z0-9]+/g) ?? [];
+export function resolveSkillBrowseCategorySlug(
+  value: string | null | undefined,
+): SkillCategorySlug | undefined {
+  if (!value) return undefined;
+  if (isSkillCategorySlug(value)) return value;
+  if (!Object.hasOwn(LEGACY_SKILL_BROWSE_CATEGORY_ALIASES, value)) return undefined;
+  return LEGACY_SKILL_BROWSE_CATEGORY_ALIASES[
+    value as keyof typeof LEGACY_SKILL_BROWSE_CATEGORY_ALIASES
+  ];
 }
 
-function categoryTokenMatchesKeyword(token: string, keyword: string) {
-  if (token === keyword) return true;
-  if (keyword === "dev") {
-    return token === "developer" || token === "development" || token === "devops";
-  }
-  if (keyword === "api") {
-    return token === "apis";
-  }
-  return keyword.length >= 4 && token.includes(keyword);
-}
+type SkillCategoryCandidate = Parameters<typeof resolveStoredSkillCategories>[0];
 
-function stripGeneratedSlugPrefixTokens(tokens: string[]) {
-  if (tokens[0] !== "dev") return tokens;
-  const maybeGeneratedId = tokens[1];
-  if (!maybeGeneratedId || maybeGeneratedId.length < 7 || !/\d/.test(maybeGeneratedId)) {
-    return tokens;
-  }
-  return tokens.slice(2);
-}
-
-function getSkillCategoryPrimarySearchTokens(skill: SkillCategoryCandidate) {
-  return tokenizeCategoryText(
-    [skill.displayName, skill.summary ?? "", ...(skill.capabilityTags ?? [])].join(" "),
-  );
-}
-
-function scoreSkillCategory(
-  primaryTokens: string[],
-  slugTokens: string[],
-  category: SkillCategory,
-) {
-  return category.keywords.reduce((score, keyword) => {
-    const normalizedKeyword = normalizeCategoryText(keyword);
-    if (!normalizedKeyword) return score;
-    const primaryScore = primaryTokens.some((token) =>
-      categoryTokenMatchesKeyword(token, normalizedKeyword),
-    )
-      ? 2
-      : 0;
-    const slugScore = slugTokens.some((token) =>
-      categoryTokenMatchesKeyword(token, normalizedKeyword),
-    )
-      ? 1
-      : 0;
-    return score + primaryScore + slugScore;
-  }, 0);
-}
+type SkillIconCategoryCandidate = Pick<
+  SkillCategoryCandidate,
+  "categories" | "inferredCategories" | "latestVersionId" | "inferredFromVersionId"
+>;
 
 export function getSkillCategoryForSkill(skill: SkillCategoryCandidate): SkillCategory | null {
-  const primaryTokens = getSkillCategoryPrimarySearchTokens(skill);
-  const slugTokens = stripGeneratedSlugPrefixTokens(tokenizeCategoryText(skill.slug));
-  let bestCategory: SkillCategory | null = null;
-  let bestScore = 0;
+  return getSkillCategoriesForSkill(skill)[0] ?? null;
+}
 
-  for (const category of SKILL_CATEGORIES) {
-    if (category.slug === "other") continue;
-    const score = scoreSkillCategory(primaryTokens, slugTokens, category);
-    if (score > bestScore) {
-      bestCategory = category;
-      bestScore = score;
-    }
-  }
+export function getSkillCategoriesForSkill(skill: SkillCategoryCandidate): SkillCategory[] {
+  return resolveStoredSkillCategories(skill).flatMap((slug) => {
+    const category = SKILL_CATEGORIES_BY_SLUG.get(slug);
+    return category ? [category] : [];
+  });
+}
 
-  return bestCategory ?? OTHER_SKILL_CATEGORY;
+export function getSkillIconCategoryForSkill(
+  skill: SkillIconCategoryCandidate,
+): SkillCategory | null {
+  const storedCategory = skill.categories?.find(isSkillCategorySlug);
+  if (storedCategory) return SKILL_CATEGORIES_BY_SLUG.get(storedCategory) ?? null;
+
+  const inferenceCurrent =
+    Boolean(skill.latestVersionId) && skill.latestVersionId === skill.inferredFromVersionId;
+  const inferredCategory = inferenceCurrent
+    ? skill.inferredCategories?.find(isSkillCategorySlug)
+    : null;
+  return inferredCategory ? (SKILL_CATEGORIES_BY_SLUG.get(inferredCategory) ?? null) : null;
 }
 
 export function getSkillCategoryBySlug(slug: string | null | undefined) {
@@ -152,13 +128,36 @@ export function getSkillCategoryBySlug(slug: string | null | undefined) {
   return SKILL_CATEGORIES.find((category) => category.slug === slug) ?? null;
 }
 
-export function getSkillCategoryByKeyword(keyword: string | null | undefined) {
-  const normalizedKeyword = keyword?.trim().toLowerCase();
-  if (!normalizedKeyword) return null;
-  return SKILL_CATEGORIES.find((category) => category.keywords.includes(normalizedKeyword)) ?? null;
+export function getPluginCategoryBySlug(slug: string | null | undefined) {
+  const resolvedSlug = resolvePluginBrowseCategorySlug(slug);
+  return resolvedSlug ? (PLUGIN_CATEGORIES_BY_SLUG.get(resolvedSlug) ?? null) : null;
 }
 
 export function buildSkillCategoryBrowseHref(category: SkillCategory) {
   const params = new URLSearchParams({ category: category.slug });
   return `/skills?${params.toString()}`;
+}
+
+export function buildPluginCategoryBrowseHref(category: BrowseCategory) {
+  const params = new URLSearchParams({ category: category.slug });
+  return `/plugins?${params.toString()}`;
+}
+
+export function formatCatalogTopicLabel(topic: string) {
+  const normalized = normalizeCatalogTopic(topic);
+  return `#${normalized ?? topic.trim().normalize("NFKC").toLocaleLowerCase("en-US")}`;
+}
+
+export function buildSkillTopicBrowseHref(topic: string) {
+  const normalized = normalizeCatalogTopic(topic);
+  if (!normalized) return "/skills";
+  const params = new URLSearchParams({ topic: normalized });
+  return `/skills?${params.toString()}`;
+}
+
+export function buildPluginTopicBrowseHref(topic: string) {
+  const normalized = normalizeCatalogTopic(topic);
+  if (!normalized) return "/plugins";
+  const params = new URLSearchParams({ topic: normalized });
+  return `/plugins?${params.toString()}`;
 }

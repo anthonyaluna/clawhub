@@ -1,29 +1,50 @@
 import { createHash } from "node:crypto";
-import { access, mkdir, open, readdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { unzipSync } from "fflate";
-import ignore from "ignore";
 import mime from "mime";
-import {
-  type Lockfile,
-  LockfileSchema,
-  parseArk,
-  TEXT_FILE_EXTENSION_SET,
-} from "./schema/index.js";
+import { hashFileInventory } from "./fileInventory.js";
+import { forEachPublishFile } from "./publishFiles.js";
+import { type Lockfile, LockfileSchema, parseArk } from "./schema/index.js";
 
 const DOT_DIR = ".clawhub";
 const LEGACY_DOT_DIR = ".clawdhub";
-const DOT_IGNORE = ".clawhubignore";
-const LEGACY_DOT_IGNORE = ".clawdhubignore";
-const TEXT_SAMPLE_BYTES = 4096;
 
 export type SkillOrigin = {
   version: 1;
   registry: string;
   slug: string;
+  ownerHandle?: string;
+  sourceRef?: string;
+  sourceKind?: "skills-sh";
+  sourceRepository?: string;
+  sourcePath?: string;
+  sourceUrl?: string;
+  canonicalRef?: string;
+  clawhubScan?: "unscanned" | "scanned";
+  trustLabel?: string;
+  artifactIdentity?: string;
   installedVersion: string;
   installedAt: number;
   fingerprint?: string;
+};
+
+type SkillFileEntry = {
+  absPath: string;
+  relPath: string;
+  size: number;
+  contentType?: string;
+};
+
+type SkillFile = {
+  relPath: string;
+  bytes: Uint8Array;
+  contentType?: string;
+};
+
+type SkillFileLimits = {
+  maxFileBytes: number;
+  maxTotalBytes: number;
 };
 
 export async function extractZipToDir(zipBytes: Uint8Array, targetDir: string) {
@@ -69,34 +90,42 @@ export async function extractGitHubZipPathToDir(
   }
 }
 
-export async function listTextFiles(root: string) {
-  const files: Array<{ relPath: string; bytes: Uint8Array; contentType?: string }> = [];
-  const absRoot = resolve(root);
-  const ig = ignore();
-  ig.add([".git/", "node_modules/", `${DOT_DIR}/`, `${LEGACY_DOT_DIR}/`]);
-  await addIgnoreFile(ig, join(absRoot, ".gitignore"));
-  await addIgnoreFile(ig, join(absRoot, DOT_IGNORE));
-  await addIgnoreFile(ig, join(absRoot, LEGACY_DOT_IGNORE));
+export async function listSkillFiles(root: string, limits?: SkillFileLimits): Promise<SkillFile[]> {
+  const entries: SkillFileEntry[] = [];
+  await forEachPublishFile(
+    root,
+    { includeDotfiles: false, respectGitignore: true },
+    async (absPath, relPath) => {
+      const fileStat = await stat(absPath);
+      const contentType = mime.getType(relPath) ?? "application/octet-stream";
+      entries.push({ absPath, relPath, size: fileStat.size, contentType });
+    },
+  );
 
-  await walk(absRoot, async (absPath) => {
-    const relPath = normalizePath(relative(absRoot, absPath));
-    if (!relPath) return;
-    if (ig.ignores(relPath)) return;
-    if (hasDotPathSegment(relPath)) return;
-    const ext = getFileExtension(relPath);
-    if (ext && !TEXT_FILE_EXTENSION_SET.has(ext)) return;
-    if (!ext && !(await isLikelyTextFile(absPath))) return;
-    const buffer = await readFile(absPath);
-    const contentType = mime.getType(relPath) ?? "text/plain";
-    files.push({ relPath, bytes: new Uint8Array(buffer), contentType });
-  });
-  return files;
-}
+  // Directory entry order follows the filesystem, so keep the returned list
+  // in stable code-unit path order before limits or callers see it.
+  sortSkillFilesByPath(entries);
 
-type SkillFileHash = { path: string; sha256: string; size: number };
+  if (limits) {
+    const oversized = entries.find((entry) => entry.size > limits.maxFileBytes);
+    if (oversized) {
+      throw new Error(
+        `File "${oversized.relPath}" exceeds ${formatByteLimit(limits.maxFileBytes)}`,
+      );
+    }
+    const totalBytes = entries.reduce((total, entry) => total + entry.size, 0);
+    if (totalBytes > limits.maxTotalBytes) {
+      throw new Error(`Skill bundle exceeds ${formatByteLimit(limits.maxTotalBytes)}`);
+    }
+  }
 
-export function sha256Hex(bytes: Uint8Array) {
-  return createHash("sha256").update(bytes).digest("hex");
+  return await Promise.all(
+    entries.map(async (entry) => ({
+      relPath: entry.relPath,
+      bytes: new Uint8Array(await readFile(entry.absPath)),
+      contentType: entry.contentType,
+    })),
+  );
 }
 
 export function buildSkillFingerprint(files: Array<{ path: string; sha256: string }>) {
@@ -109,28 +138,7 @@ export function buildSkillFingerprint(files: Array<{ path: string; sha256: strin
 }
 
 export function hashSkillFiles(files: Array<{ relPath: string; bytes: Uint8Array }>) {
-  const hashed = files.map((file) => ({
-    path: file.relPath,
-    sha256: sha256Hex(file.bytes),
-    size: file.bytes.byteLength,
-  }));
-  return { files: hashed, fingerprint: buildSkillFingerprint(hashed) };
-}
-
-export function hashSkillZip(zipBytes: Uint8Array) {
-  const entries = unzipSync(zipBytes);
-  const hashed = Object.entries(entries)
-    .map(([rawPath, bytes]) => {
-      const safePath = sanitizeZipPath(rawPath);
-      if (!safePath) return null;
-      if (hasDotPathSegment(safePath)) return null;
-      const ext = getFileExtension(safePath);
-      if (ext && !TEXT_FILE_EXTENSION_SET.has(ext)) return null;
-      if (!ext && !isLikelyTextBytes(bytes)) return null;
-      return { path: safePath, sha256: sha256Hex(bytes), size: bytes.byteLength };
-    })
-    .filter(Boolean) as SkillFileHash[];
-
+  const hashed = hashFileInventory(files);
   return { files: hashed, fingerprint: buildSkillFingerprint(hashed) };
 }
 
@@ -172,6 +180,21 @@ export async function readSkillOrigin(skillFolder: string): Promise<SkillOrigin 
         version: 1,
         registry: parsed.registry,
         slug: parsed.slug,
+        ownerHandle: typeof parsed.ownerHandle === "string" ? parsed.ownerHandle : undefined,
+        sourceRef: typeof parsed.sourceRef === "string" ? parsed.sourceRef : undefined,
+        sourceKind: parsed.sourceKind === "skills-sh" ? "skills-sh" : undefined,
+        sourceRepository:
+          typeof parsed.sourceRepository === "string" ? parsed.sourceRepository : undefined,
+        sourcePath: typeof parsed.sourcePath === "string" ? parsed.sourcePath : undefined,
+        sourceUrl: typeof parsed.sourceUrl === "string" ? parsed.sourceUrl : undefined,
+        canonicalRef: typeof parsed.canonicalRef === "string" ? parsed.canonicalRef : undefined,
+        clawhubScan:
+          parsed.clawhubScan === "unscanned" || parsed.clawhubScan === "scanned"
+            ? parsed.clawhubScan
+            : undefined,
+        trustLabel: typeof parsed.trustLabel === "string" ? parsed.trustLabel : undefined,
+        artifactIdentity:
+          typeof parsed.artifactIdentity === "string" ? parsed.artifactIdentity : undefined,
         installedVersion: parsed.installedVersion,
         installedAt: parsed.installedAt,
         fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : undefined,
@@ -189,43 +212,19 @@ export async function writeSkillOrigin(skillFolder: string, origin: SkillOrigin)
   await writeFile(path, `${JSON.stringify(origin, null, 2)}\n`, "utf8");
 }
 
-function normalizePath(path: string) {
-  return path
-    .split(sep)
-    .join("/")
-    .replace(/^\.\/+/, "");
+export function sortSkillFilesByPath<T extends { relPath: string }>(files: T[]): T[] {
+  files.sort((left, right) => {
+    if (left.relPath < right.relPath) return -1;
+    if (left.relPath > right.relPath) return 1;
+    return 0;
+  });
+  return files;
 }
 
-function getFileExtension(path: string) {
-  const name = path.split("/").at(-1) ?? path;
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
-}
-
-function hasDotPathSegment(path: string) {
-  return path.split("/").some((segment) => segment.startsWith("."));
-}
-
-async function isLikelyTextFile(path: string) {
-  const handle = await open(path, "r");
-  try {
-    const sample = new Uint8Array(TEXT_SAMPLE_BYTES);
-    const { bytesRead } = await handle.read(sample, 0, sample.byteLength, 0);
-    return isLikelyTextBytes(sample.subarray(0, bytesRead));
-  } finally {
-    await handle.close();
-  }
-}
-
-function isLikelyTextBytes(bytes: Uint8Array) {
-  const sample = bytes.slice(0, TEXT_SAMPLE_BYTES);
-  if (sample.includes(0)) return false;
-  try {
-    new TextDecoder("utf-8", { fatal: true }).decode(sample);
-    return true;
-  } catch {
-    return false;
-  }
+function formatByteLimit(bytes: number) {
+  if (bytes % (1024 * 1024) === 0) return `${bytes / (1024 * 1024)}MB limit`;
+  if (bytes % 1024 === 0) return `${bytes / 1024}KB limit`;
+  return `${bytes} byte limit`;
 }
 
 function sanitizeRelPath(path: string) {
@@ -235,10 +234,6 @@ function sanitizeRelPath(path: string) {
   const segments = normalized.split("/");
   if (segments.some((segment) => !segment || segment === "." || segment === "..")) return null;
   return normalized;
-}
-
-function sanitizeZipPath(path: string) {
-  return sanitizeRelPath(path);
 }
 
 function normalizeGitHubSourcePath(path: string) {
@@ -256,30 +251,6 @@ function getGitHubSourceRelativePath(repoRelativePath: string, sourcePath: strin
   if (repoRelativePath === sourcePath) return null;
   if (!repoRelativePath.startsWith(`${sourcePath}/`)) return null;
   return repoRelativePath.slice(sourcePath.length + 1);
-}
-
-async function walk(dir: string, onFile: (path: string) => Promise<void>) {
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) continue;
-    if (entry.name === "node_modules") continue;
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await walk(full, onFile);
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    await onFile(full);
-  }
-}
-
-async function addIgnoreFile(ig: ReturnType<typeof ignore>, path: string) {
-  try {
-    const raw = await readFile(path, "utf8");
-    ig.add(raw.split(/\r?\n/));
-  } catch {
-    // optional
-  }
 }
 
 export async function listManualSkills(skillsDir: string, lockedSlugs: Set<string>) {

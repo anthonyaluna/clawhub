@@ -9,6 +9,7 @@ const useMutationMock = vi.fn();
 const useAuthStatusMock = vi.fn();
 const useAuthActionsMock = vi.fn();
 const navigateMock = vi.fn();
+const searchMock = vi.fn();
 
 vi.mock("convex/react", () => ({
   useQuery: (...args: unknown[]) => useQueryMock(...args),
@@ -31,9 +32,21 @@ vi.mock("@tanstack/react-router", async () => {
     createFileRoute: () => (options: unknown) => ({
       ...(options as Record<string, unknown>),
       useNavigate: () => navigateMock,
-      useSearch: () => ({}),
+      useSearch: () => searchMock(),
     }),
-    Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
+    Link: ({
+      children,
+      to,
+      className,
+    }: {
+      children: ReactNode;
+      to: string;
+      className?: string;
+    }) => (
+      <a href={to} className={className}>
+        {children}
+      </a>
+    ),
   };
 });
 
@@ -67,6 +80,7 @@ describe("Stars", () => {
     useAuthStatusMock.mockReset();
     useAuthActionsMock.mockReset();
     navigateMock.mockReset();
+    searchMock.mockReturnValue({});
     useMutationMock.mockReturnValue(toggleStarMock);
     useAuthStatusMock.mockReturnValue({
       isAuthenticated: true,
@@ -85,10 +99,12 @@ describe("Stars", () => {
       return undefined;
     });
 
-    render(<Stars />);
+    const { container } = render(<Stars />);
 
-    expect(screen.getByText("Sign in to see your highlights")).toBeTruthy();
+    expect(screen.getByText("Sign in to see your bookmarks")).toBeTruthy();
     expect(screen.getByRole("button", { name: /sign in/i })).toBeTruthy();
+    expect(container.querySelector(".lucide-bookmark")).toBeTruthy();
+    expect(container.querySelector(".lucide-star")).toBeNull();
   });
 
   it("shows skeleton while loading", () => {
@@ -101,7 +117,7 @@ describe("Stars", () => {
     render(<Stars />);
 
     expect(document.querySelector(".skeleton-list")).toBeTruthy();
-    expect(screen.queryByText("No stars yet")).toBeNull();
+    expect(screen.queryByText("No bookmarks yet")).toBeNull();
   });
 
   it("shows empty state when user has no stars", () => {
@@ -112,9 +128,9 @@ describe("Stars", () => {
 
     render(<Stars />);
 
-    expect(screen.getByText("No stars yet")).toBeTruthy();
+    expect(screen.getByText("No bookmarks yet")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Browse skills" })).toBeTruthy();
-    expect(screen.queryByRole("combobox", { name: "Sort starred skills" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Sort bookmarked skills" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Grid view" })).toBeNull();
     expect(screen.queryByRole("link", { name: "List view" })).toBeNull();
   });
@@ -125,11 +141,14 @@ describe("Stars", () => {
       return [makeSkill({ _id: "skill_1", slug: "test-skill", displayName: "Test Skill" })];
     });
 
-    render(<Stars />);
+    const { container } = render(<Stars />);
 
     expect(screen.getByRole("heading", { name: "Test Skill" })).toBeTruthy();
-    expect(screen.getByLabelText("Unstar Test Skill")).toBeTruthy();
-    expect(screen.getByText("Your highlights")).toBeTruthy();
+    const removeBookmark = screen.getByLabelText("Unbookmark Test Skill");
+    expect(removeBookmark.querySelector(".lucide-bookmark")).toBeTruthy();
+    expect(removeBookmark.querySelector(".lucide-star")).toBeNull();
+    expect(container.querySelectorAll(".lucide-star")).toHaveLength(0);
+    expect(screen.getByText("Your bookmarks")).toBeTruthy();
   });
 
   it("calls toggleStar when unstar button is clicked", () => {
@@ -140,9 +159,25 @@ describe("Stars", () => {
     });
 
     render(<Stars />);
-    const unstarBtn = screen.getByLabelText("Unstar Test Skill");
+    const unstarBtn = screen.getByLabelText("Unbookmark Test Skill");
     fireEvent.click(unstarBtn);
 
+    expect(toggleStarMock).toHaveBeenCalledWith({ skillId: "skill_1" });
+  });
+
+  it("preserves skill links and unbookmark identity in list view", () => {
+    searchMock.mockReturnValue({ view: "list" });
+    useQueryMock.mockReturnValue([
+      makeSkill({ _id: "skill_1", slug: "test-skill", displayName: "Test Skill" }),
+    ]);
+
+    render(<Stars />);
+
+    expect(screen.getByRole("link", { name: /Test Skill/ }).getAttribute("href")).toBe(
+      "/user_123/test-skill",
+    );
+    expect(document.querySelector(".skill-list-item")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Unbookmark Test Skill" }));
     expect(toggleStarMock).toHaveBeenCalledWith({ skillId: "skill_1" });
   });
 });

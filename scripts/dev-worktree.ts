@@ -4,6 +4,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
+import { parseEnv } from "./lib/scriptConfig";
 
 type Options = {
   port: string;
@@ -16,11 +17,11 @@ type Options = {
 
 const DEFAULT_ENV_SOURCES = [".env.local"];
 const CONVEX_START_TIMEOUT_MS = 120_000;
-const CONVEX_FUNCTIONS_READY_TIMEOUT_MS = 120_000;
 const REACHABILITY_POLL_MS = 500;
 const RUNTIME_DIR = ".codex/runtime";
 const DETACHED_PID_FILE = `${RUNTIME_DIR}/dev-worktree.pid`;
 const DETACHED_LOG_FILE = `${RUNTIME_DIR}/dev-worktree.log`;
+const SEED_SENTINEL_FILE = `${RUNTIME_DIR}/dev-worktree.seeded`;
 const LOCAL_DEV_WORKER_TOKEN = "local-dev-worker-token";
 const managedChildren = new Set<ChildProcess>();
 
@@ -66,7 +67,7 @@ export function buildForegroundArgs(argv: string[]) {
 }
 
 export function buildViteArgs(port: string) {
-  return ["--bun", "vite", "dev", "--host", "127.0.0.1", "--port", port];
+  return ["--bun", "vite", "dev", "--host", "127.0.0.1", "--port", port, "--strictPort"];
 }
 
 export function buildDevWorkersArgs(envFile: string) {
@@ -79,6 +80,34 @@ export function shouldStartDevWorkers(options: Pick<Options, "workers">, convexU
     return { start: false, reason: "VITE_CONVEX_URL is not local" };
   }
   return { start: true, reason: null };
+}
+
+export function shouldSeedLocalData(
+  options: Pick<Options, "seed" | "seedOnly">,
+  convexUrl: string,
+  convexDeployment: string | null | undefined,
+  completedSeedTarget: string | null = null,
+) {
+  if (!options.seed) return { seed: false, fatal: false, reason: "--seed was not passed" };
+  if (!isLocalConvexUrl(convexUrl)) {
+    return { seed: false, fatal: options.seedOnly, reason: "VITE_CONVEX_URL is not local" };
+  }
+  const trimmedDeployment = convexDeployment?.trim();
+  if (!trimmedDeployment || !isLocalConvexDeployment(trimmedDeployment)) {
+    return {
+      seed: false,
+      fatal: options.seedOnly,
+      reason: "CONVEX_DEPLOYMENT is missing or not local",
+    };
+  }
+  if (!options.seedOnly && completedSeedTarget === buildSeedTarget(convexUrl, trimmedDeployment)) {
+    return {
+      seed: false,
+      fatal: false,
+      reason: "local seed already completed for this Convex deployment",
+    };
+  }
+  return { seed: true, fatal: false, reason: null };
 }
 
 export function applyLocalDevWorkerToken(env: NodeJS.ProcessEnv) {
@@ -110,7 +139,10 @@ export function buildLocalConvexEnvChanges(env: NodeJS.ProcessEnv) {
     { name: "DEV_AUTH_ENABLED", value: "1" },
     { name: "DEV_AUTH_CONVEX_DEPLOYMENT", value: deployment },
     { name: "SECURITY_SCAN_WORKER_TOKEN", value: LOCAL_DEV_WORKER_TOKEN },
-    { name: "SECURITY_SCAN_DEFAULT_VT_WAIT_MS", value: "0" },
+    {
+      name: "CLAWHUB_SKILLS_SH_ROLLOUT_MODE",
+      value: env.CLAWHUB_SKILLS_SH_ROLLOUT_MODE?.trim() || "test",
+    },
     { name: "JWT_PRIVATE_KEY", value: authKeys.JWT_PRIVATE_KEY },
     { name: "JWKS", value: authKeys.JWKS },
     { name: "AUTH_GITHUB_ID", value: env.AUTH_GITHUB_ID?.trim() || "local-dev" },
@@ -145,12 +177,39 @@ export function isLocalConvexUrl(value: string) {
   }
 }
 
+export function isLocalConvexDeployment(value: string | null | undefined) {
+  const deployment = value?.trim();
+  return (
+    deployment === "anonymous-agent" ||
+    deployment?.startsWith("anonymous:") ||
+    deployment?.startsWith("local:") ||
+    false
+  );
+}
+
+function buildSeedTarget(convexUrl: string, convexDeployment: string) {
+  return `${convexDeployment}\n${convexUrl}`;
+}
+
 function readDetachedPid() {
   if (!existsSync(DETACHED_PID_FILE)) return null;
   const raw = readFileSync(DETACHED_PID_FILE, "utf8").trim();
   if (!/^\d+$/.test(raw)) return null;
   const pid = Number(raw);
   return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+function readSeedSentinel() {
+  try {
+    return readFileSync(SEED_SENTINEL_FILE, "utf8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSeedSentinel(convexUrl: string, convexDeployment: string) {
+  mkdirSync(RUNTIME_DIR, { recursive: true });
+  writeFileSync(SEED_SENTINEL_FILE, `${buildSeedTarget(convexUrl, convexDeployment)}\n`);
 }
 
 export function isRunningPid(pid: number | null) {
@@ -182,42 +241,6 @@ function findEnvFile(explicit: string | null) {
     .find((candidate) => existsSync(candidate));
 }
 
-function stripInlineComment(value: string) {
-  let quote: '"' | "'" | null = null;
-  for (let index = 0; index < value.length; index += 1) {
-    const char = value[index];
-    const previous = value[index - 1];
-    if ((char === '"' || char === "'") && previous !== "\\") {
-      quote = quote === char ? null : (quote ?? char);
-      continue;
-    }
-    if (char === "#" && quote === null && (index === 0 || /\s/.test(previous ?? ""))) {
-      return value.slice(0, index).trimEnd();
-    }
-  }
-  return value;
-}
-
-export function parseEnv(text: string) {
-  const env: Record<string, string> = {};
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
-    if (!match) continue;
-    const [, key, rawValue] = match;
-    let value = stripInlineComment(rawValue.trim());
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    env[key] = value;
-  }
-  return env;
-}
-
 async function loadEnv(envFile: string) {
   const parsed = parseEnv(await readFile(envFile, "utf8"));
   for (const [key, value] of Object.entries(parsed)) {
@@ -247,57 +270,6 @@ export function runSync(
       stdio: "inherit",
     }).status ?? 1
   );
-}
-
-function runSyncBuffered(
-  command: string,
-  args: string[],
-  extraEnv: Record<string, string | undefined>,
-) {
-  const result = spawnSync(command, args, {
-    cwd: process.cwd(),
-    encoding: "utf8",
-    env: { ...process.env, ...extraEnv },
-  });
-
-  return {
-    output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
-    status: result.status ?? 1,
-  };
-}
-
-function writeBufferedOutput(output: string) {
-  if (output) process.stdout.write(output);
-}
-
-export function isConvexFunctionUnavailableOutput(output: string) {
-  return (
-    output.includes("Could not find function for") &&
-    output.includes("Did you forget to run `npx convex dev`")
-  );
-}
-
-async function runConvexFunctionWhenReady(args: string[]) {
-  const startedAt = Date.now();
-
-  while (true) {
-    const result = runSyncBuffered("bunx", args, {});
-    if (result.status === 0) {
-      writeBufferedOutput(result.output);
-      return 0;
-    }
-
-    if (
-      !isConvexFunctionUnavailableOutput(result.output) ||
-      Date.now() - startedAt >= CONVEX_FUNCTIONS_READY_TIMEOUT_MS
-    ) {
-      writeBufferedOutput(result.output);
-      return result.status;
-    }
-
-    console.log("Convex functions are not queryable yet; retrying...");
-    await sleep(REACHABILITY_POLL_MS);
-  }
 }
 
 function spawnManaged(command: string, args: string[]) {
@@ -475,30 +447,27 @@ async function main() {
     process.exit(1);
   }
 
+  const convexDeployment = process.env.CONVEX_DEPLOYMENT;
+  const seed = shouldSeedLocalData(options, convexUrl, convexDeployment, readSeedSentinel());
+  if (options.seed && !seed.seed) {
+    const message = `Skipping local fixtures and public corpus seed: ${seed.reason}.`;
+    if (seed.fatal) {
+      console.error(message);
+      console.error("Manual dev seeding only runs when VITE_CONVEX_URL points at localhost.");
+      process.exit(1);
+    }
+    console.warn(`${message} Continuing without seeding.`);
+  }
+
   applyLocalConvexEnvForUrl(process.env, convexUrl);
   await ensureConvex(convexUrl);
   await configureLocalConvexEnv(convexUrl);
 
-  if (options.seed) {
+  if (seed.seed) {
     console.log("Seeding local fixtures and public corpus...");
-    const seedStatus = await runConvexFunctionWhenReady([
-      "convex",
-      "run",
-      "--no-push",
-      "devSeed:seedLocalFixtures",
-    ]);
+    const seedStatus = runSync("bun", ["run", "seed"], {});
     if (seedStatus !== 0) exitAfterStoppingManagedChildren(seedStatus);
-
-    const publicCorpusStatus = runSync("bun", ["scripts/public-corpus/seed-public-corpus.ts"], {});
-    if (publicCorpusStatus !== 0) exitAfterStoppingManagedChildren(publicCorpusStatus);
-
-    const statsStatus = await runConvexFunctionWhenReady([
-      "convex",
-      "run",
-      "--no-push",
-      "statsMaintenance:updateGlobalStatsAction",
-    ]);
-    if (statsStatus !== 0) exitAfterStoppingManagedChildren(statsStatus);
+    writeSeedSentinel(convexUrl, convexDeployment?.trim() ?? "");
   }
 
   if (options.seedOnly) {

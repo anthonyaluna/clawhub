@@ -1,8 +1,8 @@
 import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
+import { decodeUtf8Text } from "clawhub-schema";
 import ignore from "ignore";
 import mime from "mime";
-import { runStaticModerationScan, type StaticScanResult } from "../convex/lib/moderationEngine";
 import { extractResponseText } from "../convex/lib/openaiResponse";
 import {
   applyInjectionSignalFloor,
@@ -18,13 +18,9 @@ import {
   type LlmEvalResponse,
   type SkillEvalContext,
 } from "../convex/lib/securityPrompt";
-import {
-  getFrontmatterMetadata,
-  getFrontmatterValue,
-  isTextFile,
-  parseClawdisMetadata,
-  parseFrontmatter,
-} from "../convex/lib/skills";
+import { parseClawdisMetadata } from "../convex/lib/skills";
+import { getFrontmatterValue } from "../convex/lib/skills/frontmatterValue";
+import { getFrontmatterMetadata, parseFrontmatter } from "../convex/lib/skills/skillMarkdown";
 import { parseClawPack } from "../packages/clawhub/src/clawpack";
 
 export type LocalClawScanDryRunEnv = Record<string, string | undefined>;
@@ -62,7 +58,9 @@ type LocalLlmAnalysis = {
   findings?: string;
   agenticRiskFindings?: LlmEvalResponse["agenticRiskFindings"];
   riskSummary?: LlmEvalResponse["riskSummary"];
+  // Requested identity, not a claim about a provider-returned snapshot.
   model: string;
+  providerModel?: string;
   checkedAt: number;
 };
 
@@ -73,7 +71,6 @@ export type LocalClawScanDryRunResult = {
   displayName: string;
   version: string;
   files: Array<{ path: string; size: number }>;
-  staticScan: StaticScanResult;
   llmAnalysis: LocalLlmAnalysis;
 };
 
@@ -123,6 +120,7 @@ export async function runLocalClawScanDryRun(
       ? await buildSkillArtifact(source, now)
       : await buildPluginArtifact(source, now);
   const llmAnalysis = await evaluateWithLlm({
+    env,
     apiKey,
     ctx: artifact.evalCtx,
     fetchImpl: options.fetchImpl ?? fetch,
@@ -137,7 +135,6 @@ export async function runLocalClawScanDryRun(
     displayName: artifact.displayName,
     version: artifact.version,
     files: artifact.evalCtx.files,
-    staticScan: artifact.staticScan,
     llmAnalysis,
   };
 }
@@ -158,15 +155,6 @@ async function buildSkillArtifact(source: string, now: () => number) {
   const summary =
     getFrontmatterDescription(metadata) ?? getFrontmatterValue(frontmatter, "description");
   const textFiles = decodeTextFiles(files);
-  const staticScan = runStaticModerationScan({
-    slug,
-    displayName,
-    summary,
-    frontmatter,
-    metadata,
-    files: files.map((file) => ({ path: file.path, size: file.bytes.byteLength })),
-    fileContents: textFiles,
-  });
   const injectionSignals = detectInjectionPatterns(
     [skillMdContent, ...textFiles.map((file) => file.content)].join("\n"),
   );
@@ -175,7 +163,6 @@ async function buildSkillArtifact(source: string, now: () => number) {
     name: slug,
     displayName,
     version: "local",
-    staticScan,
     evalCtx: {
       slug,
       displayName,
@@ -192,7 +179,6 @@ async function buildSkillArtifact(source: string, now: () => number) {
       skillMdContent,
       fileContents: textFiles.filter((file) => file.path !== skillMd.path),
       injectionSignals,
-      staticScan,
     } satisfies SkillEvalContext,
   };
 }
@@ -224,9 +210,7 @@ async function buildPluginArtifact(source: string, now: () => number) {
 
   if (!findFile(files, ["openclaw.plugin.json"])) throw new Error("openclaw.plugin.json required");
 
-  const textFiles = decodeTextFiles(
-    files.filter((file) => isTextFile(file.path, file.contentType)),
-  );
+  const textFiles = decodeTextFiles(files);
   const readme =
     findFile(files, ["readme.md", "readme.mdx", "readme.markdown"]) ??
     findFile(files, ["package.json"]);
@@ -242,16 +226,6 @@ async function buildPluginArtifact(source: string, now: () => number) {
   const version = readString(packageJson, "version") ?? "local";
   const summary = readString(packageJson, "description");
   const fileSummaries = files.map((file) => ({ path: file.path, size: file.bytes.byteLength }));
-  const metadata = { packageJson, pluginManifest };
-  const staticScan = runStaticModerationScan({
-    slug: name,
-    displayName,
-    summary,
-    frontmatter: {},
-    metadata,
-    files: fileSummaries,
-    fileContents: textFiles,
-  });
   const injectionSignals = detectInjectionPatterns(
     [readmeContent, ...textFiles.map((file) => file.content)].join("\n"),
   );
@@ -260,7 +234,6 @@ async function buildPluginArtifact(source: string, now: () => number) {
     name,
     displayName,
     version,
-    staticScan,
     evalCtx: {
       slug: name,
       displayName,
@@ -273,35 +246,34 @@ async function buildPluginArtifact(source: string, now: () => number) {
         metadata: {
           packageJson,
           pluginManifest,
-          staticScan,
         },
       },
       files: fileSummaries,
       skillMdContent: readmeContent,
       fileContents: textFiles,
       injectionSignals,
-      staticScan,
     } satisfies SkillEvalContext,
   };
 }
 
 async function evaluateWithLlm(params: {
+  env: LocalClawScanDryRunEnv;
   apiKey: string;
   ctx: SkillEvalContext;
   fetchImpl: typeof fetch;
   now: () => number;
   useSkillPrompt: boolean;
 }): Promise<LocalLlmAnalysis> {
-  const model = getLlmEvalModel();
+  const model = getLlmEvalModel(params.env);
   const requestBody = JSON.stringify({
     model,
-    service_tier: getLlmEvalServiceTier(),
+    service_tier: getLlmEvalServiceTier(params.env),
     instructions: SKILL_SECURITY_EVALUATOR_SYSTEM_PROMPT,
     input: params.useSkillPrompt
       ? assembleSkillEvalUserMessage(params.ctx)
       : assembleEvalUserMessage(params.ctx),
     reasoning: {
-      effort: getLlmEvalReasoningEffort(),
+      effort: getLlmEvalReasoningEffort(params.env),
     },
     max_output_tokens: LLM_EVAL_MAX_OUTPUT_TOKENS,
     text: {
@@ -324,7 +296,15 @@ async function evaluateWithLlm(params: {
     throw new Error(`OpenAI API error (${response.status}): ${errorText.slice(0, 200)}`);
   }
 
-  const raw = extractResponseText((await response.json()) as unknown);
+  const providerResponse: unknown = await response.json();
+  const providerModel =
+    providerResponse &&
+    typeof providerResponse === "object" &&
+    "model" in providerResponse &&
+    typeof providerResponse.model === "string"
+      ? providerResponse.model
+      : undefined;
+  const raw = extractResponseText(providerResponse);
   if (!raw) throw new Error("Empty response from OpenAI");
   const parsed = parseLlmEvalResponse(raw);
   if (!parsed) throw new Error("Failed to parse LLM evaluation response");
@@ -341,6 +321,7 @@ async function evaluateWithLlm(params: {
     agenticRiskFindings: result.agenticRiskFindings,
     riskSummary: result.riskSummary,
     model,
+    ...(providerModel ? { providerModel } : {}),
     checkedAt: params.now(),
   };
 }
@@ -353,7 +334,7 @@ function verdictToStatus(verdict: LlmEvalResponse["verdict"]): LocalLlmAnalysis[
 
 async function listTextFiles(root: string) {
   const files = await listPackageFiles(root);
-  return files.filter((file) => isTextFile(file.path, file.contentType));
+  return files.filter((file) => decodeUtf8Text(file.bytes) !== null);
 }
 
 async function listPackageFiles(root: string) {
@@ -401,7 +382,10 @@ async function addIgnoreFile(ig: ReturnType<typeof ignore>, path: string) {
 }
 
 function decodeTextFiles(files: LocalFile[]): TextFile[] {
-  return files.map((file) => ({ path: file.path, content: textDecoder.decode(file.bytes) }));
+  return files.flatMap((file) => {
+    const content = decodeUtf8Text(file.bytes);
+    return content === null ? [] : [{ path: file.path, content }];
+  });
 }
 
 function findFile(files: LocalFile[], names: string[]) {
@@ -489,22 +473,6 @@ function printHuman(result: LocalClawScanDryRunResult) {
   console.log(`Display: ${result.displayName}`);
   console.log(`Version: ${result.version}`);
   console.log(`Files: ${result.files.length}`);
-  console.log("");
-  console.log(`Static: ${result.staticScan.status}`);
-  console.log(`Static summary: ${result.staticScan.summary}`);
-  console.log(`Static engine: ${result.staticScan.engineVersion}`);
-  if (result.staticScan.reasonCodes.length > 0) {
-    console.log(`Static reason codes: ${result.staticScan.reasonCodes.join(", ")}`);
-  }
-  if (result.staticScan.findings.length > 0) {
-    console.log("Static findings:");
-    for (const finding of result.staticScan.findings) {
-      console.log(
-        `  ${finding.severity} ${finding.code} ${finding.file}:${finding.line} - ${finding.message}`,
-      );
-      console.log(`    ${finding.evidence}`);
-    }
-  }
   console.log("");
   console.log(`LLM: ${result.llmAnalysis.status}`);
   console.log(`LLM verdict: ${result.llmAnalysis.verdict}`);

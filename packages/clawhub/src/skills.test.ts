@@ -10,12 +10,10 @@ import {
   extractGitHubZipPathToDir,
   extractZipToDir,
   hashSkillFiles,
-  hashSkillZip,
   listManualSkills,
-  listTextFiles,
+  listSkillFiles,
   readLockfile,
   readSkillOrigin,
-  sha256Hex,
   writeLockfile,
   writeSkillOrigin,
 } from "./skills";
@@ -80,6 +78,13 @@ describe("skills", () => {
           installedAt: 1,
           pinned: true,
           pinReason: "awaiting moderation review",
+          sourceRef: "skills-sh:openclaw/skills/demo",
+          sourceKind: "skills-sh",
+          sourceRepository: "openclaw/skills",
+          sourcePath: "skills/demo",
+          sourceUrl: "https://github.com/openclaw/skills/tree/abc/skills/demo",
+          clawhubScan: "unscanned",
+          trustLabel: "Not scanned by ClawHub",
         },
       },
     });
@@ -87,6 +92,15 @@ describe("skills", () => {
     expect(read.skills.demo?.version).toBe("1.0.0");
     expect(read.skills.demo?.pinned).toBe(true);
     expect(read.skills.demo?.pinReason).toBe("awaiting moderation review");
+    expect(read.skills.demo).toMatchObject({
+      sourceRef: "skills-sh:openclaw/skills/demo",
+      sourceKind: "skills-sh",
+      sourceRepository: "openclaw/skills",
+      sourcePath: "skills/demo",
+      sourceUrl: "https://github.com/openclaw/skills/tree/abc/skills/demo",
+      clawhubScan: "unscanned",
+      trustLabel: "Not scanned by ClawHub",
+    });
   });
 
   it("returns empty lockfile on invalid json", async () => {
@@ -109,7 +123,7 @@ describe("skills", () => {
     expect(read).toEqual({ version: 1, skills: {} });
   });
 
-  it("skips dotfiles and node_modules when listing text files", async () => {
+  it("skips dotfiles and node_modules when listing skill files", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "clawhub-files-"));
     await writeFile(join(workdir, "SKILL.md"), "hi", "utf8");
     await writeFile(join(workdir, ".secret.txt"), "no", "utf8");
@@ -117,7 +131,7 @@ describe("skills", () => {
     await writeFile(join(workdir, ".clawhub", "origin.json"), "{}", "utf8");
     await mkdir(join(workdir, "node_modules"), { recursive: true });
     await writeFile(join(workdir, "node_modules", "a.txt"), "no", "utf8");
-    const files = await listTextFiles(workdir);
+    const files = await listSkillFiles(workdir);
     expect(files.map((file) => file.relPath)).toEqual(["SKILL.md"]);
   });
 
@@ -130,7 +144,7 @@ describe("skills", () => {
     await writeFile(join(workdir, "private.md"), "no", "utf8");
     await writeFile(join(workdir, "public.json"), "{}", "utf8");
 
-    const files = await listTextFiles(workdir);
+    const files = await listSkillFiles(workdir);
     const paths = files.map((file) => file.relPath).sort();
     expect(paths).toEqual(["SKILL.md", "public.json"]);
     expect(files.find((file) => file.relPath === "SKILL.md")?.contentType).toMatch(/^text\//);
@@ -139,17 +153,40 @@ describe("skills", () => {
     );
   });
 
-  it("falls back to text/plain for unknown text extensions", async () => {
-    const workdir = await mkdtemp(join(tmpdir(), "clawhub-env-"));
+  it("returns files in deterministic code-unit order regardless of creation order", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "clawhub-file-order-"));
+    await writeFile(join(workdir, "zeta.txt"), "z", "utf8");
     await writeFile(join(workdir, "SKILL.md"), "hi", "utf8");
-    await writeFile(join(workdir, "config.env"), "TOKEN=demo", "utf8");
-    const files = await listTextFiles(workdir);
-    expect(files.find((file) => file.relPath === "config.env")?.contentType).toBe("text/plain");
+    await mkdir(join(workdir, "alpha"), { recursive: true });
+    await writeFile(join(workdir, "alpha", "zeta.txt"), "az", "utf8");
+    await writeFile(join(workdir, "alpha", "beta.txt"), "ab", "utf8");
+    await writeFile(join(workdir, "beta.txt"), "b", "utf8");
+
+    const files = await listSkillFiles(workdir);
+    expect(files.map((file) => file.relPath)).toEqual([
+      "SKILL.md",
+      "alpha/beta.txt",
+      "alpha/zeta.txt",
+      "beta.txt",
+      "zeta.txt",
+    ]);
   });
 
-  it("includes tsv and extensionless text files while skipping extensionless binaries", async () => {
+  it("uses a generic MIME fallback for unknown extensions", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "clawhub-env-"));
+    await writeFile(join(workdir, "SKILL.md"), "hi", "utf8");
+    await writeFile(join(workdir, "config.env"), "SETTING=demo", "utf8");
+    const files = await listSkillFiles(workdir);
+    expect(files.find((file) => file.relPath === "config.env")?.contentType).toBe(
+      "application/octet-stream",
+    );
+  });
+
+  it("includes every eligible regular file with exact bytes", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "clawhub-extensionless-"));
     await writeFile(join(workdir, "SKILL.md"), "hi", "utf8");
+    await writeFile(join(workdir, "main.tf"), 'resource "null_resource" "demo" {}\n', "utf8");
+    await writeFile(join(workdir, "terraform.tfvars"), 'region = "us-east-1"\n', "utf8");
     await writeFile(join(workdir, "config.tsv"), "name\tvalue\napi\tok\n", "utf8");
     await writeFile(join(workdir, ".npmrc"), "//registry.npmjs.org/:_authToken=secret\n", "utf8");
     await mkdir(join(workdir, "bin"), { recursive: true });
@@ -163,11 +200,32 @@ describe("skills", () => {
     largeBinary[largeBinary.length - 1] = 255;
     await writeFile(join(workdir, "bin", "binary"), largeBinary);
 
-    const files = await listTextFiles(workdir);
+    const files = await listSkillFiles(workdir);
     const paths = files.map((file) => file.relPath).sort();
-    expect(paths).toEqual(["SKILL.md", "bin/openclaw-kraken", "config.tsv"]);
+    expect(paths).toEqual([
+      "SKILL.md",
+      "bin/binary",
+      "bin/openclaw-kraken",
+      "config.tsv",
+      "main.tf",
+      "terraform.tfvars",
+    ]);
     expect(files.find((file) => file.relPath === "bin/openclaw-kraken")?.contentType).toBe(
-      "text/plain",
+      "application/octet-stream",
+    );
+    expect(files.find((file) => file.relPath === "bin/binary")?.bytes).toEqual(largeBinary);
+  });
+
+  it("checks publish limits before reading skill artifacts", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "clawhub-publish-limits-"));
+    await writeFile(join(workdir, "SKILL.md"), "hi", "utf8");
+    await writeFile(join(workdir, "payload.bin"), "12345", "utf8");
+
+    await expect(listSkillFiles(workdir, { maxFileBytes: 4, maxTotalBytes: 100 })).rejects.toThrow(
+      'File "payload.bin" exceeds 4 byte limit',
+    );
+    await expect(listSkillFiles(workdir, { maxFileBytes: 10, maxTotalBytes: 6 })).rejects.toThrow(
+      "Skill bundle exceeds 6 byte limit",
     );
   });
 
@@ -177,53 +235,25 @@ describe("skills", () => {
       { relPath: "a.txt", bytes: strToU8("a") },
     ]);
     const expected = buildSkillFingerprint([
-      { path: "a.txt", sha256: sha256Hex(strToU8("a")) },
-      { path: "b.txt", sha256: sha256Hex(strToU8("b")) },
+      { path: "a.txt", sha256: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb" },
+      { path: "b.txt", sha256: "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d" },
     ]);
     expect(fingerprint).toBe(expected);
-  });
-
-  it("hashes text files inside a downloaded zip deterministically", () => {
-    const zip = zipSync({
-      "SKILL.md": strToU8("hello"),
-      "notes.md": strToU8("world"),
-      ".npmrc": strToU8("//registry.npmjs.org/:_authToken=secret\n"),
-      "config/endpoints.tsv": strToU8("name\turl\napi\thttps://example.com\n"),
-      "bin/tool": strToU8("#!/usr/bin/env sh\necho ok\n"),
-      "image.png": strToU8("nope"),
-    });
-    const { fingerprint } = hashSkillZip(new Uint8Array(zip));
-    const expected = buildSkillFingerprint([
-      { path: "SKILL.md", sha256: sha256Hex(strToU8("hello")) },
-      { path: "bin/tool", sha256: sha256Hex(strToU8("#!/usr/bin/env sh\necho ok\n")) },
-      {
-        path: "config/endpoints.tsv",
-        sha256: sha256Hex(strToU8("name\turl\napi\thttps://example.com\n")),
-      },
-      { path: "notes.md", sha256: sha256Hex(strToU8("world")) },
-    ]);
-    expect(fingerprint).toBe(expected);
-  });
-
-  it("ignores unsafe or non-text entries when hashing zips", () => {
-    const zip = zipSync({
-      "SKILL.md": strToU8("hello"),
-      "folder/": strToU8(""),
-      "../evil.txt": strToU8("nope"),
-      "bad\\path.txt": strToU8("nope"),
-      "image.png": strToU8("nope"),
-    });
-    const { files } = hashSkillZip(new Uint8Array(zip));
-    expect(files).toEqual([{ path: "SKILL.md", sha256: sha256Hex(strToU8("hello")), size: 5 }]);
   });
 
   it("builds fingerprints from valid entries only", () => {
     const fingerprint = buildSkillFingerprint([
       { path: "", sha256: "" },
-      { path: "valid.txt", sha256: sha256Hex(strToU8("ok")) },
+      {
+        path: "valid.txt",
+        sha256: "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+      },
     ]);
     const expected = buildSkillFingerprint([
-      { path: "valid.txt", sha256: sha256Hex(strToU8("ok")) },
+      {
+        path: "valid.txt",
+        sha256: "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+      },
     ]);
     expect(fingerprint).toBe(expected);
   });
@@ -264,6 +294,16 @@ describe("skills", () => {
       version: 1,
       registry: "https://example.com",
       slug: "demo",
+      sourceRef: "skills-sh:openclaw/skills/demo",
+      sourceKind: "skills-sh",
+      sourceRepository: "openclaw/skills",
+      sourcePath: "skills/demo",
+      sourceUrl: "https://github.com/openclaw/skills/tree/abc/skills/demo",
+      canonicalRef: "@openclaw/demo",
+      clawhubScan: "unscanned",
+      trustLabel: "Not scanned by ClawHub",
+      artifactIdentity:
+        '{"installKind":"github","repo":"openclaw/skills","path":"skills/demo","commit":"abc","contentHash":"def"}',
       installedVersion: "1.2.3",
       installedAt: 123,
     };

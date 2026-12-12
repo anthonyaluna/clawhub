@@ -1,0 +1,170 @@
+/* Visible plugin-style composition from the Paper template-detail reference. */
+.template-detail-page {
+  width: 100%;
+  padding: 55.672px 24px 48px;
+  color: var(--ink);
+  font-family: var(--font-body);
+  letter-spacing: -0.14px;
+}
+
+.template-detail-container {
+  max-width: 1200px;
+  margin-inline: auto;
+}
+
+.template-detail-hero {
+  max-width: 744px;
+  margin-bottom: 40px;
+}
+
+.template-detail-hero h1 {
+  margin: 0;
+  font-family: inherit;
+  font-size: 36px;
+  font-weight: 700;
+  line-height: 1.05;
+  overflow-wrap: anywhere;
+}
+
+.template-detail-description {
+  margin: 14px 0 0;
+  color: var(--ink-soft);
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.template-detail-publisher {
+  display: flex;
+  align-items: center;
+  min-height: 40.891px;
+  margin-top: 30px;
+}
+
+.template-detail-publisher .user-name,
+.template-detail-publisher .user-handle {
+  font-family: inherit;
+}
+
+.template-detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 744px) minmax(0, 360px);
+  column-gap: 96px;
+  align-items: start;
+}
+
+.template-detail-main {
+  min-width: 0;
+}
+
+/* Keep the review notice in the content column, adjacent to its publisher. */
+.template-detail-main > .template-detail-hero:has(+ .pending-package-notice) {
+  margin-bottom: 18px;
+}
+
+.template-detail-main > .pending-package-notice {
+  margin-bottom: 20px;
+}
+
+.template-detail-install .skill-install-command-shell {
+  background: var(--oc-bg-surface);
+}
+
+.template-detail-install .skill-install-command-shell:not(.skill-install-command-shell-cli) {
+  min-height: 54px;
+}
+
+.template-detail-install {
+  min-width: 0;
+}
+
+.template-detail-tabs {
+  display: flex;
+  gap: 22px;
+  min-width: 0;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+}
+
+.template-detail-tabs > button {
+  flex: none;
+  height: 43px;
+  padding: 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 21px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.template-detail-tabs > button[aria-selected="true"] {
+  border-bottom-color: var(--ink);
+  color: var(--ink);
+}
+
+.template-detail-tabs > button:focus-visible,
+.template-detail-panel:focus-visible {
+  outline: 2px solid var(--oc-focus-ring);
+  outline-offset: -3px;
+}
+
+.template-detail-panel {
+  margin-top: 18px;
+  padding: 22px;
+  border: 1px solid color-mix(in srgb, var(--line) 78%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 60%, var(--oc-bg-surface));
+  overflow-wrap: anywhere;
+}
+
+.template-detail-panel[hidden] {
+  display: none;
+}
+
+.template-detail-original {
+  margin-top: 18px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.template-detail-original summary {
+  cursor: pointer;
+}
+
+.template-detail-original pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+@media (max-width: 1100px) {
+  .template-detail-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 300px);
+    column-gap: 40px;
+  }
+}
+
+@media (max-width: 900px) {
+  .template-detail-page {
+    padding: 36px 20px 48px;
+  }
+
+  .template-detail-hero {
+    margin-bottom: 40px;
+  }
+
+  .template-detail-layout {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 36px;
+  }
+
+  .template-detail-panel {
+    padding: 20px;
+  }
+}

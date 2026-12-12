@@ -1,5 +1,7 @@
 /* @vitest-environment node */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
+import { indexedUnique, orderedTake, indexedTake } from "../src/__tests__/helpers/convexQuery";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
@@ -20,49 +22,46 @@ const {
   getVersionBySkillAndVersion,
   listHighlightedPublic,
   listVersions,
+  listVersionsPage,
+  listWithdrawnVersionsForManager,
   listWithLatest,
 } = await import("./skills");
 
-type WrappedHandler<TArgs, TResult = unknown> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
+const getBySlugHandler = getTestHandler<{
+  slug: string;
+}>(getBySlug);
 
-const getBySlugHandler = (
-  getBySlug as unknown as WrappedHandler<{
-    slug: string;
-  }>
-)._handler;
+const getVersionByIdHandler = getTestHandler<{
+  versionId: string;
+}>(getVersionById);
 
-const getVersionByIdHandler = (
-  getVersionById as unknown as WrappedHandler<{
-    versionId: string;
-  }>
-)._handler;
+const getVersionBySkillAndVersionHandler = getTestHandler<{
+  skillId: string;
+  version: string;
+}>(getVersionBySkillAndVersion);
 
-const getVersionBySkillAndVersionHandler = (
-  getVersionBySkillAndVersion as unknown as WrappedHandler<{
-    skillId: string;
-    version: string;
-  }>
-)._handler;
+const listVersionsHandler = getTestHandler<{
+  skillId: string;
+  limit?: number;
+}>(listVersions);
 
-const listVersionsHandler = (
-  listVersions as unknown as WrappedHandler<{
-    skillId: string;
-    limit?: number;
-  }>
-)._handler;
+const listVersionsPageHandler = getTestHandler<{
+  skillId: string;
+  cursor?: string;
+  limit?: number;
+}>(listVersionsPage);
 
-const listWithLatestHandler = (
-  listWithLatest as unknown as WrappedHandler<{
-    limit?: number;
-  }>
-)._handler;
-const listHighlightedPublicHandler = (
-  listHighlightedPublic as unknown as WrappedHandler<{
-    limit?: number;
-  }>
-)._handler;
+const listWithdrawnVersionsForManagerHandler = getTestHandler<{
+  skillId: string;
+  paginationOpts: { cursor: string | null; numItems: number };
+}>(listWithdrawnVersionsForManager);
+
+const listWithLatestHandler = getTestHandler<{
+  limit?: number;
+}>(listWithLatest);
+const listHighlightedPublicHandler = getTestHandler<{
+  limit?: number;
+}>(listHighlightedPublic);
 
 function makeVersion() {
   return {
@@ -131,6 +130,97 @@ function makeVersion() {
   };
 }
 
+function makeSkillWithLatestVersion(latestVersionId: string) {
+  return {
+    _id: "skills:1",
+    _creationTime: 1,
+    slug: "demo",
+    displayName: "Demo",
+    summary: "Summary",
+    ownerUserId: "users:1",
+    canonicalSkillId: undefined,
+    forkOf: undefined,
+    latestVersionId,
+    tags: {},
+    stats: {
+      downloads: 1,
+      installsCurrent: 1,
+      installsAllTime: 1,
+      stars: 1,
+      versions: 1,
+      comments: 0,
+    },
+    createdAt: 1,
+    updatedAt: 2,
+    moderationStatus: "active",
+    moderationFlags: undefined,
+    moderationReason: undefined,
+    softDeletedAt: undefined,
+  };
+}
+
+function publicVersionFixtureDoc(id: string, version: unknown = null) {
+  if (id === "skills:1")
+    return {
+      _id: id,
+      ownerUserId: "users:owner",
+      moderationStatus: "active",
+    };
+  if (id === "users:owner")
+    return { _id: id, handle: "owner", personalPublisherId: "publishers:owner" };
+  if (id === "publishers:owner")
+    return {
+      _id: id,
+      kind: "user",
+      handle: "owner",
+      displayName: "Owner",
+      linkedUserId: "users:owner",
+    };
+  return version;
+}
+
+function makeIndexedSkillVersionQuery<T>(filters: Map<string, unknown>, result: () => T) {
+  const indexNames: string[] = [];
+  const withIndex = vi.fn(
+    (
+      index: string,
+      buildQuery?: (q: { eq: (field: string, value: unknown) => unknown }) => unknown,
+    ) => {
+      indexNames.push(index);
+      const query = {
+        eq(field: string, value: unknown) {
+          filters.set(field, value);
+          return query;
+        },
+      };
+      buildQuery?.(query);
+      return { order: vi.fn(result) };
+    },
+  );
+  return { withIndex, indexNames };
+}
+
+function makePaginatedSkillVersionQuery(versions: Array<Record<string, unknown>>) {
+  const filters = new Map<string, unknown>();
+  const paginate = vi.fn(
+    async ({ cursor, numItems }: { cursor: string | null; numItems: number }) => {
+      const start = cursor ? Number(cursor) : 0;
+      const filtered = versions.filter((candidate) =>
+        [...filters].every(([field, value]) => candidate[field] === value),
+      );
+      const page = filtered.slice(start, start + numItems);
+      const next = start + page.length;
+      return {
+        page,
+        isDone: next >= filtered.length,
+        continueCursor: String(next),
+      };
+    },
+  );
+  const { withIndex, indexNames } = makeIndexedSkillVersionQuery(filters, () => ({ paginate }));
+  return { withIndex, paginate, filters, indexNames };
+}
+
 describe("public skill version queries", () => {
   beforeEach(() => {
     vi.mocked(getAuthUserId).mockReset();
@@ -146,37 +236,11 @@ describe("public skill version queries", () => {
     const ctx = {
       db: {
         query: vi.fn((table: string) => {
+          if (table === "skillSlugAliases") {
+            return indexedTake(() => []);
+          }
           if (table !== "skills") throw new Error(`Unexpected table ${table}`);
-          return {
-            withIndex: vi.fn(() => ({
-              unique: vi.fn().mockResolvedValue({
-                _id: "skills:1",
-                _creationTime: 1,
-                slug: "demo",
-                displayName: "Demo",
-                summary: "Summary",
-                ownerUserId: "users:1",
-                canonicalSkillId: undefined,
-                forkOf: undefined,
-                latestVersionId: version._id,
-                tags: {},
-                stats: {
-                  downloads: 1,
-                  installsCurrent: 1,
-                  installsAllTime: 1,
-                  stars: 1,
-                  versions: 1,
-                  comments: 0,
-                },
-                createdAt: 1,
-                updatedAt: 2,
-                moderationStatus: "active",
-                moderationFlags: undefined,
-                moderationReason: undefined,
-                softDeletedAt: undefined,
-              }),
-            })),
-          };
+          return indexedUnique(() => makeSkillWithLatestVersion(version._id));
         }),
         get: vi.fn(async (id: string) => {
           if (id === version._id) return version;
@@ -210,23 +274,25 @@ describe("public skill version queries", () => {
       description: "Full uploaded description",
       license: "MIT-0",
     });
-    expect(result?.latestVersion?.staticScan?.findings?.[0]?.evidence).toBe("");
+    expect(result?.latestVersion).not.toHaveProperty("staticScan");
+    expect(result?.latestVersion).not.toHaveProperty("vtAnalysis");
   });
 
   it("sanitizes direct public version queries", async () => {
     const version = makeVersion();
     const unique = vi.fn().mockResolvedValue(version);
-    const take = vi.fn().mockResolvedValue([version]);
+    const paginated = makePaginatedSkillVersionQuery([version]);
     const ctx = {
       db: {
-        get: vi.fn().mockResolvedValue(version),
+        get: vi.fn(async (id: string) => publicVersionFixtureDoc(id, version)),
         query: vi.fn((table: string) => {
           if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
           return {
-            withIndex: vi.fn(() => ({
-              unique,
-              order: vi.fn(() => ({ take })),
-            })),
+            withIndex: vi.fn((index: string, buildQuery?: unknown) =>
+              index === "by_skill_active_created"
+                ? paginated.withIndex(index, buildQuery as never)
+                : { unique },
+            ),
           };
         }),
       },
@@ -262,8 +328,421 @@ describe("public skill version queries", () => {
       expect(result?.parsed).not.toHaveProperty("metadata");
       expect(result?.parsed).not.toHaveProperty("moltbot");
       expect(result?.parsed?.description).toBe("Full uploaded description");
-      expect(result?.staticScan?.findings?.[0]?.evidence).toBe("");
+      expect(result).not.toHaveProperty("staticScan");
+      expect(result).not.toHaveProperty("vtAnalysis");
     }
+  });
+
+  it("hides soft-deleted or owner-deleted versions from direct public queries", async () => {
+    for (const version of [
+      { ...makeVersion(), softDeletedAt: 123 },
+      { ...makeVersion(), ownerDeletedAt: 123 },
+    ]) {
+      const ctx = {
+        db: {
+          get: vi.fn().mockResolvedValue(version),
+          query: vi.fn((table: string) => {
+            if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+            return indexedUnique(() => version);
+          }),
+        },
+      } as never;
+
+      await expect(
+        getVersionByIdHandler(ctx, { versionId: version._id } as never),
+      ).resolves.toBeNull();
+      await expect(
+        getVersionBySkillAndVersionHandler(ctx, {
+          skillId: version.skillId,
+          version: version.version,
+        } as never),
+      ).resolves.toBeNull();
+    }
+  });
+
+  it("hides pending publication versions while keeping legacy status-less versions public", async () => {
+    for (const version of [
+      { ...makeVersion(), publicationStatus: "pending" },
+      { ...makeVersion(), publicationStatus: "blocked" },
+    ]) {
+      const ctx = {
+        db: {
+          get: vi.fn().mockResolvedValue(version),
+          query: vi.fn((table: string) => {
+            if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+            return indexedUnique(() => version);
+          }),
+        },
+      } as never;
+
+      await expect(
+        getVersionByIdHandler(ctx, { versionId: version._id } as never),
+      ).resolves.toBeNull();
+      await expect(
+        getVersionBySkillAndVersionHandler(ctx, {
+          skillId: version.skillId,
+          version: version.version,
+        } as never),
+      ).resolves.toBeNull();
+    }
+
+    const legacyVersion = makeVersion();
+    const legacyCtx = {
+      db: {
+        get: vi.fn(async (id: string) => publicVersionFixtureDoc(id, legacyVersion)),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return indexedUnique(() => legacyVersion);
+        }),
+      },
+    } as never;
+
+    await expect(
+      getVersionByIdHandler(legacyCtx, { versionId: legacyVersion._id } as never),
+    ).resolves.toMatchObject({ _id: legacyVersion._id });
+  });
+
+  it("applies public version limits after skipping pending publication versions", async () => {
+    const version = makeVersion();
+    const pendingVersion = {
+      ...makeVersion(),
+      _id: "skillVersions:pending",
+      version: "2.0.0",
+      publicationStatus: "pending",
+    };
+    const paginated = makePaginatedSkillVersionQuery([pendingVersion, version]);
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => publicVersionFixtureDoc(id)),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return { withIndex: paginated.withIndex };
+        }),
+      },
+    } as never;
+
+    const result = (await listVersionsHandler(ctx, {
+      skillId: "skills:1",
+      limit: 1,
+    } as never)) as Array<{ version: string }>;
+
+    expect(result.map((item) => item.version)).toEqual(["1.0.0"]);
+    expect(paginated.indexNames).toEqual(["by_skill_active_created"]);
+    expect(paginated.filters).toEqual(
+      new Map<string, unknown>([
+        ["skillId", "skills:1"],
+        ["softDeletedAt", undefined],
+      ]),
+    );
+    expect(paginated.paginate).toHaveBeenCalledOnce();
+    expect(paginated.paginate).toHaveBeenCalledWith({ cursor: null, numItems: 12 });
+  });
+
+  it("bounds public version pagination over hidden pending versions", async () => {
+    const pendingVersions = Array.from({ length: 13 }, (_, index) => ({
+      ...makeVersion(),
+      _id: `skillVersions:pending-${index}`,
+      version: `2.0.${index}`,
+      publicationStatus: "pending",
+    }));
+    const publishedVersion = {
+      ...makeVersion(),
+      _id: "skillVersions:published-after-backlog",
+      version: "1.0.0",
+    };
+    const paginated = makePaginatedSkillVersionQuery([...pendingVersions, publishedVersion]);
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => publicVersionFixtureDoc(id)),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return { withIndex: paginated.withIndex };
+        }),
+      },
+    } as never;
+
+    const result = (await listVersionsPageHandler(ctx, {
+      skillId: "skills:1",
+      limit: 1,
+    } as never)) as { items: Array<{ version: string }>; nextCursor: string | null };
+
+    expect(result).toEqual({ items: [], nextCursor: "1" });
+    expect(paginated.paginate).toHaveBeenCalledOnce();
+    expect(paginated.paginate).toHaveBeenCalledWith({ cursor: null, numItems: 1 });
+  });
+
+  it.each(["admin", "moderator"] as const)(
+    "shows soft-deleted version history to %s staff through the bounded skill index",
+    async (role) => {
+      const version = makeVersion();
+      const deletedVersion = {
+        ...makeVersion(),
+        _id: "skillVersions:deleted",
+        version: "2.0.0",
+        softDeletedAt: 123,
+      };
+      const filters = new Map<string, unknown>();
+      const take = vi.fn(async (limit: number) => [deletedVersion, version].slice(0, limit));
+      vi.mocked(getAuthUserId).mockResolvedValue("users:staff" as never);
+      const { withIndex, indexNames } = makeIndexedSkillVersionQuery(filters, () => ({ take }));
+      const ctx = {
+        db: {
+          get: vi.fn(async (id: string) => (id === "users:staff" ? { _id: id, role } : null)),
+          query: vi.fn((table: string) => {
+            if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+            return {
+              withIndex,
+            };
+          }),
+        },
+      } as never;
+
+      const result = (await listVersionsHandler(ctx, {
+        skillId: "skills:1",
+        limit: 500,
+      } as never)) as Array<{ version: string; softDeletedAt?: number }>;
+
+      expect(result.map((item) => item.version)).toEqual(["2.0.0", "1.0.0"]);
+      expect(result[0]?.softDeletedAt).toBe(123);
+      expect(indexNames).toEqual(["by_skill"]);
+      expect(filters).toEqual(new Map<string, unknown>([["skillId", "skills:1"]]));
+      expect(take).toHaveBeenCalledWith(200);
+    },
+  );
+
+  it("keeps owner version history within the requested active-version limit", async () => {
+    const version = makeVersion();
+    const pendingVersion = {
+      ...makeVersion(),
+      _id: "skillVersions:pending",
+      version: "2.0.0",
+      publicationStatus: "pending",
+    };
+    const filters = new Map<string, unknown>();
+    const take = vi.fn(async (limit: number) => [pendingVersion, version].slice(0, limit));
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const { withIndex, indexNames } = makeIndexedSkillVersionQuery(filters, () => ({ take }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "users:owner") return { _id: id, role: "user" };
+          if (id === "skills:1") {
+            return {
+              _id: id,
+              ownerUserId: "users:owner",
+              ownerPublisherId: undefined,
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return {
+            withIndex,
+          };
+        }),
+      },
+    } as never;
+
+    const result = (await listVersionsHandler(ctx, {
+      skillId: "skills:1",
+      limit: 1,
+    } as never)) as Array<{ version: string }>;
+
+    expect(result.map((item) => item.version)).toEqual(["2.0.0"]);
+    expect(indexNames).toEqual(["by_skill_active_created"]);
+    expect(filters).toEqual(
+      new Map<string, unknown>([
+        ["skillId", "skills:1"],
+        ["softDeletedAt", undefined],
+      ]),
+    );
+    expect(take).toHaveBeenCalledOnce();
+    expect(take).toHaveBeenCalledWith(1);
+  });
+
+  it("paginates owner-withdrawn versions through the owner provenance index", async () => {
+    const withdrawnVersion = {
+      ...makeVersion(),
+      softDeletedAt: 123,
+      ownerDeletedAt: 123,
+      ownerDeletedBy: "users:owner",
+    };
+    const filters = new Map<string, unknown>();
+    const paginate = vi.fn().mockResolvedValue({
+      page: [withdrawnVersion],
+      isDone: true,
+      continueCursor: "",
+    });
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const { withIndex, indexNames } = makeIndexedSkillVersionQuery(filters, () => ({ paginate }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "users:owner") return { _id: id, role: "user" };
+          if (id === "skills:1") {
+            return {
+              _id: id,
+              ownerUserId: "users:owner",
+              ownerPublisherId: undefined,
+              softDeletedAt: undefined,
+              moderationStatus: "active",
+            };
+          }
+          return null;
+        }),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return {
+            withIndex,
+          };
+        }),
+      },
+    } as never;
+
+    const result = (await listWithdrawnVersionsForManagerHandler(ctx, {
+      skillId: "skills:1",
+      paginationOpts: { cursor: null, numItems: 20 },
+    } as never)) as {
+      page: Array<{ version: string; softDeletedAt?: number; ownerDeletedAt?: number }>;
+    };
+
+    expect(result.page).toEqual([
+      expect.objectContaining({
+        version: "1.0.0",
+        softDeletedAt: 123,
+        ownerDeletedAt: 123,
+      }),
+    ]);
+    expect(indexNames).toEqual(["by_skill_owner_deleted_created"]);
+    expect(filters).toEqual(
+      new Map<string, unknown>([
+        ["skillId", "skills:1"],
+        ["ownerDeletedBy", "users:owner"],
+      ]),
+    );
+    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 20 });
+  });
+
+  it("keeps soft-deleted versions from consuming an ordinary viewer's limit", async () => {
+    const version = makeVersion();
+    const deletedVersion = {
+      ...makeVersion(),
+      _id: "skillVersions:deleted",
+      version: "2.0.0",
+      softDeletedAt: 123,
+    };
+    const paginated = makePaginatedSkillVersionQuery([deletedVersion, version]);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:viewer" as never);
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) =>
+          id === "users:viewer" ? { _id: id, role: "user" } : publicVersionFixtureDoc(id),
+        ),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return { withIndex: paginated.withIndex };
+        }),
+      },
+    } as never;
+
+    const result = (await listVersionsHandler(ctx, {
+      skillId: "skills:1",
+      limit: 1,
+    } as never)) as Array<{ version: string }>;
+
+    expect(result.map((item) => item.version)).toEqual(["1.0.0"]);
+    expect(paginated.indexNames).toEqual(["by_skill_active_created"]);
+    expect(paginated.filters).toEqual(
+      new Map<string, unknown>([
+        ["skillId", "skills:1"],
+        ["softDeletedAt", undefined],
+      ]),
+    );
+    expect(paginated.paginate).toHaveBeenCalledWith({ cursor: null, numItems: 12 });
+  });
+
+  it("paginates public version history over active skill versions", async () => {
+    const version = makeVersion();
+    const deletedVersion = {
+      ...makeVersion(),
+      _id: "skillVersions:deleted",
+      version: "2.0.0",
+      softDeletedAt: 123,
+    };
+    const filters = new Map<string, unknown>();
+    const paginate = vi.fn(async ({ numItems }: { numItems: number }) => ({
+      page: [deletedVersion, version]
+        .filter((candidate) =>
+          [...filters].every(
+            ([field, value]) => candidate[field as keyof typeof candidate] === value,
+          ),
+        )
+        .slice(0, numItems),
+      isDone: false,
+      continueCursor: "next-active-page",
+    }));
+    const { withIndex, indexNames } = makeIndexedSkillVersionQuery(filters, () => ({ paginate }));
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => publicVersionFixtureDoc(id)),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return {
+            withIndex,
+          };
+        }),
+      },
+    } as never;
+
+    const result = (await listVersionsPageHandler(ctx, {
+      skillId: "skills:1",
+      cursor: "active-page",
+      limit: 1,
+    } as never)) as { items: Array<{ version: string }>; nextCursor: string | null };
+
+    expect(result.items.map((item) => item.version)).toEqual(["1.0.0"]);
+    expect(result.nextCursor).toBe("next-active-page");
+    expect(indexNames).toEqual(["by_skill_active_created"]);
+    expect(filters).toEqual(
+      new Map<string, unknown>([
+        ["skillId", "skills:1"],
+        ["softDeletedAt", undefined],
+      ]),
+    );
+    expect(paginate).toHaveBeenCalledWith({ cursor: "active-page", numItems: 1 });
+  });
+
+  it("recovers public version pagination from stale pre-active-index cursors", async () => {
+    const paginate = vi.fn(async ({ cursor }: { cursor: string | null }) => {
+      if (cursor === "legacy-by-skill-cursor") {
+        throw new Error("cursor is from a different query");
+      }
+      throw new Error("stale cursor recovery should not retry old skill version pages");
+    });
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => publicVersionFixtureDoc(id)),
+        query: vi.fn((table: string) => {
+          if (table !== "skillVersions") throw new Error(`Unexpected table ${table}`);
+          return {
+            withIndex: vi.fn(() => ({
+              order: vi.fn(() => ({ paginate })),
+            })),
+          };
+        }),
+      },
+    } as never;
+
+    const result = (await listVersionsPageHandler(ctx, {
+      skillId: "skills:1",
+      cursor: "legacy-by-skill-cursor",
+      limit: 1,
+    } as never)) as { items: Array<{ version: string }>; nextCursor: string | null };
+
+    expect(result).toEqual({ items: [], nextCursor: null });
+    expect(paginate).toHaveBeenCalledTimes(1);
+    expect(paginate).toHaveBeenCalledWith({ cursor: "legacy-by-skill-cursor", numItems: 1 });
   });
 
   it("sanitizes latestVersion in listWithLatest", async () => {
@@ -272,39 +751,12 @@ describe("public skill version queries", () => {
       db: {
         query: vi.fn((table: string) => {
           if (table !== "skills") throw new Error(`Unexpected table ${table}`);
-          return {
-            order: vi.fn(() => ({
-              take: vi.fn().mockResolvedValue([
-                {
-                  _id: "skills:1",
-                  _creationTime: 1,
-                  slug: "demo",
-                  displayName: "Demo",
-                  summary: "Summary",
-                  ownerUserId: "users:1",
-                  canonicalSkillId: undefined,
-                  forkOf: undefined,
-                  latestVersionId: version._id,
-                  tags: {},
-                  badges: undefined,
-                  stats: {
-                    downloads: 1,
-                    installsCurrent: 1,
-                    installsAllTime: 1,
-                    stars: 1,
-                    versions: 1,
-                    comments: 0,
-                  },
-                  createdAt: 1,
-                  updatedAt: 2,
-                  softDeletedAt: undefined,
-                  moderationStatus: "active",
-                  moderationFlags: undefined,
-                  moderationReason: undefined,
-                },
-              ]),
-            })),
-          };
+          return orderedTake(() => [
+            {
+              ...makeSkillWithLatestVersion(version._id),
+              badges: undefined,
+            },
+          ]);
         }),
         get: vi.fn().mockResolvedValue(version),
       },
@@ -326,39 +778,12 @@ describe("public skill version queries", () => {
       db: {
         query: vi.fn((table: string) => {
           if (table !== "skills") throw new Error(`Unexpected table ${table}`);
-          return {
-            order: vi.fn(() => ({
-              take: vi.fn().mockResolvedValue([
-                {
-                  _id: "skills:1",
-                  _creationTime: 1,
-                  slug: "demo",
-                  displayName: "Demo",
-                  summary: "Summary",
-                  ownerUserId: "users:1",
-                  canonicalSkillId: undefined,
-                  forkOf: undefined,
-                  latestVersionId: version._id,
-                  tags: {},
-                  badges: undefined,
-                  stats: {
-                    downloads: 1,
-                    installsCurrent: 1,
-                    installsAllTime: 1,
-                    stars: 1,
-                    versions: 1,
-                    comments: 0,
-                  },
-                  createdAt: 1,
-                  updatedAt: 2,
-                  softDeletedAt: undefined,
-                  moderationStatus: "active",
-                  moderationFlags: undefined,
-                  moderationReason: undefined,
-                },
-              ]),
-            })),
-          };
+          return orderedTake(() => [
+            {
+              ...makeSkillWithLatestVersion(version._id),
+              badges: undefined,
+            },
+          ]);
         }),
         get: vi.fn(async (id: string) => {
           if (id === "users:1") return { _id: id };
@@ -378,15 +803,7 @@ describe("public skill version queries", () => {
   it("drops cross-skill latestVersion summaries in highlighted public list", async () => {
     const version = { ...makeVersion(), _id: "skillVersions:other", skillId: "skills:other" };
     const skill = {
-      _id: "skills:1",
-      _creationTime: 1,
-      slug: "demo",
-      displayName: "Demo",
-      summary: "Summary",
-      ownerUserId: "users:1",
-      canonicalSkillId: undefined,
-      forkOf: undefined,
-      latestVersionId: version._id,
+      ...makeSkillWithLatestVersion(version._id),
       latestVersionSummary: {
         version: "9.9.9",
         createdAt: 9,
@@ -394,33 +811,17 @@ describe("public skill version queries", () => {
         changelogSource: "user",
         clawdis: undefined,
       },
-      tags: {},
       badges: { highlighted: { byUserId: "users:moderator", at: 3 } },
-      stats: {
-        downloads: 1,
-        installsCurrent: 1,
-        installsAllTime: 1,
-        stars: 1,
-        versions: 1,
-        comments: 0,
-      },
-      createdAt: 1,
-      updatedAt: 2,
-      softDeletedAt: undefined,
-      moderationStatus: "active",
-      moderationFlags: undefined,
-      moderationReason: undefined,
     };
     const ctx = {
       db: {
         query: vi.fn((table: string) => {
+          if (table === "officialPublishers" || table === "featuredSelections") {
+            return indexedUnique(() => null);
+          }
           if (table !== "skillBadges") throw new Error(`Unexpected table ${table}`);
           return {
-            withIndex: vi.fn(() => ({
-              order: vi.fn(() => ({
-                take: vi.fn().mockResolvedValue([{ skillId: skill._id }]),
-              })),
-            })),
+            withIndex: vi.fn(() => orderedTake(() => [{ skillId: skill._id }])),
           };
         }),
         get: vi.fn(async (id: string) => {

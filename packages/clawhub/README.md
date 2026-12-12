@@ -4,6 +4,10 @@ ClawHub CLI — install, update, search, and publish agent skills plus OpenClaw 
 
 ## Install
 
+Requires Node.js 22.13 or newer on the 22.x line, or Node.js 24 or newer, matching Plugin Inspector's runtime requirement.
+
+The Bun shortcut supports ordinary CLI commands. For `package validate`, run the installed CLI under Node.js, or run `node packages/clawhub/bin/clawdhub.js package validate <folder>` after building the CLI in this checkout.
+
 ```bash
 # From this repo (shortcut script at repo root)
 bun clawhub --help
@@ -19,7 +23,7 @@ clawhub login
 # or
 clawhub auth login
 
-# Remote/headless browser approval
+# Explicit device approval (same as the default)
 clawhub login --device
 
 # or (token paste / headless)
@@ -31,8 +35,11 @@ clawhub token
 
 Notes:
 
-- Browser login opens `https://clawhub.ai/cli/auth` and completes via a loopback callback.
-- Device login prints a one-time code and waits while you approve it at `https://clawhub.ai/cli/device`.
+- Login defaults to device approval: open the printed verification URL on this or
+  another device, sign in with GitHub if needed, and select **Authorize** for the
+  one-time code. `--device` explicitly selects the same flow.
+- The CLI verifies and stores the token after approval. See the
+  [auth guide](../../docs/auth.md#cli-login) for details.
 - Default config path:
   - macOS: `~/Library/Application Support/clawhub/config.json`
   - Linux/XDG: `$XDG_CONFIG_HOME/clawhub/config.json` or `~/.config/clawhub/config.json`
@@ -44,18 +51,22 @@ Notes:
 
 ```bash
 clawhub search "postgres backups"
-clawhub install my-skill-pack
+clawhub install @openclaw/demo
 clawhub pin bear-notes --reason "scanner-flagged while awaiting moderation"
 clawhub update --all
 clawhub update --all --no-input --force
 clawhub unpin bear-notes
-clawhub skill publish ./my-skill-pack --slug my-skill-pack --name "My Skill Pack" --version 1.2.0 --changelog "Fixes + docs"
-clawhub skill publish ./org-skill --owner openclaw --version 1.2.0 --changelog "Org publish"
+clawhub skill publish ./my-skill-pack --slug my-skill-pack --name "My Skill Pack" --changelog "Fixes + docs"
+clawhub skill publish ./org-skill --owner openclaw --changelog "Org publish"
+clawhub sync --all --dry-run
+clawhub sync --all
 clawhub package explore --family skill
 clawhub package explore --family code-plugin
+clawhub package explore --family template
 clawhub package inspect @openclaw/example-plugin
 clawhub package download @openclaw/example-plugin --tag latest
 clawhub package verify ./example-plugin-1.0.0.tgz --package @openclaw/example-plugin --version 1.0.0
+clawhub package validate ./example-plugin
 clawhub package publish openclaw/example-plugin
 clawhub package publish openclaw/example-plugin@v1.0.0
 clawhub package publish https://github.com/openclaw/example-plugin --dry-run
@@ -84,6 +95,16 @@ clawhub package publish ./my-plugin --family code-plugin
 For code plugins, folder publish builds and uploads a ClawPack artifact from
 the package folder. Bundle-plugin folders still use the extracted-file publish
 path.
+
+Experimental Templates use an exact-artifact flow. Build with OpenClaw, then give
+ClawHub the resulting `.tgz`; Template source-folder publication is rejected:
+
+```bash
+openclaw templates validate .
+openclaw templates build . --out ./my-claw-1.0.0.tgz
+clawhub package publish ./my-claw-1.0.0.tgz --family template --dry-run
+clawhub package publish ./my-claw-1.0.0.tgz --family template --wait
+```
 
 Use `clawhub package download` to resolve the published artifact through
 ClawHub's explicit artifact route. ClawPack downloads are verified against npm
@@ -130,6 +151,45 @@ such as `workflow_dispatch` or tag pushes with a `CLAWHUB_TOKEN` secret.
 For monorepos, pass `source_path` to publish the plugin package folder, for
 example `source_path: extensions/codex`.
 
+Package trusted publishing starts after the first normal authenticated publish
+creates the package row. Then a package manager can attach GitHub Actions OIDC
+config for future supported publishes:
+
+```bash
+clawhub package trusted-publisher set @openclaw/example-plugin \
+  --repository openclaw/example-plugin \
+  --workflow-filename package-publish.yml \
+  --environment release
+
+clawhub package trusted-publisher get @openclaw/example-plugin
+clawhub package trusted-publisher delete @openclaw/example-plugin
+```
+
+`--environment` is optional and exact-match sensitive. If configured, the
+GitHub Actions environment in the OIDC claim must match. Tag-push real publishes
+still need `clawhub_token` unless the reusable workflow adds tag OIDC support.
+
+## Recover a staged publication
+
+An authorized package publisher can recover artifacts staged by a failed
+OpenClaw release workflow using the original attempt ID:
+
+```bash
+clawhub package recover <attempt-id> \
+  --manual-override-reason "Retry after the release workflow was interrupted" \
+  --wait --json
+```
+
+Recovery uses the retained artifact and version, preserves the failed attempt's
+audit history, and runs fresh security checks. It requires your normal ClawHub
+login and current publish access; it cannot override moderation or restore
+revoked access. The audit reason must contain 1 through 500 characters.
+
+Without `--wait`, the command reports the new attempt as pending. With `--wait`,
+it waits up to 30 minutes and succeeds only after publication; use
+`--wait-timeout <seconds>` to set another deadline. Repeating the same authorized
+recovery request returns its existing successor attempt.
+
 ## Maintainers
 
 The `clawhub` npm package is released separately from the ClawHub app deploy.
@@ -150,16 +210,6 @@ bun run --cwd packages/clawhub verify
 ```
 
 `test` runs source tests only. `test:artifact` builds `dist/` and runs a small smoke suite against the built CLI entrypoint.
-
-## Sync (upload local skills)
-
-```bash
-# Start anywhere; scans workdir first, then legacy Clawdis/Clawd/OpenClaw/Moltbot locations.
-clawhub sync
-
-# Explicit roots + non-interactive dry-run
-clawhub sync --root ../clawdis/skills --all --dry-run
-```
 
 ## Defaults
 

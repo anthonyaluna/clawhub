@@ -2,7 +2,10 @@ import { getAuthUserId } from "@convex-dev/auth/server";
 import { describe, expect, it, vi } from "vitest";
 import { addMember, removeMember } from "./publishers";
 
-vi.mock("@convex-dev/auth/server", () => ({ getAuthUserId: vi.fn() }));
+vi.mock("@convex-dev/auth/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@convex-dev/auth/server")>()),
+  getAuthUserId: vi.fn(),
+}));
 vi.mock("./lib/publishers", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./lib/publishers")>()),
   ensurePersonalPublisherForUser: vi.fn(),

@@ -1,7 +1,6 @@
 import { customCtx, customMutation } from "convex-helpers/server/customFunctions";
-import { Triggers } from "convex-helpers/server/triggers";
+import { Triggers, type Change } from "convex-helpers/server/triggers";
 import { v } from "convex/values";
-import semver from "semver";
 import { internal } from "./_generated/api";
 import type { DataModel, Doc, Id } from "./_generated/dataModel";
 import {
@@ -14,17 +13,20 @@ import {
   httpAction,
 } from "./_generated/server";
 import type { MutationCtx } from "./_generated/server";
-import {
-  deletePackageSearchDigests,
-  extractPackageDigestFields,
-  upsertPackageSearchDigest,
-} from "./lib/packageSearchDigest";
+import { comparePackageReleaseOrder } from "./lib/packageReleaseFamily";
+import { isPublishedPackageRelease } from "./lib/packageReleaseVisibility";
+import { deletePackageSearchDigests, upsertPackageSearchDigest } from "./lib/packageSearchDigest";
+import { extractPackageDigestFields } from "./lib/packageSearchDigestProjection";
+import { isPackageBlockedFromPublic, resolvePackageReleaseScanStatus } from "./lib/packageSecurity";
+import { recordPublishAttemptTerminalOutcome } from "./lib/publicationOutcomes";
 import { getOwnerPublisher } from "./lib/publishers";
 import {
   adjustPublisherStatsForPackageChange,
   adjustPublisherStatsForSkillChange,
 } from "./lib/publisherStats";
-import { extractValidatedDigestFields, upsertSkillSearchDigest } from "./lib/skillSearchDigest";
+import { assertRankingMetricWritesAllowed } from "./lib/rankingMetricsImportLock";
+import { deleteSkillSearchDigests, syncSkillSearchDigestForSkill } from "./lib/skillSearchDigest";
+import { syncTemplateRankProjection } from "./lib/templateRankProjection";
 
 const triggers = new Triggers<DataModel>();
 
@@ -37,7 +39,6 @@ function isMissingTableError(error: unknown, table: string) {
 
 type PackageDigestSyncCtx = Pick<MutationCtx, "db">;
 type OwnerPublisherDigestScheduleCtx = Pick<Partial<MutationCtx>, "scheduler">;
-type GitHubBackupDeletionCtx = Pick<MutationCtx, "db" | "scheduler">;
 const OWNER_PUBLISHER_DIGEST_PAGE_SIZE = 100;
 type LatestPackageRelease = Pick<
   Doc<"packageReleases">,
@@ -46,10 +47,11 @@ type LatestPackageRelease = Pick<
   | "version"
   | "changelog"
   | "summary"
+  | "icon"
   | "compatibility"
-  | "capabilities"
   | "verification"
   | "distTags"
+  | "pluginManifestSummary"
 > & {
   scanStatus?: Doc<"packages">["scanStatus"];
 };
@@ -62,28 +64,10 @@ function toPackageLatestVersionSummary(
     version: release.version,
     createdAt: release.createdAt,
     changelog: release.changelog,
+    icon: release.icon,
     compatibility: release.compatibility,
-    capabilities: release.capabilities,
     verification: release.verification,
   };
-}
-
-function compareFallbackReleases(
-  family: Doc<"packages">["family"],
-  a: LatestPackageRelease,
-  b: LatestPackageRelease,
-) {
-  if (family === "bundle-plugin") {
-    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
-    return a._id.localeCompare(b._id);
-  }
-  const aSemver = semver.valid(a.version);
-  const bSemver = semver.valid(b.version);
-  if (aSemver && bSemver) return semver.compare(aSemver, bSemver);
-  if (aSemver) return 1;
-  if (bSemver) return -1;
-  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
-  return a._id.localeCompare(b._id);
 }
 
 async function getPreferredFallbackPackageRelease(
@@ -102,19 +86,21 @@ async function getPreferredFallbackPackageRelease(
       .order("desc")
       .paginate({ cursor, numItems: 100 });
     for (const release of page.page) {
+      if (!isPublishedPackageRelease(release, packageId)) continue;
       const candidate: LatestPackageRelease = {
         _id: release._id,
         createdAt: release.createdAt,
         version: release.version,
         changelog: release.changelog,
         summary: release.summary,
+        icon: release.icon,
         compatibility: release.compatibility,
-        capabilities: release.capabilities,
         verification: release.verification,
         scanStatus: release.verification?.scanStatus,
         distTags: release.distTags,
+        pluginManifestSummary: release.pluginManifestSummary,
       };
-      if (!best || compareFallbackReleases(family, candidate, best) > 0) best = candidate;
+      if (!best || comparePackageReleaseOrder(family, candidate, best) > 0) best = candidate;
     }
     if (page.isDone) return best;
     cursor = page.continueCursor;
@@ -139,6 +125,7 @@ async function syncPackageSearchDigest(
     ownerHandle: owner?.handle ?? "",
     ownerKind: owner?.kind,
   });
+  await syncTemplateRankProjection(ctx, pkg, latestRelease);
 }
 
 export async function syncPackageSearchDigestForPackageId(
@@ -152,22 +139,28 @@ export async function syncPackageSearchDigestForPackageId(
 }
 
 export async function syncPackageSearchDigestsForOwnerUserId(
-  ctx: PackageDigestSyncCtx,
+  ctx: PackageDigestSyncCtx & OwnerPublisherDigestScheduleCtx,
   ownerUserId: Id<"users"> | null | undefined,
+  cursor: string | null = null,
 ) {
   if (!ownerUserId) return;
-  let cursor: string | null = null;
   try {
-    while (true) {
-      const page = await ctx.db
-        .query("packages")
-        .withIndex("by_owner", (q) => q.eq("ownerUserId", ownerUserId))
-        .paginate({ cursor, numItems: 100 });
-      for (const pkg of page.page) {
-        await syncPackageSearchDigest(ctx, pkg);
-      }
-      if (page.isDone) break;
-      cursor = page.continueCursor;
+    const page = await ctx.db
+      .query("packages")
+      .withIndex("by_owner", (q) => q.eq("ownerUserId", ownerUserId))
+      .paginate({ cursor, numItems: OWNER_PUBLISHER_DIGEST_PAGE_SIZE });
+    for (const pkg of page.page) {
+      await syncPackageSearchDigest(ctx, pkg);
+    }
+    if (!page.isDone && ctx.scheduler && page.continueCursor) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.functions.syncPackageSearchDigestsForOwnerUserIdInternal,
+        {
+          ownerUserId,
+          cursor: page.continueCursor,
+        },
+      );
     }
   } catch (error) {
     if (isMissingTableError(error, "packages")) return;
@@ -200,55 +193,6 @@ export async function syncPackageSearchDigestsForOwnerPublisherId(
     if (isMissingTableError(error, "packages")) return;
     throw error;
   }
-}
-
-async function syncSkillSearchDigestForSkill(
-  ctx: PackageDigestSyncCtx,
-  skill: Doc<"skills"> | null | undefined,
-) {
-  if (!skill) return;
-  const fields = await extractValidatedDigestFields(ctx, skill);
-  const owner = await getOwnerPublisher(ctx, {
-    ownerPublisherId: skill.ownerPublisherId,
-    ownerUserId: skill.ownerUserId,
-  });
-  await upsertSkillSearchDigest(ctx, {
-    ...fields,
-    ownerHandle: owner?.handle ?? "",
-    ownerKind: owner?.kind,
-    ownerName: owner?.linkedUserId ? owner.handle : undefined,
-    ownerDisplayName: owner?.displayName,
-    ownerImage: owner?.image,
-  });
-}
-
-export function isGitHubMirrorEligibleSkillDoc(
-  skill: Pick<Doc<"skills">, "softDeletedAt" | "moderationStatus"> | null | undefined,
-) {
-  if (!skill || skill.softDeletedAt) return false;
-  return (
-    skill.moderationStatus === undefined ||
-    skill.moderationStatus === null ||
-    skill.moderationStatus === "active"
-  );
-}
-
-export async function scheduleGitHubBackupDeletionForSkill(
-  ctx: GitHubBackupDeletionCtx,
-  skill: Pick<
-    Doc<"skills">,
-    "slug" | "ownerPublisherId" | "ownerUserId" | "softDeletedAt" | "moderationStatus"
-  >,
-) {
-  const owner = await getOwnerPublisher(ctx, {
-    ownerPublisherId: skill.ownerPublisherId,
-    ownerUserId: skill.ownerUserId,
-  });
-  const ownerHandle = owner?.handle ?? String(skill.ownerPublisherId ?? skill.ownerUserId);
-  await ctx.scheduler.runAfter(0, internal.githubBackupsNode.deleteGitHubBackupForSlugInternal, {
-    ownerHandle,
-    slug: skill.slug,
-  });
 }
 
 export async function syncSkillSearchDigestsForOwnerPublisherId(
@@ -294,6 +238,69 @@ export async function scheduleOwnerPublisherDigestSync(
     { ownerPublisherId },
   );
 }
+
+export async function scheduleOwnerUserPackageDigestSync(
+  ctx: OwnerPublisherDigestScheduleCtx,
+  ownerUserId: Id<"users"> | null | undefined,
+) {
+  if (!ownerUserId || !ctx.scheduler) return;
+  await ctx.scheduler.runAfter(
+    0,
+    internal.functions.syncPackageSearchDigestsForOwnerUserIdInternal,
+    {
+      ownerUserId,
+    },
+  );
+}
+
+export function shouldScheduleOwnerUserPackageDigestSyncForUserChange(
+  change: Change<DataModel, "users">,
+) {
+  if (change.operation === "delete") return true;
+  if (
+    change.operation === "update" &&
+    change.oldDoc.handle === change.newDoc.handle &&
+    change.oldDoc.deletedAt === change.newDoc.deletedAt &&
+    change.oldDoc.deactivatedAt === change.newDoc.deactivatedAt
+  ) {
+    return false;
+  }
+  if (change.operation === "update" && (change.newDoc.deletedAt || change.newDoc.deactivatedAt)) {
+    return false;
+  }
+  return true;
+}
+
+export function shouldScheduleOwnerPublisherDigestSyncForPublisherChange(
+  change: Change<DataModel, "publishers">,
+) {
+  if (change.operation === "delete") return true;
+  if (
+    change.operation === "update" &&
+    change.oldDoc.handle === change.newDoc.handle &&
+    change.oldDoc.kind === change.newDoc.kind &&
+    change.oldDoc.displayName === change.newDoc.displayName &&
+    change.oldDoc.image === change.newDoc.image &&
+    change.oldDoc.deletedAt === change.newDoc.deletedAt &&
+    change.oldDoc.deactivatedAt === change.newDoc.deactivatedAt
+  ) {
+    return false;
+  }
+  if (change.operation === "update" && (change.newDoc.deletedAt || change.newDoc.deactivatedAt)) {
+    return false;
+  }
+  return true;
+}
+
+export const syncPackageSearchDigestsForOwnerUserIdInternal = rawInternalMutation({
+  args: {
+    ownerUserId: v.id("users"),
+    cursor: v.optional(v.union(v.string(), v.null())),
+  },
+  handler: async (ctx, args) => {
+    await syncPackageSearchDigestsForOwnerUserId(ctx, args.ownerUserId, args.cursor ?? null);
+  },
+});
 
 export const syncPackageSearchDigestsForOwnerPublisherIdInternal = rawInternalMutation({
   args: {
@@ -360,13 +367,12 @@ export async function repointPackageLatestRelease(
     patch.latestReleaseId = nextLatest?._id;
     patch.latestVersionSummary = toPackageLatestVersionSummary(nextLatest);
     patch.summary = nextLatest?.summary;
-    patch.capabilityTags = nextLatest?.capabilities?.capabilityTags;
-    patch.executesCode =
-      typeof nextLatest?.capabilities?.executesCode === "boolean"
-        ? nextLatest.capabilities.executesCode
-        : undefined;
+    if (pkg.family === "code-plugin" || pkg.family === "bundle-plugin") {
+      // Discovery must follow the surviving release, including unknown historical categories.
+      patch.categories = nextLatest?.pluginManifestSummary?.categories;
+    }
+    patch.icon = nextLatest?.icon;
     patch.compatibility = nextLatest?.compatibility;
-    patch.capabilities = nextLatest?.capabilities;
     patch.verification = nextLatest?.verification;
     patch.scanStatus = nextLatest?.scanStatus;
   }
@@ -375,31 +381,37 @@ export async function repointPackageLatestRelease(
 }
 
 triggers.register("skills", async (ctx, change) => {
+  assertRankingMetricWritesAllowed();
   await adjustPublisherStatsForSkillChange(
     ctx,
     change.operation === "insert" ? null : change.oldDoc,
     change.operation === "delete" ? null : change.newDoc,
   );
   if (change.operation === "delete") {
-    await scheduleGitHubBackupDeletionForSkill(ctx, change.oldDoc);
-    const existing = await ctx.db
-      .query("skillSearchDigest")
-      .withIndex("by_skill", (q) => q.eq("skillId", change.id))
-      .unique();
-    if (existing) await ctx.db.delete(existing._id);
+    await deleteSkillSearchDigests(ctx, change.id);
   } else {
-    if (
-      change.operation === "update" &&
-      isGitHubMirrorEligibleSkillDoc(change.oldDoc) &&
-      !isGitHubMirrorEligibleSkillDoc(change.newDoc)
-    ) {
-      await scheduleGitHubBackupDeletionForSkill(ctx, change.oldDoc);
-    }
     await syncSkillSearchDigestForSkill(ctx, change.newDoc);
   }
 });
 
+triggers.register("skillVersions", async (ctx, change) => {
+  if (change.operation === "insert") return;
+  if (
+    change.operation === "update" &&
+    change.oldDoc.softDeletedAt === change.newDoc.softDeletedAt &&
+    change.oldDoc.ownerDeletedAt === change.newDoc.ownerDeletedAt &&
+    change.oldDoc.publicationStatus === change.newDoc.publicationStatus &&
+    (change.oldDoc.llmAnalysis?.verdict ?? change.oldDoc.llmAnalysis?.status) ===
+      (change.newDoc.llmAnalysis?.verdict ?? change.newDoc.llmAnalysis?.status)
+  ) {
+    return;
+  }
+  const skillId = change.operation === "delete" ? change.oldDoc.skillId : change.newDoc.skillId;
+  await syncSkillSearchDigestForSkill(ctx, await ctx.db.get(skillId));
+});
+
 triggers.register("packages", async (ctx, change) => {
+  assertRankingMetricWritesAllowed();
   await adjustPublisherStatsForPackageChange(
     ctx,
     change.operation === "insert" ? null : change.oldDoc,
@@ -413,12 +425,44 @@ triggers.register("packages", async (ctx, change) => {
   await syncPackageSearchDigest(ctx, change.newDoc);
 });
 
+triggers.register("packageBadges", async (ctx, change) => {
+  const ids = new Set(
+    [change.oldDoc, change.newDoc]
+      .filter((row) => row?.kind === "highlighted")
+      .map((row) => row!.packageId),
+  );
+  for (const id of ids) {
+    const pkg = await ctx.db.get(id);
+    if (pkg?.family === "claw") await syncPackageSearchDigest(ctx, pkg);
+  }
+});
+
 triggers.register("packageReleases", async (ctx, change) => {
   if (change.operation === "insert") return;
+  if (change.operation === "delete") {
+    const snapshot = await ctx.db
+      .query("templateDisplaySnapshots")
+      .withIndex("by_release", (q) => q.eq("releaseId", change.id))
+      .unique();
+    if (snapshot) await ctx.db.delete(snapshot._id);
+  }
   if (
     change.operation === "update" &&
     change.oldDoc.softDeletedAt === change.newDoc.softDeletedAt
   ) {
+    const before =
+      isPublishedPackageRelease(change.oldDoc) &&
+      !isPackageBlockedFromPublic(resolvePackageReleaseScanStatus(change.oldDoc));
+    const after =
+      isPublishedPackageRelease(change.newDoc) &&
+      !isPackageBlockedFromPublic(resolvePackageReleaseScanStatus(change.newDoc));
+    if (before !== after || change.oldDoc.packageId !== change.newDoc.packageId) {
+      for (const id of new Set([change.oldDoc.packageId, change.newDoc.packageId])) {
+        const pkg = await ctx.db.get(id);
+        if (pkg?.family === "claw" && pkg.latestReleaseId === change.id)
+          await syncPackageSearchDigest(ctx, pkg);
+      }
+    }
     return;
   }
   const packageId =
@@ -432,32 +476,31 @@ triggers.register("packageReleases", async (ctx, change) => {
 });
 
 triggers.register("users", async (ctx, change) => {
-  if (
-    change.operation === "update" &&
-    change.oldDoc.handle === change.newDoc.handle &&
-    change.oldDoc.deletedAt === change.newDoc.deletedAt &&
-    change.oldDoc.deactivatedAt === change.newDoc.deactivatedAt
-  ) {
-    return;
-  }
+  assertRankingMetricWritesAllowed();
+  if (!shouldScheduleOwnerUserPackageDigestSyncForUserChange(change)) return;
   const ownerUserId = change.operation === "delete" ? change.id : change.newDoc._id;
-  await syncPackageSearchDigestsForOwnerUserId(ctx, ownerUserId);
+  await scheduleOwnerUserPackageDigestSync(ctx, ownerUserId);
 });
 
 triggers.register("publishers", async (ctx, change) => {
-  if (
-    change.operation === "update" &&
-    change.oldDoc.handle === change.newDoc.handle &&
-    change.oldDoc.kind === change.newDoc.kind &&
-    change.oldDoc.displayName === change.newDoc.displayName &&
-    change.oldDoc.image === change.newDoc.image &&
-    change.oldDoc.deletedAt === change.newDoc.deletedAt &&
-    change.oldDoc.deactivatedAt === change.newDoc.deactivatedAt
-  ) {
-    return;
-  }
+  assertRankingMetricWritesAllowed();
+  if (!shouldScheduleOwnerPublisherDigestSyncForPublisherChange(change)) return;
   const ownerPublisherId = change.operation === "delete" ? change.id : change.newDoc._id;
   await scheduleOwnerPublisherDigestSync(ctx, ownerPublisherId);
+});
+
+// Every terminal publish-attempt transition, whichever mutation makes it, is
+// counted in the same transaction. See specs/publication-outcome-alerts.md.
+triggers.register("publishAttempts", async (ctx, change) => {
+  await recordPublishAttemptTerminalOutcome(ctx, change);
+});
+
+triggers.register("skillDailyStats", async () => {
+  assertRankingMetricWritesAllowed();
+});
+
+triggers.register("packageDailyStats", async () => {
+  assertRankingMetricWritesAllowed();
 });
 
 export const mutation = customMutation(rawMutation, customCtx(triggers.wrapDB));

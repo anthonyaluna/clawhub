@@ -1,76 +1,116 @@
 /* @vitest-environment jsdom */
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-const siteModeMock = vi.fn(() => "skills");
+const initialListingFixture = {
+  kind: "skills",
+  tab: "trending",
+  categorySlugs: [],
+  fetchLimit: 20,
+  items: [
+    {
+      trending: {
+        id: "clawhub:initial-skill",
+        source: "clawhub",
+        slug: "initial-skill",
+        displayName: "Initial Skill",
+        summary: "Initial summary",
+        canonicalUrl: "/owner/initial-skill",
+        publisher: null,
+        official: false,
+        featured: false,
+        metrics: {
+          lifetimeInstalls: 1,
+          lifetimeInstallsPeriod: "lifetime",
+          trending24hBookmarks: null,
+          trending24hInstalls: 2,
+          updatedAt: 3,
+        },
+      },
+    },
+  ],
+  hasMore: false,
+};
+
+const initialFeatureFlagsFixture = {
+  values: null,
+};
+
+const homeListingSectionMock = vi.fn();
 const navigateMock = vi.fn();
-const { convexQueryMock, fetchFeaturedPluginsMock } = vi.hoisted(() => ({
-  convexQueryMock: vi.fn(),
-  fetchFeaturedPluginsMock: vi.fn(),
-}));
+let routeSearch: Record<string, unknown> = {};
+const fetchInitialHomeListingMock = vi.fn((_view?: unknown) =>
+  Promise.resolve(initialListingFixture),
+);
+const loadInitialFeatureFlagsMock = vi.fn(() => Promise.resolve(initialFeatureFlagsFixture));
+let featureFlagEnabled = false;
 
 vi.mock("@tanstack/react-router", () => ({
-  createFileRoute: () => (config: { component?: unknown }) => ({
-    __config: config,
-  }),
+  createFileRoute: () => (config: { component?: unknown }) => {
+    const route = {
+      __config: config,
+      useLoaderData: () => ({
+        initialFeatureFlags: initialFeatureFlagsFixture,
+        initialListing: initialListingFixture,
+      }),
+      useSearch: () => routeSearch,
+    };
+    return route;
+  },
+  useNavigate: () => navigateMock,
   Link: ({ children, className, to }: { children: ReactNode; className?: string; to?: string }) => (
     <a className={className} href={to ?? "/"}>
       {children}
     </a>
   ),
-  useNavigate: () => navigateMock,
 }));
 
-vi.mock("convex/react", () => ({
-  useAction: () => vi.fn(),
-  useQuery: () => undefined,
+vi.mock("../lib/featureFlags", () => ({
+  FeatureFlagProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
+  useFeatureFlag: () => featureFlagEnabled,
 }));
 
-vi.mock("../../convex/_generated/api", () => ({
-  api: {
-    skills: {
-      listHighlightedPublic: "skills:listHighlightedPublic",
-      listPublicPageV4: "skills:listPublicPageV4",
-    },
+vi.mock("../lib/featureFlags.functions", () => ({
+  loadInitialFeatureFlags: () => loadInitialFeatureFlagsMock(),
+}));
+
+vi.mock("../components/HomeListingSection", () => ({
+  HomeListingSection: (props: unknown) => {
+    homeListingSectionMock(props);
+    return <section data-testid="home-listing-stub" />;
   },
 }));
 
-vi.mock("../convex/client", () => ({
-  convexHttp: {
-    query: convexQueryMock,
-  },
+vi.mock("../lib/homeListingData", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/homeListingData")>()),
+  fetchInitialHomeListing: (view: unknown) => fetchInitialHomeListingMock(view),
 }));
 
-vi.mock("../lib/featuredCatalog", () => ({
-  fetchFeaturedPlugins: fetchFeaturedPluginsMock,
+vi.mock("../components/HomePopularPublishersSection", () => ({
+  HomePopularPublishersSection: () => <section data-testid="home-publishers-stub" />,
 }));
 
-vi.mock("../lib/site", () => ({
-  getSiteMode: () => siteModeMock(),
+vi.mock("../components/HomeAppsSection", () => ({
+  HomeAppsSection: () => <section data-testid="home-apps-stub" />,
 }));
 
-vi.mock("../components/SoulCard", () => ({
-  SoulCard: () => <div />,
-}));
-
-vi.mock("../components/SoulStats", () => ({
-  SoulStatsTripletLine: () => <div />,
+vi.mock("../components/HomeBringSkillsSection", () => ({
+  HomeBringSkillsSection: () => <section data-testid="home-bring-skills-stub" />,
 }));
 
 describe("home route", () => {
-  beforeEach(() => {
-    siteModeMock.mockReturnValue("skills");
-    convexQueryMock.mockResolvedValue([]);
-    fetchFeaturedPluginsMock.mockResolvedValue([]);
-    navigateMock.mockReset();
-  });
-
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    homeListingSectionMock.mockClear();
+    navigateMock.mockClear();
+    routeSearch = {};
+    fetchInitialHomeListingMock.mockClear();
+    loadInitialFeatureFlagsMock.mockClear();
+    featureFlagEnabled = false;
   });
 
   async function renderHome() {
@@ -81,265 +121,163 @@ describe("home route", () => {
     render(<Component />);
   }
 
-  function clickHeroLabelTriple() {
-    const label = screen.getByText("BUILT BY THE COMMUNITY.");
-    act(() => {
-      fireEvent.click(label);
-      fireEvent.click(label);
-      fireEvent.click(label);
-    });
-    return label;
+  async function getRouteLoader() {
+    const { Route } = await import("../routes/index");
+    const loader = (
+      Route as unknown as {
+        __config: { loader: (ctx: { location: { search: Record<string, unknown> } }) => unknown };
+      }
+    ).__config.loader;
+    return (search: Record<string, unknown> = {}) => loader({ location: { search } });
   }
 
-  it("renders the restored community hero copy", async () => {
-    await renderHome();
-
-    expect(screen.getByText("BUILT BY THE COMMUNITY.")).toBeTruthy();
-    expect(screen.getByText("Tools built by thousands, ready in one search.")).toBeTruthy();
-  });
-
-  it("marks the three home category options for one-or-three-column breakpoints", async () => {
-    await renderHome();
-
-    const grid = document.querySelector(".home-v2-categories-grid");
-
-    expect(grid?.getAttribute("data-count")).toBe("3");
-    expect(grid?.getAttribute("data-layout")).toBe("1-3");
-    expect(screen.getByText("Skills")).toBeTruthy();
-    expect(screen.getByText("Plugins")).toBeTruthy();
-    expect(screen.getByText("Publishers")).toBeTruthy();
-  });
-
-  it("keeps the featured skill carousel as a duplicated scrolling track", async () => {
-    convexQueryMock.mockResolvedValue([
-      {
-        skill: {
-          _id: "skill-one",
-          ownerUserId: "user-one",
-          slug: "one",
-          displayName: "One",
-          summary: "First highlighted skill.",
-          stats: { stars: 3, downloads: 12 },
-        },
-        ownerHandle: "openclaw",
-      },
-      {
-        skill: {
-          _id: "skill-two",
-          ownerUserId: "user-two",
-          slug: "two",
-          displayName: "Two",
-          summary: "Second highlighted skill.",
-          stats: { stars: 5, downloads: 24 },
-        },
-        ownerHandle: "ritual",
-      },
-    ]);
-
-    await renderHome();
-
-    expect(await screen.findByText("Featured skills")).toBeTruthy();
-    expect(document.querySelector(".home-v2-carousel-track")).toBeTruthy();
-    expect(document.querySelectorAll(".home-v2-carousel-track .home-v2-c-card")).toHaveLength(4);
-    expect(
-      document.querySelector(".home-v2-carousel-track .home-v2-c-card")?.getAttribute("href"),
-    ).toBe("/openclaw/one");
-  });
-
-  it("wires carousel previous and next controls to scroll the featured track", async () => {
-    const scrollByMock = vi.fn();
-    Object.defineProperty(HTMLElement.prototype, "scrollBy", {
-      configurable: true,
-      value: scrollByMock,
-    });
-    Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
-      configurable: true,
-      get: () => 320,
-    });
-    convexQueryMock.mockResolvedValue([
-      {
-        skill: {
-          _id: "skill-one",
-          ownerUserId: "user-one",
-          slug: "one",
-          displayName: "One",
-          summary: "First highlighted skill.",
-          stats: { stars: 3, downloads: 12 },
-        },
-        ownerHandle: "openclaw",
-      },
-    ]);
-
-    await renderHome();
-    fireEvent.click(await screen.findByLabelText("Next"));
-    fireEvent.click(screen.getByLabelText("Previous"));
-
-    expect(scrollByMock).toHaveBeenNthCalledWith(1, { left: 336, behavior: "smooth" });
-    expect(scrollByMock).toHaveBeenNthCalledWith(2, { left: -336, behavior: "smooth" });
-  });
-
-  it("falls back to recommended public skill cards when no highlighted carousel cards exist", async () => {
-    convexQueryMock.mockImplementation((queryName: string) => {
-      if (queryName === "skills:listHighlightedPublic") return Promise.resolve([]);
-      if (queryName === "skills:listPublicPageV4") {
-        return Promise.resolve({
-          page: [
-            {
-              skill: {
-                _id: "skill-popular",
-                ownerUserId: "user-popular",
-                slug: "popular",
-                displayName: "Popular",
-                summary: "Popular fallback skill.",
-                stats: { stars: 8, downloads: 48 },
-              },
-              ownerHandle: "clawhub",
-            },
-          ],
-        });
+  async function getValidateSearch() {
+    const { Route } = await import("../routes/index");
+    return (
+      Route as unknown as {
+        __config: { validateSearch: (search: Record<string, unknown>) => unknown };
       }
-      return Promise.resolve([]);
-    });
+    ).__config.validateSearch;
+  }
 
+  async function getRouteHeadLinks() {
+    const { Route } = await import("../routes/index");
+    const head = (
+      Route as unknown as {
+        __config: { head?: () => { links?: Array<{ rel?: string; as?: string; href?: string }> } };
+      }
+    ).__config.head?.();
+    return head?.links ?? [];
+  }
+
+  it("renders the static hero copy without the community eyebrow", async () => {
     await renderHome();
 
-    expect(await screen.findByText("Featured skills")).toBeTruthy();
-    expect(
-      Array.from(document.querySelectorAll(".home-v2-carousel-track .home-v2-c-name")).map(
-        (node) => node.textContent,
-      ),
-    ).toEqual(["Popular", "Popular"]);
-    expect(document.querySelector(".home-v2-carousel-section")?.getAttribute("data-source")).toBe(
-      "popular",
+    expect(screen.queryByText("BUILT BY THE COMMUNITY")).toBeNull();
+    expect(screen.getByRole("heading", { level: 1, name: "Tools for your agents" })).toBeTruthy();
+    expect(screen.getByText("Discover skills and plugins from top creators").textContent).toBe(
+      "Discover skills and plugins from top creators",
     );
-    expect(document.querySelectorAll(".home-v2-carousel-track .home-v2-c-card")).toHaveLength(2);
-    const listArgs = getListPublicPageArgs();
-    expect(listArgs).toEqual(
-      expect.objectContaining({
-        numItems: 6,
-        dir: "desc",
-      }),
+    expect(screen.queryByRole("link", { name: "200k+ publishers" })).toBeNull();
+  });
+
+  it("shows an unmistakable test message when the proof flag is enabled", async () => {
+    featureFlagEnabled = true;
+
+    await renderHome();
+
+    expect(screen.getByText("Feature flag test is enabled.")).toBeTruthy();
+    expect(screen.queryByText("Discover skills and plugins from top creators")).toBeNull();
+  });
+
+  it("renders the catalog and new homepage sections without the old hero search", async () => {
+    await renderHome();
+
+    expect(screen.getByTestId("home-listing-stub").tagName).toBe("SECTION");
+    expect(screen.getByTestId("home-publishers-stub").tagName).toBe("SECTION");
+    expect(screen.getByTestId("home-apps-stub").tagName).toBe("SECTION");
+    expect(screen.getByTestId("home-bring-skills-stub").tagName).toBe("SECTION");
+    expect(screen.queryByPlaceholderText("What are you looking for?")).toBeNull();
+    expect(screen.queryByText("Featured skills")).toBeNull();
+    expect(screen.queryByText("Trending Now")).toBeNull();
+  });
+
+  it("passes the loader listing and URL view into the home listing section", async () => {
+    routeSearch = { kind: "skills", tab: "trending" };
+    await renderHome();
+
+    expect(homeListingSectionMock).toHaveBeenCalledWith({
+      initialListing: initialListingFixture,
+      requestedView: { kind: "skills", tab: "trending" },
+      onViewChange: expect.any(Function),
+    });
+  });
+
+  it("keeps default views out of the URL and drops unknown values", async () => {
+    const validateSearch = await getValidateSearch();
+
+    expect(validateSearch({ kind: "skills", tab: "new" })).toEqual({ kind: "skills", tab: "new" });
+    expect(validateSearch({ kind: "plugins", tab: "featured" })).toEqual({
+      kind: undefined,
+      tab: undefined,
+    });
+    expect(validateSearch({ kind: "agents", tab: ["trending"] })).toEqual({
+      kind: undefined,
+      tab: undefined,
+    });
+  });
+
+  it("replaces the URL view without scrolling when the listing view changes", async () => {
+    routeSearch = { kind: "skills", tab: "trending" };
+    await renderHome();
+    const { onViewChange } = homeListingSectionMock.mock.calls[0]![0] as {
+      onViewChange: (view: { kind: string; tab: string }) => void;
+    };
+
+    onViewChange({ kind: "plugins", tab: "new" });
+
+    expect(navigateMock).toHaveBeenCalledWith({
+      search: expect.any(Function),
+      replace: true,
+      resetScroll: false,
+    });
+    const { search } = navigateMock.mock.calls[0]![0] as {
+      search: (prev: Record<string, unknown>) => Record<string, unknown>;
+    };
+    expect(search({ kind: "skills", tab: "trending" })).toEqual({ kind: undefined, tab: "new" });
+  });
+
+  it("loads the URL-requested listing view for direct links", async () => {
+    const loader = await getRouteLoader();
+
+    await loader({ kind: "skills", tab: "official" });
+
+    expect(fetchInitialHomeListingMock).toHaveBeenCalledWith({ kind: "skills", tab: "official" });
+  });
+
+  it("loads the default home listing and feature flags in the route loader", async () => {
+    const loader = await getRouteLoader();
+
+    await expect(loader()).resolves.toEqual({
+      initialFeatureFlags: initialFeatureFlagsFixture,
+      initialListing: initialListingFixture,
+    });
+    expect(fetchInitialHomeListingMock).toHaveBeenCalledTimes(1);
+    expect(fetchInitialHomeListingMock).toHaveBeenCalledWith({ kind: "plugins", tab: "featured" });
+    expect(loadInitialFeatureFlagsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not prioritize offscreen app icons in the route head", async () => {
+    const links = await getRouteHeadLinks();
+
+    expect(links.some((link) => link.rel === "preload" && link.as === "image")).toBe(false);
+    expect(links.some((link) => link.rel === "preconnect" && link.href?.includes("jsdelivr"))).toBe(
+      false,
     );
-    expect(listArgs).not.toHaveProperty("sort");
   });
 
-  it("restores the Trending Now skill grid from the recommended public feed", async () => {
-    const trendingEntries = Array.from({ length: 6 }, (_, index) => ({
-      skill: {
-        _id: `skill-trending-${index}`,
-        ownerUserId: `user-trending-${index}`,
-        slug: `trending-${index}`,
-        displayName: `Trending Skill ${index + 1}`,
-        summary: `Trending skill ${index + 1} summary.`,
-        stats: { stars: 100 + index, downloads: 12_000 + index * 1000 },
-      },
-      ownerHandle: `creator${index + 1}`,
-    }));
+  it("falls back to client loading when the default listing loader fails", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchInitialHomeListingMock.mockRejectedValueOnce(new Error("offline"));
+    const loader = await getRouteLoader();
 
-    convexQueryMock.mockImplementation((queryName: string) => {
-      if (queryName === "skills:listHighlightedPublic") {
-        return Promise.resolve([
-          {
-            skill: {
-              _id: "skill-highlighted",
-              ownerUserId: "user-highlighted",
-              slug: "highlighted",
-              displayName: "Highlighted",
-              summary: "Highlighted skill.",
-              stats: { stars: 1, downloads: 2 },
-            },
-            ownerHandle: "featured",
-          },
-        ]);
-      }
-      if (queryName === "skills:listPublicPageV4") {
-        return Promise.resolve({ page: trendingEntries });
-      }
-      return Promise.resolve([]);
+    await expect(loader()).resolves.toEqual({
+      initialFeatureFlags: initialFeatureFlagsFixture,
+      initialListing: null,
     });
-
-    await renderHome();
-
-    expect(await screen.findByText("Trending Now")).toBeTruthy();
-    expect(document.querySelectorAll(".home-v2-trending-grid .home-v2-trend-card")).toHaveLength(6);
-    expect(document.querySelector(".home-v2-trend-title")?.textContent).toBe("Trending Skill 1");
-    expect(document.querySelector(".home-v2-trend-creator")?.textContent).toBe("by creator1");
-    expect(document.querySelector(".home-v2-trend-install")?.textContent).toContain("Install");
+    expect(errorSpy).toHaveBeenCalledWith(
+      "Failed to load initial home listing:",
+      expect.any(Error),
+    );
   });
 
-  it("starts the slot machine when the community label is triple-clicked", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-04-29T00:00:00Z"));
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-
+  it("does not render the homepage social proof stats strip", async () => {
     await renderHome();
-    const label = clickHeroLabelTriple();
 
-    expect(label.className).toContain("home-v2-hero-label-active");
-    expect(document.querySelector(".home-v2-headline-slots")).toBeTruthy();
-    expect(document.querySelector(".home-v2-confetti")).toBeTruthy();
-  });
-
-  it("rerolls accidental triples on non-jackpot spins", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-04-29T00:00:00Z"));
-    vi.spyOn(Math, "random")
-      .mockReturnValueOnce(0.5)
-      .mockReturnValueOnce(0)
-      .mockReturnValueOnce(0)
-      .mockReturnValueOnce(0)
-      .mockReturnValueOnce(0.1)
-      .mockReturnValueOnce(0.2)
-      .mockReturnValueOnce(0.3);
-
-    await renderHome();
-    clickHeroLabelTriple();
-
-    act(() => {
-      vi.advanceTimersByTime(2400);
-    });
-
-    expect(
-      Array.from(document.querySelectorAll(".home-v2-slot-word")).map((el) => el.textContent),
-    ).toEqual(["Install", "Unleash", "Ship"]);
-    expect(document.querySelector(".home-v2-headline-jackpot")).toBeNull();
-  });
-
-  it("applies the Hack jackpot effect on the 1-in-100 path", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-04-29T00:00:00Z"));
-    vi.spyOn(Math, "random")
-      .mockReturnValueOnce(0.01)
-      .mockReturnValueOnce(0.1)
-      .mockReturnValue(0.5);
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-
-    await renderHome();
-    clickHeroLabelTriple();
-
-    act(() => {
-      vi.advanceTimersByTime(2400);
-    });
-
-    expect(
-      Array.from(document.querySelectorAll(".home-v2-slot-word")).map((el) => el.textContent),
-    ).toEqual(["Hack", "Hack", "Hack"]);
-    expect(document.querySelector(".home-v2-headline-hack")).toBeTruthy();
-    expect(document.querySelector(".home-v2-hack-lobster")).toBeTruthy();
+    expect(document.querySelector(".home-v2-proof-bar")).toBeNull();
+    expect(screen.queryByText("52.7k")).toBeNull();
+    expect(screen.queryByText("180k")).toBeNull();
+    expect(screen.queryByText("12M")).toBeNull();
+    expect(screen.queryByText("avg rating")).toBeNull();
   });
 });
-
-function getListPublicPageArgs(): Record<string, unknown> {
-  const call = convexQueryMock.mock.calls.find((candidate: unknown[]) => {
-    return candidate[0] === "skills:listPublicPageV4";
-  });
-  const args = call?.[1];
-  if (!isRecord(args)) {
-    throw new Error("Expected listPublicPageV4 args to be an object");
-  }
-  return args;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}

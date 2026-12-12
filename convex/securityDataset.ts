@@ -1,15 +1,15 @@
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import type { ActionCtx, QueryCtx } from "./_generated/server";
 import { internalAction, internalQuery } from "./functions";
+import { getPackageReleaseArtifactSha256 } from "./lib/packageArtifacts";
 import { getOwnerPublisher } from "./lib/publishers";
+import { collectArtifactExportBatch, MAX_EXPORT_BATCH_PAGES } from "./lib/securityDatasetBatch";
+import { readRedactedBundleFiles, readRedactedSkillMdContent } from "./lib/securityDatasetContent";
+import { totalBundleBytes } from "./lib/securityDatasetRedaction";
 
 const MAX_EXPORT_PAGE_SIZE = 50;
-const MAX_EXPORT_BATCH_PAGES = 20;
-const MAX_REDACTED_BUNDLE_FILE_BYTES = 192 * 1024;
-const MAX_REDACTED_BUNDLE_BYTES_PER_ARTIFACT = 256 * 1024;
 const MAX_REDACTED_BUNDLE_BYTES_PER_RESPONSE = 256 * 1024;
 const REDACTION_POLICY_VERSION = "public-signals-v2-bundle-files";
 const SOURCE_TABLES = ["skillVersions", "packageReleases"] as const;
@@ -24,26 +24,14 @@ type StoredVtAnalysis = Doc<"skillVersions">["vtAnalysis"];
 type StoredSkillSpectorAnalysis = Doc<"skillVersions">["skillSpectorAnalysis"];
 type StoredLlmAnalysis = Doc<"skillVersions">["llmAnalysis"];
 type ArtifactExportRow =
-  | Awaited<ReturnType<typeof skillVersionPageToExportRows>>[number]
+  | Awaited<ReturnType<typeof skillVersionPageToLatestExportRows>>[number]
   | Awaited<ReturnType<typeof packageReleasePageToExportRows>>[number];
-type ArtifactExportPage = {
+export type ArtifactExportPage = {
   page: ArtifactExportRow[];
   isDone: boolean;
   continueCursor: string;
   exportMode: "public";
 };
-
-const SECRET_PATTERNS: RegExp[] = [
-  /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi,
-  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
-  /\bsk-[A-Za-z0-9_-]{20,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\b(?:api[_-]?key|token|secret|password|passwd|pwd|authorization code|auth code)\s*[:=]\s*["']?[^"',\s;)`]{6,}/gi,
-  /\b(?:authorization|x-api-key)\s*[:=]\s*["']?(?:bearer|basic)?\s+[A-Za-z0-9._~+/=-]{12,}/gi,
-  /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?-----END [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----/g,
-  /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s)'"`]+/gi,
-  /(["'`])(?=[A-Za-z0-9+/=_-]{32,}\1)(?=.*[A-Z])(?=.*[a-z])(?=.*\d)[A-Za-z0-9+/=_-]+\1/g,
-];
 
 export const listArtifactExportPageInternal = internalQuery({
   args: {
@@ -73,7 +61,7 @@ export const listArtifactExportPageInternal = internalQuery({
         .order("asc")
         .paginate(paginationOpts);
       return {
-        page: await skillVersionPageToExportRows(ctx, page.page),
+        page: await skillVersionPageToLatestExportRows(ctx, page.page),
         isDone: page.isDone,
         continueCursor: page.continueCursor,
         exportMode: args.mode ?? "public",
@@ -121,34 +109,10 @@ export const listArtifactExportBatchInternal = internalAction({
     pageCount: v.number(),
   },
   handler: async (ctx, args) => {
-    const pageCount = Math.min(Math.max(1, Math.floor(args.pageCount)), MAX_EXPORT_BATCH_PAGES);
-    let cursor = args.paginationOpts.cursor;
-    const page: ArtifactExportPage["page"] = [];
-    let isDone = false;
-    for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
-      const result: ArtifactExportPage = await ctx.runQuery(
-        internal.securityDataset.listArtifactExportPageInternal,
-        {
-          sourceKind: args.sourceKind,
-          mode: args.mode,
-          createdAtGte: args.createdAtGte,
-          createdAtLt: args.createdAtLt,
-          paginationOpts: {
-            cursor,
-            numItems: args.paginationOpts.numItems,
-          },
-        },
-      );
-      page.push(...result.page);
-      cursor = result.continueCursor;
-      isDone = result.isDone;
-      if (isDone) break;
-    }
+    const batch = await collectArtifactExportBatch(ctx, args);
     return {
-      page: await enrichAndSanitizeArtifactRows(ctx, page),
-      isDone,
-      continueCursor: cursor,
-      exportMode: args.mode ?? "public",
+      ...batch,
+      page: await enrichAndSanitizeArtifactRows(ctx, batch.page),
     };
   },
 });
@@ -211,11 +175,14 @@ async function getActiveCreatedBounds(ctx: QueryCtx, sourceKind: "skill" | "pack
   };
 }
 
-async function skillVersionPageToExportRows(ctx: QueryCtx, versions: Array<Doc<"skillVersions">>) {
+export async function skillVersionPageToLatestExportRows(
+  ctx: Pick<QueryCtx, "db">,
+  versions: Array<Doc<"skillVersions">>,
+) {
   const rows = [];
   for (const version of versions) {
     const skill = await ctx.db.get(version.skillId);
-    if (!skill || skill.softDeletedAt) continue;
+    if (!skill || skill.softDeletedAt || skill.latestVersionId !== version._id) continue;
     const publicOwnerHandle = await getPublicOwnerHandle(ctx, skill);
     rows.push({
       sourceKind: "skill" as const,
@@ -229,10 +196,8 @@ async function skillVersionPageToExportRows(ctx: QueryCtx, versions: Array<Doc<"
       createdAt: version.createdAt,
       softDeletedAt: version.softDeletedAt ?? null,
       files: sanitizeFiles(version.files),
-      capabilityTags: version.capabilityTags ?? skill.capabilityTags ?? [],
       packageFamily: null,
       packageChannel: null,
-      packageExecutesCode: null,
       sourceRepoHost: null,
       vtAnalysis: normalizeVtAnalysis(version.vtAnalysis),
       skillSpectorAnalysis: normalizeSkillSpectorAnalysis(version.skillSpectorAnalysis),
@@ -270,14 +235,12 @@ async function packageReleasePageToExportRows(
       publicOwnerHandle,
       publicSlug: pkg.name,
       version: release.version,
-      artifactSha256: release.sha256hash ?? release.integritySha256,
+      artifactSha256: getPackageReleaseArtifactSha256(release),
       createdAt: release.createdAt,
       softDeletedAt: release.softDeletedAt ?? null,
       files: sanitizeFiles(release.files),
-      capabilityTags: pkg.capabilityTags ?? [],
       packageFamily: pkg.family,
       packageChannel: pkg.channel,
-      packageExecutesCode: pkg.executesCode ?? null,
       sourceRepoHost: sourceRepoHost(pkg.sourceRepo),
       vtAnalysis: normalizeVtAnalysis(release.vtAnalysis),
       skillSpectorAnalysis: normalizeSkillSpectorAnalysis(release.skillSpectorAnalysis),
@@ -318,99 +281,6 @@ async function enrichAndSanitizeArtifactRows(ctx: ActionCtx, rows: ArtifactExpor
     });
   }
   return enrichedRows;
-}
-
-async function readRedactedBundleFiles(
-  ctx: Pick<ActionCtx, "storage">,
-  files: Array<{ path: string; size?: number; storageId?: unknown }>,
-  remainingResponseBytes: number,
-) {
-  const bundleFiles: Array<{ path: string; content: string }> = [];
-  let remainingArtifactBytes = Math.min(
-    remainingResponseBytes,
-    MAX_REDACTED_BUNDLE_BYTES_PER_ARTIFACT,
-  );
-  for (const file of files) {
-    if (isExcludedSkillBundlePath(file.path) || typeof file.storageId !== "string") continue;
-    if (typeof file.size === "number" && file.size > MAX_REDACTED_BUNDLE_FILE_BYTES) continue;
-    if (remainingArtifactBytes <= 0) break;
-    const blob = await ctx.storage.get(file.storageId as never);
-    if (!blob) continue;
-    const content = redactBundleContent(await blob.text());
-    const contentBytes = utf8Bytes(content);
-    if (contentBytes > MAX_REDACTED_BUNDLE_FILE_BYTES || contentBytes > remainingArtifactBytes) {
-      continue;
-    }
-    bundleFiles.push({ path: file.path, content });
-    remainingArtifactBytes -= contentBytes;
-  }
-  return bundleFiles;
-}
-
-function isExcludedSkillBundlePath(path: string) {
-  return (
-    isPrimarySkillReadmePath(path) || normalizeBundlePathForComparison(path) === "skill-card.md"
-  );
-}
-
-function isPrimarySkillReadmePath(path: string) {
-  const normalized = normalizeBundlePathForComparison(path);
-  return normalized === "skill.md" || normalized === "skills.md";
-}
-
-function normalizeBundlePathForComparison(path: string) {
-  return path
-    .trim()
-    .replace(/^\/+/, "")
-    .split("/")
-    .filter((segment) => segment && segment !== ".")
-    .join("/")
-    .toLowerCase();
-}
-
-function totalBundleBytes(files: Array<{ content: string }>) {
-  return files.reduce((sum, file) => sum + utf8Bytes(file.content), 0);
-}
-
-function utf8Bytes(value: string) {
-  return new TextEncoder().encode(value).byteLength;
-}
-
-async function readRedactedSkillMdContent(
-  ctx: Pick<ActionCtx, "storage">,
-  files: Array<{ path: string; storageId?: unknown }>,
-) {
-  const skillFile = files.find((file) => {
-    return isPrimarySkillReadmePath(file.path);
-  });
-  if (!skillFile || typeof skillFile.storageId !== "string") return null;
-  const blob = await ctx.storage.get(skillFile.storageId as never);
-  if (!blob) return null;
-  return redactSkillContent(await blob.text());
-}
-
-function redactSkillContent(value: string) {
-  let redacted = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    redacted += code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : value.charAt(index);
-  }
-  for (const pattern of SECRET_PATTERNS) {
-    redacted = redacted.replace(pattern, "[REDACTED_SECRET]");
-  }
-  return redacted.trim();
-}
-
-function redactBundleContent(value: string) {
-  let redacted = "";
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    redacted += code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : value.charAt(index);
-  }
-  for (const pattern of SECRET_PATTERNS) {
-    redacted = redacted.replace(pattern, "[REDACTED_SECRET]");
-  }
-  return redacted;
 }
 
 function normalizeVtAnalysis(analysis: StoredVtAnalysis) {
@@ -465,7 +335,7 @@ function normalizeLlmAnalysis(analysis: StoredLlmAnalysis) {
 }
 
 async function getPublicOwnerHandle(
-  ctx: QueryCtx,
+  ctx: Pick<QueryCtx, "db">,
   source: Pick<Doc<"skills"> | Doc<"packages">, "ownerPublisherId" | "ownerUserId">,
 ) {
   const owner = await getOwnerPublisher(ctx, {

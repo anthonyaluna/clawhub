@@ -1,23 +1,27 @@
+import type {
+  BundlePublishMetadata,
+  PackageCompatibility,
+  PackageVerificationSummary,
+  PublishSource as SourceInfo,
+} from "clawhub-schema";
+import { assertManagedMcpUrl } from "clawhub-schema/managedMcpUrls";
 import {
   listMissingOpenClawExternalCodePluginFieldPaths,
   normalizeOpenClawExternalPluginCompatibility,
-} from "clawhub-schema";
-import type {
-  BundlePublishMetadata,
-  PackageCapabilitySummary,
-  PackageCompatibility,
-  PackageVerificationSummary,
-} from "clawhub-schema";
+} from "clawhub-schema/openclawContract";
+import { bundlePluginRuntimeId } from "clawhub-schema/pluginInput";
 import { ConvexError } from "convex/values";
 import semver from "semver";
-import type { ActionCtx } from "../_generated/server";
+import { tryNormalizePackageName } from "./packageReadName";
+import { extractThemePreviews } from "./pluginThemes";
 import {
   formatReservedUnscopedPackageNameMessage,
   isReservedUnscopedPackageName,
 } from "./publicRouteReservations";
-import { getFrontmatterValue, parseFrontmatter, sanitizePath } from "./skills";
+import { getFrontmatterValue } from "./skills/frontmatterValue";
+import { parseFrontmatter, sanitizePath } from "./skills/skillMarkdown";
 
-const PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+export { PLUGIN_BUNDLE_MANIFESTS as REAL_BUNDLE_MANIFESTS } from "clawhub-schema/pluginInput";
 
 type PublishFile = {
   path: string;
@@ -27,17 +31,14 @@ type PublishFile = {
   contentType?: string;
 };
 
-type SourceInfo = {
-  kind: "github";
-  url: string;
-  repo: string;
-  ref: string;
-  commit: string;
-  path: string;
-  importedAt: number;
-};
-
 type JsonRecord = Record<string, unknown>;
+
+type PluginManifestSummaryFile = {
+  path: string;
+  size: number;
+  sha256: string;
+  text?: string;
+};
 
 function isRecord(value: unknown): value is JsonRecord {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -57,108 +58,359 @@ function normalizeStringList(input: unknown): string[] {
 }
 
 function normalizeNamedList(input: unknown): string[] {
-  if (!Array.isArray(input)) return normalizeStringList(input);
+  if (!Array.isArray(input)) return [];
   return input
-    .map((value) => {
-      if (typeof value === "string") return value.trim();
-      if (isRecord(value) && typeof value.name === "string") return value.name.trim();
-      return "";
-    })
-    .filter(Boolean);
-}
-
-function normalizeTagSegment(value: string) {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .map((value) =>
+      typeof value === "string"
+        ? value.trim()
+        : isRecord(value)
+          ? optionalString(value.name)
+          : undefined,
+    )
+    .filter(Boolean) as string[];
 }
 
 function uniq(items: Array<string | undefined | null>) {
   return [...new Set(items.map((item) => item?.trim()).filter(Boolean) as string[])];
 }
 
-function isRequiredEnvironmentFlag(value: unknown): boolean {
-  if (value === true) return true;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return normalized === "true" || normalized === "required";
-  }
-  if (!isRecord(value)) return false;
-  return value.required === true || value.enabled === true;
+function optionalString(value: unknown) {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function normalizeEnvironmentNames(input: unknown): string[] {
-  return normalizeNamedList(input).map(normalizeTagSegment).filter(Boolean).slice(0, 20);
+function pathDerivedName(path: string) {
+  const segment = path.split("/").filter(Boolean).at(-1) ?? path;
+  return segment.trim() || path;
 }
 
-function extractEnvironmentCapabilityTags(environment: JsonRecord | undefined) {
-  if (!environment) return [];
-
-  const nativeDeps = normalizeEnvironmentNames(environment.nativeDependencies);
-  const externalServices = normalizeEnvironmentNames(environment.externalServices);
-  const binaries = normalizeEnvironmentNames(environment.binaries);
-  const osPermissions = normalizeEnvironmentNames(environment.osPermissions);
-  const tags: Array<string | null> = ["environment:declared"];
-
-  if (
-    isRequiredEnvironmentFlag(environment.browser) ||
-    isRequiredEnvironmentFlag(environment.requiresBrowser)
-  ) {
-    tags.push("requires:browser");
-  }
-  if (
-    isRequiredEnvironmentFlag(environment.desktop) ||
-    isRequiredEnvironmentFlag(environment.requiresDesktop)
-  ) {
-    tags.push("requires:desktop");
-  }
-  if (
-    isRequiredEnvironmentFlag(environment.audio) ||
-    isRequiredEnvironmentFlag(environment.microphone)
-  ) {
-    tags.push("requires:audio");
-  }
-  if (isRequiredEnvironmentFlag(environment.nativeDependencies) || nativeDeps.length > 0) {
-    tags.push("requires:native-deps", ...nativeDeps.map((entry) => `native-dep:${entry}`));
-  }
-  if (isRequiredEnvironmentFlag(environment.externalServices) || externalServices.length > 0) {
-    tags.push(
-      "requires:external-service",
-      ...externalServices.map((entry) => `external-service:${entry}`),
-    );
-  }
-  if (isRequiredEnvironmentFlag(environment.binaries) || binaries.length > 0) {
-    tags.push("requires:binary", ...binaries.map((entry) => `binary:${entry}`));
-  }
-  if (isRequiredEnvironmentFlag(environment.osPermissions) || osPermissions.length > 0) {
-    tags.push("requires:os-permission", ...osPermissions.map((entry) => `os-permission:${entry}`));
-  }
-  if (
-    isRequiredEnvironmentFlag(environment.remoteHost) ||
-    isRequiredEnvironmentFlag(environment.remoteExecutionHost)
-  ) {
-    tags.push("remote-host");
-  }
-
-  return uniq(tags);
+function normalizeSkillRootPath(value: unknown) {
+  const raw =
+    typeof value === "string"
+      ? value
+      : isRecord(value)
+        ? (optionalString(value.path) ??
+          optionalString(value.root) ??
+          optionalString(value.rootPath))
+        : undefined;
+  if (!raw) return null;
+  const normalized = sanitizePath(raw)
+    ?.replace(/^(?:\.\/)+/, "")
+    .replace(/\/+$/, "");
+  return normalized === "" ? "." : (normalized ?? null);
 }
 
-function extractHostTargetCapabilityTags(hostTargets: string[]) {
-  const tags: string[] = [];
-  for (const target of hostTargets) {
-    const normalized = normalizeTagSegment(target);
-    if (!normalized) continue;
-    tags.push(`host:${normalized}`);
-    const [os, arch, libc] = normalized.split("-");
-    if (os === "darwin" || os === "linux" || os === "win32") {
-      tags.push(`host-os:${os}`);
-      if (arch) tags.push(`host-arch:${arch}`);
-      if (libc) tags.push(`host-libc:${libc}`);
+function normalizeSkillRootPaths(input: unknown) {
+  const values = Array.isArray(input) ? input : input ? [input] : [];
+  return uniq(values.map(normalizeSkillRootPath));
+}
+
+function findSkillMarkdownFile(files: PluginManifestSummaryFile[], rootPath: string) {
+  const expected = rootPath === "." ? "SKILL.md" : `${rootPath}/SKILL.md`;
+  const expectedLower = expected.toLowerCase();
+  return (
+    files.find((file) => file.path.replace(/^(?:\.\/)+/, "") === expected) ??
+    files.find((file) => file.path.replace(/^(?:\.\/)+/, "").toLowerCase() === expectedLower) ??
+    null
+  );
+}
+
+function skillRootPathFromMarkdownFile(filePath: string) {
+  return (
+    filePath
+      .replace(/^(?:\.\/)+/, "")
+      .split("/")
+      .slice(0, -1)
+      .join("/") || "."
+  );
+}
+
+function findSkillMarkdownFiles(files: PluginManifestSummaryFile[], rootPath: string) {
+  const exact = findSkillMarkdownFile(files, rootPath);
+  if (exact) return [{ rootPath, file: exact }];
+
+  const directoryPrefix = rootPath === "." ? "" : `${rootPath.toLowerCase()}/`;
+  const seen = new Set<string>();
+  return files
+    .filter((file) => {
+      const lowerPath = file.path.replace(/^(?:\.\/)+/, "").toLowerCase();
+      return lowerPath.startsWith(directoryPrefix) && lowerPath.endsWith("/skill.md");
+    })
+    .map((file) => ({
+      rootPath: skillRootPathFromMarkdownFile(file.path),
+      file,
+    }))
+    .filter((entry) => {
+      const key = entry.file.path.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+function extractCompatibilityFromManifest(
+  manifest: JsonRecord,
+  fallback?: PackageCompatibility,
+): PackageCompatibility | undefined {
+  const normalized = normalizeOpenClawExternalPluginCompatibility({ openclaw: manifest.openclaw });
+  const compatibility = {
+    pluginApiRange: normalized?.pluginApiRange ?? fallback?.pluginApiRange,
+    builtWithOpenClawVersion:
+      normalized?.builtWithOpenClawVersion ?? fallback?.builtWithOpenClawVersion,
+    pluginSdkVersion: normalized?.pluginSdkVersion ?? fallback?.pluginSdkVersion,
+    minGatewayVersion: normalized?.minGatewayVersion ?? fallback?.minGatewayVersion,
+  };
+  const entries = Object.entries(compatibility).filter(
+    (entry): entry is [keyof PackageCompatibility, string] =>
+      typeof entry[1] === "string" && entry[1].trim().length > 0,
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function extractManifestIdentity(manifest: JsonRecord) {
+  const identity = {
+    name: optionalString(manifest.name),
+    description: optionalString(manifest.description),
+    version: optionalString(manifest.version),
+    family: optionalString(manifest.family),
+  };
+  const entries = Object.entries(identity).filter(
+    (entry): entry is [keyof typeof identity, string] => Boolean(entry[1]),
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function isSensitiveConfigProperty(name: string, property: JsonRecord) {
+  if (property.sensitive === true || property.secret === true || property["x-sensitive"] === true) {
+    return true;
+  }
+  if (isRecord(property.uiHints) && property.uiHints.sensitive === true) {
+    return true;
+  }
+  const loweredName = name.toLowerCase();
+  if (/(secret|token|api[_-]?key|password|credential)/.test(loweredName)) return true;
+  const format = optionalString(property.format)?.toLowerCase();
+  return format === "password" || format === "secret";
+}
+
+const CONFIG_SCHEMA_META_KEYS = new Set([
+  "$schema",
+  "$defs",
+  "additionalProperties",
+  "definitions",
+  "description",
+  "dependentSchemas",
+  "patternProperties",
+  "properties",
+  "required",
+  "title",
+  "type",
+  "uiHints",
+]);
+
+function isLikelyDirectConfigFieldProperty(value: JsonRecord) {
+  return (
+    optionalString(value.type) !== undefined ||
+    optionalString(value.description) !== undefined ||
+    optionalString(value.format) !== undefined ||
+    value.required === true ||
+    value.required === false ||
+    value.sensitive === true ||
+    value.secret === true ||
+    value["x-sensitive"] === true ||
+    isRecord(value.uiHints)
+  );
+}
+
+function extractConfigFields(manifest: JsonRecord) {
+  const openclaw = isRecord(manifest.openclaw) ? manifest.openclaw : undefined;
+  const schema = isRecord(manifest.configSchema)
+    ? manifest.configSchema
+    : isRecord(openclaw?.configSchema)
+      ? openclaw.configSchema
+      : undefined;
+  if (!schema) return [];
+  const required = new Set(normalizeStringList(schema.required));
+  const shouldReadDirectMap =
+    !isRecord(schema.properties) &&
+    optionalString(schema.type) === undefined &&
+    optionalString(schema["$schema"]) === undefined;
+  const properties = isRecord(schema.properties)
+    ? schema.properties
+    : shouldReadDirectMap
+      ? Object.fromEntries(
+          Object.entries(schema).filter(
+            ([name, value]) =>
+              !CONFIG_SCHEMA_META_KEYS.has(name) &&
+              isRecord(value) &&
+              isLikelyDirectConfigFieldProperty(value),
+          ),
+        )
+      : {};
+  return Object.entries(properties)
+    .filter((entry): entry is [string, JsonRecord] => isRecord(entry[1]))
+    .map(([name, property]) => ({
+      name,
+      ...(optionalString(property.description)
+        ? { description: optionalString(property.description) }
+        : {}),
+      required: required.has(name) || property.required === true,
+      sensitive: isSensitiveConfigProperty(name, property),
+    }));
+}
+
+function extractMcpServerNames(manifest: JsonRecord) {
+  const raw = manifest.mcpServers ?? manifest.mcp;
+  if (Array.isArray(raw)) return uniq(normalizeNamedList(raw));
+  if (isRecord(raw))
+    return Object.keys(raw)
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .sort();
+  return [];
+}
+
+function extractMcpServerSummaries(manifest: JsonRecord) {
+  const raw = manifest.mcpServers ?? manifest.mcp;
+  return extractMcpServerNames(manifest).map((name) => {
+    const config = isRecord(raw) && isRecord(raw[name]) ? raw[name] : undefined;
+    if (!config || (typeof config.url !== "string" && typeof config.command !== "string"))
+      return { name };
+    const transport =
+      typeof config.command === "string"
+        ? ("stdio" as const)
+        : config.transport === "sse" || config.type === "sse"
+          ? ("sse" as const)
+          : config.transport === "streamable-http" ||
+              config.type === "http" ||
+              config.type === "streamable-http"
+            ? ("streamable-http" as const)
+            : undefined;
+    let url: string | undefined;
+    let endpointRedacted: boolean | undefined;
+    if (typeof config.url === "string") {
+      try {
+        assertManagedMcpUrl(config.url);
+        url = config.url;
+      } catch {
+        endpointRedacted = true;
+      }
     }
-  }
-  return uniq(tags);
+    const auth =
+      config.auth === "oauth" || isRecord(config.oauth)
+        ? ("oauth" as const)
+        : isRecord(config.headers) && Object.keys(config.headers).length
+          ? ("api-key" as const)
+          : ("none" as const);
+    const rawScope = isRecord(config.oauth)
+      ? (config.oauth.scope ?? config.oauth.scopes)
+      : undefined;
+    const scope =
+      auth === "oauth" && typeof rawScope === "string" ? rawScope.slice(0, 1000) : undefined;
+    return {
+      name,
+      ...(url ? { url } : {}),
+      ...(transport ? { transport } : {}),
+      auth,
+      ...(scope ? { scope } : {}),
+      ...(endpointRedacted ? { endpointRedacted } : {}),
+      ...(typeof config.description === "string"
+        ? { setup: config.description.slice(0, 2000) }
+        : {}),
+    };
+  });
+}
+
+function parseSkillMarkdownMetadata(text: string | undefined) {
+  if (!text) return {};
+  const frontmatter = parseFrontmatter(text);
+  return {
+    name: optionalString(getFrontmatterValue(frontmatter, "name")),
+    description: optionalString(getFrontmatterValue(frontmatter, "description")),
+  };
+}
+
+// Mirrors OpenClaw's validatePluginRecommendedPrompts (max 3, 128 code points each):
+// an invalid list is dropped whole, never truncated, and never blocks publication.
+function extractRecommendedPrompts(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 3) return undefined;
+  const prompts = value.map((entry) =>
+    typeof entry === "string" ? entry.replace(/\s+/gu, " ").trim() : "",
+  );
+  return prompts.every((prompt) => prompt && Array.from(prompt).length <= 128)
+    ? prompts
+    : undefined;
+}
+
+function declaredCapabilityNames(value: unknown): string[] {
+  return Array.isArray(value)
+    ? uniq(value.filter((entry): entry is string => typeof entry === "string")).sort()
+    : [];
+}
+
+export function derivePluginManifestSummary(params: {
+  pluginManifest: JsonRecord;
+  skillManifest?: JsonRecord;
+  files: PluginManifestSummaryFile[];
+  compatibility?: PackageCompatibility;
+  categories?: readonly string[];
+}) {
+  const compatibility = extractCompatibilityFromManifest(
+    params.pluginManifest,
+    params.compatibility,
+  );
+  const manifestIdentity = extractManifestIdentity(params.pluginManifest);
+  const contracts = Object.fromEntries(
+    Object.entries(isRecord(params.pluginManifest.contracts) ? params.pluginManifest.contracts : {})
+      // Convex record keys cannot be reserved, empty, non-ASCII, or longer than 1024 characters.
+      .filter(([key]) => /^(?![$_])[ -~]{1,1024}$/.test(key))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, value]) => [key, declaredCapabilityNames(value)] as const)
+      .filter(([, names]) => names.length > 0),
+  );
+  const recommendedPrompts = extractRecommendedPrompts(params.pluginManifest.recommendedPrompts);
+  const themes = extractThemePreviews(params.pluginManifest, params.files);
+  const providers = declaredCapabilityNames(params.pluginManifest.providers);
+  const channels = declaredCapabilityNames(params.pluginManifest.channels);
+  const skillManifest = params.skillManifest ?? params.pluginManifest;
+  const skillRoots = uniq([
+    ...normalizeSkillRootPaths(skillManifest.skills),
+    ...normalizeSkillRootPaths(skillManifest.bundledSkills),
+  ]);
+  const bundledSkills = skillRoots
+    .flatMap((rootPath) => findSkillMarkdownFiles(params.files, rootPath))
+    .map(({ rootPath, file }) => {
+      const metadata = parseSkillMarkdownMetadata(file.text);
+      return {
+        name: metadata.name ?? pathDerivedName(rootPath),
+        ...(metadata.description ? { description: metadata.description } : {}),
+        rootPath,
+        // Preserve the signed inventory path for exact file reads.
+        skillMdPath: file.path,
+        sha256: file.sha256,
+        size: file.size,
+      };
+    })
+    .filter((entry, index, entries) => {
+      const firstIndex = entries.findIndex(
+        (candidate) => candidate.skillMdPath.toLowerCase() === entry.skillMdPath.toLowerCase(),
+      );
+      return firstIndex === index;
+    });
+
+  return {
+    schemaVersion: 1 as const,
+    ...(params.categories ? { categories: [...params.categories] } : {}),
+    ...(compatibility ? { compatibility } : {}),
+    ...(manifestIdentity ? { manifestIdentity } : {}),
+    ...(recommendedPrompts ? { recommendedPrompts } : {}),
+    ...(themes ? { themes } : {}),
+    ...(Object.keys(contracts).length ? { contracts } : {}),
+    ...(providers.length ? { providers } : {}),
+    ...(channels.length ? { channels } : {}),
+    configFields: extractConfigFields(params.pluginManifest),
+    mcpServers: extractMcpServerSummaries(params.pluginManifest),
+    bundledSkills,
+  };
 }
 
 export function normalizePackageName(name: string) {
@@ -176,14 +428,6 @@ export function normalizePackageName(name: string) {
   return normalized;
 }
 
-export function tryNormalizePackageName(name: string) {
-  const trimmed = name.trim();
-  if (!trimmed) return null;
-  const normalized = trimmed.toLowerCase();
-  if (!PACKAGE_NAME_PATTERN.test(normalized)) return null;
-  return normalized;
-}
-
 export function normalizePublishFiles(files: PublishFile[]) {
   const normalized = files.map((file) => ({
     ...file,
@@ -194,37 +438,22 @@ export function normalizePublishFiles(files: PublishFile[]) {
 }
 
 export function assertPackageVersion(
-  family: "code-plugin" | "bundle-plugin" | "skill",
+  family: "code-plugin" | "bundle-plugin" | "skill" | "template" | "claw",
   version: string,
 ) {
   const trimmed = version.trim();
   if (!trimmed) throw new ConvexError("Version required");
-  if (family === "code-plugin" && !semver.valid(trimmed)) {
-    throw new ConvexError("Code plugin versions must be valid semver");
+  if (
+    (family === "code-plugin" || family === "template" || family === "claw") &&
+    !semver.valid(trimmed)
+  ) {
+    throw new ConvexError(
+      family === "template" || family === "claw"
+        ? "Template versions must be valid semver"
+        : "Code plugin versions must be valid semver",
+    );
   }
   return trimmed;
-}
-
-export async function readStorageText(
-  ctx: Pick<ActionCtx, "storage">,
-  storageId: string,
-): Promise<string> {
-  const blob = await ctx.storage.get(storageId as never);
-  if (!blob) throw new ConvexError("Uploaded file no longer exists");
-  return await blob.text();
-}
-
-export async function readOptionalTextFile(
-  ctx: Pick<ActionCtx, "storage">,
-  files: PublishFile[],
-  pathMatch: (path: string) => boolean,
-) {
-  const file = files.find((entry) => pathMatch(entry.path.toLowerCase()));
-  if (!file) return null;
-  return {
-    file,
-    text: await readStorageText(ctx, file.storageId),
-  };
 }
 
 function parseJsonFile(text: string, label: string): JsonRecord {
@@ -299,6 +528,22 @@ function extractCompatibility(
   return normalizeOpenClawExternalPluginCompatibility(packageJson);
 }
 
+function isValidNativePluginId(id: string) {
+  if (
+    id.includes("\\") ||
+    Array.from(id).some((character) => {
+      const characterCode = character.charCodeAt(0);
+      return characterCode < 0x20 || characterCode === 0x7f;
+    })
+  ) {
+    return false;
+  }
+  const segments = id.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return false;
+  if (segments.length === 1) return !id.startsWith("@");
+  return segments.length === 2 && segments[0].startsWith("@") && segments[0].length > 1;
+}
+
 export function extractCodePluginArtifacts(params: {
   packageName: string;
   packageJson: JsonRecord;
@@ -318,6 +563,9 @@ export function extractCodePluginArtifacts(params: {
   const runtimeId =
     typeof params.pluginManifest.id === "string" ? params.pluginManifest.id.trim() : "";
   if (!runtimeId) throw new ConvexError("openclaw.plugin.json must declare an id");
+  if (!isValidNativePluginId(runtimeId)) {
+    throw new ConvexError("openclaw.plugin.json has an invalid native plugin id");
+  }
 
   const compatibility = extractCompatibility(params.packageJson);
   const missingOpenClawFields = listMissingOpenClawExternalCodePluginFieldPaths(params.packageJson);
@@ -325,36 +573,6 @@ export function extractCodePluginArtifacts(params: {
     throw new ConvexError(`package.json ${missingOpenClawFields[0]} is required`);
   }
 
-  const channels = uniq([
-    ...normalizeStringList(params.pluginManifest.channels),
-    ...normalizeStringList(openclaw?.channels),
-  ]);
-  const providers = uniq([
-    ...normalizeStringList(params.pluginManifest.providers),
-    ...normalizeStringList(openclaw?.providers),
-  ]);
-  const hooks = uniq([
-    ...normalizeNamedList(params.pluginManifest.hooks),
-    ...normalizeNamedList(params.pluginManifest.typedHooks),
-    ...normalizeNamedList(params.pluginManifest.customHooks),
-    ...normalizeNamedList(params.pluginManifest.events),
-  ]);
-  const toolNames = uniq([
-    ...normalizeNamedList(params.pluginManifest.tools),
-    ...normalizeNamedList(openclaw?.tools),
-  ]);
-  const commandNames = uniq(normalizeNamedList(params.pluginManifest.commands));
-  const serviceNames = uniq(normalizeNamedList(params.pluginManifest.services));
-  const bundledSkills = uniq(normalizeNamedList(params.pluginManifest.bundledSkills));
-  const hostTargets = uniq(normalizeStringList(openclaw?.hostTargets));
-  const environment = isRecord(openclaw?.environment) ? openclaw.environment : undefined;
-  const environmentTags = extractEnvironmentCapabilityTags(environment);
-
-  const httpRouteCount = Array.isArray(params.pluginManifest.httpRoutes)
-    ? params.pluginManifest.httpRoutes.length
-    : Array.isArray(params.pluginManifest.routes)
-      ? params.pluginManifest.routes.length
-      : 0;
   const hasConfigSchema =
     typeof params.pluginManifest.configSchema === "string" ||
     isRecord(params.pluginManifest.configSchema) ||
@@ -363,46 +581,9 @@ export function extractCodePluginArtifacts(params: {
     throw new ConvexError("Code plugins must declare a config schema");
   }
 
-  const capabilities: PackageCapabilitySummary = {
-    executesCode: true,
-    runtimeId,
-    pluginKind:
-      typeof params.pluginManifest.kind === "string"
-        ? params.pluginManifest.kind.trim()
-        : undefined,
-    channels,
-    providers,
-    hooks,
-    bundledSkills,
-    setupEntry:
-      typeof params.pluginManifest.setupEntry === "string" ||
-      typeof openclaw?.setupEntry === "string",
-    configSchema: hasConfigSchema,
-    configUiHints:
-      isRecord(params.pluginManifest.configUiHints) || isRecord(openclaw?.configUiHints),
-    materializesDependencies: Boolean(openclaw?.materializesDependencies),
-    toolNames,
-    commandNames,
-    serviceNames,
-    httpRouteCount,
-    hostTargets,
-  };
-
-  capabilities.capabilityTags = uniq([
-    "executes-code",
-    capabilities.pluginKind ? `kind:${capabilities.pluginKind}` : null,
-    ...channels.map((entry) => `channel:${entry}`),
-    ...providers.map((entry) => `provider:${entry}`),
-    ...(capabilities.setupEntry ? ["setup"] : []),
-    ...extractHostTargetCapabilityTags(hostTargets),
-    ...environmentTags,
-    ...(toolNames.length > 0 ? ["tools"] : []),
-  ]);
-
   return {
     runtimeId,
     compatibility,
-    capabilities,
     verification: buildVerification(params.source),
   };
 }
@@ -410,46 +591,28 @@ export function extractCodePluginArtifacts(params: {
 export function extractBundlePluginArtifacts(params: {
   packageName: string;
   packageJson?: JsonRecord;
-  pluginManifest: JsonRecord;
+  pluginManifest?: JsonRecord;
   bundleManifest?: JsonRecord;
   bundleMetadata?: BundlePublishMetadata;
   source?: SourceInfo;
 }) {
-  const openclaw = isRecord(params.packageJson?.openclaw) ? params.packageJson.openclaw : undefined;
-  const environment = isRecord(openclaw?.environment) ? openclaw.environment : undefined;
-  const manifest = params.bundleManifest;
-  const runtimeId =
-    (typeof params.pluginManifest.id === "string" && params.pluginManifest.id.trim()) ||
-    params.bundleMetadata?.id?.trim() ||
-    params.packageName;
-  const hostTargets = uniq([
-    ...normalizeStringList(manifest?.hostTargets),
-    ...normalizeStringList(openclaw?.hostTargets),
-    ...(params.bundleMetadata?.hostTargets ?? []),
-  ]);
-  const bundleFormat =
-    (typeof manifest?.format === "string" && manifest.format.trim()) ||
-    (typeof openclaw?.bundleFormat === "string" && openclaw.bundleFormat.trim()) ||
-    params.bundleMetadata?.format?.trim() ||
-    "generic";
-
-  const capabilities: PackageCapabilitySummary = {
-    executesCode: false,
-    runtimeId,
-    bundleFormat,
-    hostTargets,
-    capabilityTags: uniq([
-      "bundle-only",
-      bundleFormat ? `format:${bundleFormat}` : null,
-      ...extractHostTargetCapabilityTags(hostTargets),
-      ...extractEnvironmentCapabilityTags(environment),
-    ]),
-  };
+  let runtimeId: string;
+  try {
+    runtimeId = bundlePluginRuntimeId(params.bundleManifest);
+  } catch (error) {
+    throw new ConvexError(error instanceof Error ? error.message : "Invalid bundle identity");
+  }
+  if (params.bundleMetadata?.id !== undefined && params.bundleMetadata.id !== runtimeId) {
+    throw new ConvexError("Claimed bundle id does not match the bundle manifest name");
+  }
+  const openclaw = params.packageJson?.openclaw;
+  if (isRecord(openclaw) && Array.isArray(openclaw.extensions) && openclaw.extensions.length > 0) {
+    throw new ConvexError("Native package entrypoints require the code-plugin family");
+  }
 
   return {
     runtimeId,
     compatibility: extractCompatibility(params.packageJson),
-    capabilities,
     verification: buildVerification(params.source),
   };
 }

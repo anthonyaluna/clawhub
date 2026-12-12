@@ -1,16 +1,17 @@
+import { withOgFetchTimeout } from "./ogFetchTimeout";
+import { resolveRegistryIconUrl } from "./ogRequest";
+
 export type PluginOgMeta = {
   name: string | null;
   displayName: string | null;
   summary: string | null;
+  icon: string | null;
   owner: string | null;
   ownerImage: string | null;
   latestVersion: string | null;
   stats: {
     downloads: number;
   };
-  verification: {
-    scanStatus: string | null;
-  } | null;
 };
 
 export async function fetchPluginOgMeta(
@@ -19,33 +20,37 @@ export async function fetchPluginOgMeta(
 ): Promise<PluginOgMeta | null> {
   try {
     const url = new URL(`/api/v1/packages/${encodeURIComponent(packageName)}`, apiBase);
-    const response = await fetch(url.toString(), { headers: { Accept: "application/json" } });
-    if (!response.ok) return null;
-    const payload = (await response.json()) as {
-      package?: {
-        name?: string;
-        displayName?: string;
-        summary?: string | null;
-        latestVersion?: string | null;
-        stats?: unknown;
-        verification?: { scanStatus?: string | null } | null;
-      } | null;
-      owner?: { handle?: string | null; image?: string | null } | null;
-    };
+    const payload = await withOgFetchTimeout(async (signal) => {
+      const response = await fetch(url.toString(), {
+        headers: { Accept: "application/json" },
+        signal,
+      });
+      if (!response.ok) return null;
+      return (await response.json()) as {
+        package?: {
+          name?: string;
+          displayName?: string;
+          summary?: string | null;
+          icon?: string | null;
+          latestVersion?: string | null;
+          stats?: unknown;
+        } | null;
+        owner?: { handle?: string | null; image?: string | null } | null;
+      };
+    });
+    if (!payload) return null;
     const stats = readStats(payload.package?.stats);
     return {
       name: payload.package?.name ?? null,
       displayName: payload.package?.displayName ?? null,
       summary: payload.package?.summary ?? null,
+      icon: resolveRegistryIconUrl(payload.package?.icon, apiBase),
       owner: payload.owner?.handle ?? null,
       ownerImage: payload.owner?.image ?? null,
       latestVersion: payload.package?.latestVersion ?? null,
       stats: {
         downloads: readNumber(stats.downloads),
       },
-      verification: payload.package?.verification
-        ? { scanStatus: payload.package.verification.scanStatus ?? null }
-        : null,
     };
   } catch {
     return null;

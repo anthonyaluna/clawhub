@@ -1,10 +1,15 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { isReservedPublicOwnerHandle } from "./publicRouteReservations";
 
 export type PublisherRole = "owner" | "admin" | "publisher";
 
 type DbCtx = Pick<QueryCtx | MutationCtx, "db">;
+
+export const PUBLISHER_HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?$/;
+export const PUBLISHER_HANDLE_REQUIREMENTS_MESSAGE =
+  "Handle must be 40 characters or fewer, start and end with a lowercase letter or number, and use only lowercase letters, numbers, hyphens, dots, or underscores";
 
 type PersonalPublisherAuditOptions = {
   actorUserId?: Id<"users">;
@@ -29,7 +34,9 @@ function normalizeGeneratedPublisherHandle(handle: string | undefined | null) {
     ?.replace(/[^a-z0-9_-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^[-_]+|[-_]+$/g, "");
-  return sanitized || undefined;
+  if (!sanitized) return undefined;
+  if (!isReservedPublicOwnerHandle(sanitized)) return sanitized;
+  return `${sanitized.slice(0, 38)}-2`;
 }
 
 export function derivePersonalPublisherHandle(user: Doc<"users">) {
@@ -41,8 +48,11 @@ export function derivePersonalPublisherHandle(user: Doc<"users">) {
   );
 }
 
-function synthesizePersonalPublisher(user: Doc<"users">): Doc<"publishers"> {
-  const handle = derivePersonalPublisherHandle(user);
+function synthesizePersonalPublisher(
+  user: Doc<"users">,
+  handleOverride?: string,
+): Doc<"publishers"> {
+  const handle = handleOverride ?? derivePersonalPublisherHandle(user);
   const now = user.updatedAt ?? user.createdAt ?? user._creationTime;
   const displayName = user.displayName?.trim() || user.name?.trim() || handle;
   const bio = user.bio?.trim() || undefined;
@@ -81,6 +91,20 @@ export async function getPersonalPublisherForUserOrFallback(ctx: DbCtx, user: Do
 export function normalizePublisherHandle(handle: string | undefined | null) {
   const normalized = handle?.trim().replace(/^@+/, "").toLowerCase();
   return normalized ? normalized : undefined;
+}
+
+export function isReservedOpenClawPublisherHandle(handle: string | undefined | null) {
+  return Boolean(normalizePublisherHandle(handle)?.includes("openclaw"));
+}
+
+export function assertPublisherHandleAllowed(handle: string) {
+  if (isReservedOpenClawPublisherHandle(handle)) {
+    throw new ConvexError(formatReservedOpenClawPublisherHandleMessage(handle));
+  }
+}
+
+export function formatReservedOpenClawPublisherHandleMessage(handle: string) {
+  return `Handle "@${handle}" is reserved for OpenClaw publishers`;
 }
 
 export function isPublisherActive(
@@ -223,6 +247,14 @@ export async function ensurePersonalPublisherForUser(
   } catch (error) {
     if (!isMissingPublisherTableError(error)) throw error;
     return synthesizePersonalPublisher(user);
+  }
+  if (isReservedOpenClawPublisherHandle(handle)) {
+    if (options?.handleConflict === "skip") {
+      return existing && isPublisherActive(existing)
+        ? existing
+        : synthesizePersonalPublisher(user, "user");
+    }
+    throw new ConvexError(formatReservedOpenClawPublisherHandleMessage(handle));
   }
   if (existing && isPublisherActive(existing)) {
     const existingPublisher = existing;
@@ -528,39 +560,6 @@ export async function requirePublisherRole(
     throw new ConvexError("Forbidden");
   }
   return { publisher, membership };
-}
-
-export async function resolvePublisherForActor(
-  ctx: Pick<MutationCtx, "db">,
-  params: {
-    actor: Doc<"users">;
-    ownerHandle?: string | null;
-    allowed: PublisherRole[];
-  },
-) {
-  const personalPublisher = await ensurePersonalPublisherForUser(ctx, params.actor, {
-    actorUserId: params.actor._id,
-    source: "publisher.resolve_for_actor",
-  });
-  const requestedHandle = normalizePublisherHandle(params.ownerHandle);
-  if (!requestedHandle) {
-    return personalPublisher;
-  }
-  if (requestedHandle === personalPublisher?.handle) return personalPublisher;
-
-  const publisher = await getPublisherByHandle(ctx, requestedHandle);
-  if (!publisher || !isPublisherActive(publisher)) {
-    throw new ConvexError(`Publisher "@${requestedHandle}" not found`);
-  }
-  if (publisher.kind === "user") {
-    if (publisher.linkedUserId === params.actor._id) return publisher;
-    throw new ConvexError(`You do not have publish access for "@${requestedHandle}"`);
-  }
-  const membership = await getPublisherMembership(ctx, publisher._id, params.actor._id);
-  if (!membership || !isPublisherRoleAllowed(membership.role, params.allowed)) {
-    throw new ConvexError(`You do not have publish access for "@${requestedHandle}"`);
-  }
-  return publisher;
 }
 
 export async function getOwnerPublisher(

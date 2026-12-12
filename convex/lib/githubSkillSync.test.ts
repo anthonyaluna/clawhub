@@ -1,3 +1,5 @@
+/* @vitest-environment node */
+
 import { describe, expect, it } from "vitest";
 import {
   buildGitHubSkillSourceSnapshot,
@@ -6,13 +8,58 @@ import {
 } from "./githubSkillSync";
 
 const encoder = new TextEncoder();
+const validPng = Uint8Array.from(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  ),
+);
 
 function bytes(text: string) {
   return encoder.encode(text);
 }
 
-function repoEntries(entries: Record<string, string>) {
-  return Object.fromEntries(Object.entries(entries).map(([path, text]) => [path, bytes(text)]));
+function repoEntries(entries: Record<string, string | Uint8Array>) {
+  return Object.fromEntries(
+    Object.entries(entries).map(([path, value]) => [
+      path,
+      value instanceof Uint8Array ? value : bytes(value),
+    ]),
+  );
+}
+
+async function buildUnchangedCurrentContentPlan(
+  githubScanStatus: "pending" | "malicious" | "failed",
+) {
+  const snapshot = await buildGitHubSkillSourceSnapshot({
+    repo: "NVIDIA/skills",
+    defaultBranch: "main",
+    commit: "3".repeat(40),
+    entries: repoEntries({
+      "skills/aiq-deploy/SKILL.md": "# AIQ Deploy\n",
+    }),
+  });
+  const contentHash = snapshot.skills[0]?.contentHash ?? "";
+
+  const plan = buildGitHubSkillSyncPlan({
+    sourceId: "githubSkillSources:nvidia",
+    ownerUserId: "users:nvidia",
+    ownerPublisherId: "publishers:nvidia",
+    existingSkills: [
+      {
+        _id: "skills:aiq-deploy",
+        slug: "aiq-deploy",
+        displayName: "AIQ Deploy",
+        githubPath: "skills/aiq-deploy",
+        githubCurrentStatus: "present",
+        githubCurrentContentHash: contentHash,
+        githubScanStatus,
+      },
+    ],
+    snapshot,
+    now: 123,
+  });
+  return { plan, contentHash };
 }
 
 describe("parseSkillsShDisplayManifest", () => {
@@ -69,11 +116,14 @@ describe("buildGitHubSkillSourceSnapshot", () => {
       "skills/aiq-deploy/SKILL.md":
         "---\nname: AIQ Deploy\nversion: 0.2.0\ndescription: Deploy AgentIQ workflows.\n---\n# AIQ Deploy\n",
       "skills/aiq-deploy/skill-card.md": "# Card\n",
+      "skills/aiq-deploy/agents/openai.yaml":
+        "interface:\n  display_name: '🚀 AIQ Deploy Console'\n  short_description: Deploy from the OpenAI console.\n  icon_small: ../assets/icon.png\n  icon_large: assets/icon.png\n",
       "skills/vision-helper/SKILL.md": "# Vision Helper\n",
       "skills.sh.json": JSON.stringify({
         groupings: [{ title: "Agentic AI", skills: ["aiq-deploy"] }],
       }),
     });
+    baseEntries["skills/aiq-deploy/assets/icon.png"] = validPng;
     const changedEntries = {
       ...baseEntries,
       "skills/aiq-deploy/skill-card.md": bytes("# Card changed\n"),
@@ -100,8 +150,15 @@ describe("buildGitHubSkillSourceSnapshot", () => {
       expect.arrayContaining([
         expect.objectContaining({
           slug: "aiq-deploy",
-          displayName: "AIQ Deploy",
-          summary: "Deploy AgentIQ workflows.",
+          displayName: "AIQ Deploy Console",
+          summary: "Deploy from the OpenAI console.",
+          iconAsset: {
+            path: "assets/icon.png",
+            contentType: "image/png",
+            size: validPng.byteLength,
+            sha256: expect.stringMatching(/^[a-f\d]{64}$/),
+          },
+          iconBytes: validPng,
           upstreamVersion: "0.2.0",
           path: "skills/aiq-deploy",
           skillMarkdownPath: "skills/aiq-deploy/SKILL.md",
@@ -150,6 +207,26 @@ describe("buildGitHubSkillSourceSnapshot", () => {
     expect(changed.skills[0]?.contentHash).not.toBe(base.skills[0]?.contentHash);
   });
 
+  it("falls back to icon_large when icon_small cannot be decoded", async () => {
+    const snapshot = await buildGitHubSkillSourceSnapshot({
+      repo: "NVIDIA/skills",
+      defaultBranch: "main",
+      commit: "1".repeat(40),
+      entries: repoEntries({
+        "skills/demo/SKILL.md": "# Demo\n",
+        "skills/demo/agents/openai.yaml":
+          "interface:\n  icon_small: assets/icon.png\n  icon_large: assets/icon.svg\n",
+        "skills/demo/assets/icon.png": validPng,
+        "skills/demo/assets/icon.svg": '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      }),
+      validateRasterIcon: async () => false,
+    });
+
+    expect(snapshot.skills[0]).toMatchObject({
+      iconAsset: { path: "assets/icon.svg", contentType: "image/svg+xml" },
+    });
+  });
+
   it("rejects duplicate normalized skill slugs before syncing content", async () => {
     await expect(
       buildGitHubSkillSourceSnapshot({
@@ -182,6 +259,20 @@ describe("buildGitHubSkillSourceSnapshot", () => {
     expect(snapshot.skills[0]?.displayName).toBe("AIQ Deploy");
   });
 
+  it("preserves long frontmatter display names from compatible GitHub sources", async () => {
+    const displayName = "A".repeat(120);
+    const snapshot = await buildGitHubSkillSourceSnapshot({
+      repo: "NVIDIA/skills",
+      defaultBranch: "main",
+      commit: "1".repeat(40),
+      entries: repoEntries({
+        "skills/long-name/SKILL.md": `---\nname: ${displayName}\n---\n# Long name\n`,
+      }),
+    });
+
+    expect(snapshot.skills[0]?.displayName).toBe(displayName);
+  });
+
   it("rejects oversized cached markdown before writing Convex content docs", async () => {
     await expect(
       buildGitHubSkillSourceSnapshot({
@@ -204,6 +295,9 @@ describe("buildGitHubSkillSyncPlan", () => {
       commit: "2".repeat(40),
       entries: repoEntries({
         "skills/aiq-deploy/SKILL.md": "# AIQ Deploy v2\n",
+        "skills/aiq-deploy/agents/openai.yaml":
+          "interface:\n  display_name: AIQ Deploy Console\n  icon_small: assets/icon.png\n",
+        "skills/aiq-deploy/assets/icon.png": validPng,
         "skills.sh.json": JSON.stringify({
           groupings: [{ title: "Agentic AI", skills: ["aiq-deploy"] }],
         }),
@@ -234,6 +328,8 @@ describe("buildGitHubSkillSyncPlan", () => {
         skillId: "skills:aiq-deploy",
         slug: "aiq-deploy",
         patch: expect.objectContaining({
+          displayName: "AIQ Deploy Console",
+          icon: expect.stringMatching(/^\/api\/v1\/skill-icons\/[a-f\d]{64}$/),
           githubCurrentCommit: "2".repeat(40),
           githubCurrentContentHash: snapshot.skills[0]?.contentHash,
           githubScanStatus: "pending",
@@ -328,34 +424,7 @@ describe("buildGitHubSkillSyncPlan", () => {
   });
 
   it("preserves pending scan status for unchanged pending content", async () => {
-    const snapshot = await buildGitHubSkillSourceSnapshot({
-      repo: "NVIDIA/skills",
-      defaultBranch: "main",
-      commit: "3".repeat(40),
-      entries: repoEntries({
-        "skills/aiq-deploy/SKILL.md": "# AIQ Deploy\n",
-      }),
-    });
-    const contentHash = snapshot.skills[0]?.contentHash ?? "";
-
-    const plan = buildGitHubSkillSyncPlan({
-      sourceId: "githubSkillSources:nvidia",
-      ownerUserId: "users:nvidia",
-      ownerPublisherId: "publishers:nvidia",
-      existingSkills: [
-        {
-          _id: "skills:aiq-deploy",
-          slug: "aiq-deploy",
-          displayName: "AIQ Deploy",
-          githubPath: "skills/aiq-deploy",
-          githubCurrentStatus: "present",
-          githubCurrentContentHash: contentHash,
-          githubScanStatus: "pending",
-        },
-      ],
-      snapshot,
-      now: 123,
-    });
+    const { plan, contentHash } = await buildUnchangedCurrentContentPlan("pending");
 
     expect(plan.skillPatches[0]?.patch).toMatchObject({
       githubCurrentCommit: "3".repeat(40),
@@ -367,35 +436,8 @@ describe("buildGitHubSkillSyncPlan", () => {
     expect(plan.stats.unchanged).toBe(1);
   });
 
-  it("preserves terminal scan status for unchanged current content", async () => {
-    const snapshot = await buildGitHubSkillSourceSnapshot({
-      repo: "NVIDIA/skills",
-      defaultBranch: "main",
-      commit: "3".repeat(40),
-      entries: repoEntries({
-        "skills/aiq-deploy/SKILL.md": "# AIQ Deploy\n",
-      }),
-    });
-    const contentHash = snapshot.skills[0]?.contentHash ?? "";
-
-    const plan = buildGitHubSkillSyncPlan({
-      sourceId: "githubSkillSources:nvidia",
-      ownerUserId: "users:nvidia",
-      ownerPublisherId: "publishers:nvidia",
-      existingSkills: [
-        {
-          _id: "skills:aiq-deploy",
-          slug: "aiq-deploy",
-          displayName: "AIQ Deploy",
-          githubPath: "skills/aiq-deploy",
-          githubCurrentStatus: "present",
-          githubCurrentContentHash: contentHash,
-          githubScanStatus: "malicious",
-        },
-      ],
-      snapshot,
-      now: 123,
-    });
+  it("preserves terminal scan status for unchanged current bytes", async () => {
+    const { plan, contentHash } = await buildUnchangedCurrentContentPlan("malicious");
 
     expect(plan.skillPatches[0]?.patch).toMatchObject({
       githubCurrentContentHash: contentHash,
@@ -403,43 +445,18 @@ describe("buildGitHubSkillSyncPlan", () => {
       moderationStatus: "hidden",
       moderationReason: "scanner.llm.malicious",
     });
+    expect(plan.skillPatches[0]?.patch).not.toHaveProperty("updatedAt");
+    expect(plan.stats.unchanged).toBe(1);
   });
 
-  it("preserves terminal scan status for unchanged current bytes", async () => {
-    const snapshot = await buildGitHubSkillSourceSnapshot({
-      repo: "NVIDIA/skills",
-      defaultBranch: "main",
-      commit: "3".repeat(40),
-      entries: repoEntries({
-        "skills/aiq-deploy/SKILL.md": "# AIQ Deploy\n",
-      }),
-    });
-    const contentHash = snapshot.skills[0]?.contentHash ?? "";
-
-    const plan = buildGitHubSkillSyncPlan({
-      sourceId: "githubSkillSources:nvidia",
-      ownerUserId: "users:nvidia",
-      ownerPublisherId: "publishers:nvidia",
-      existingSkills: [
-        {
-          _id: "skills:aiq-deploy",
-          slug: "aiq-deploy",
-          displayName: "AIQ Deploy",
-          githubPath: "skills/aiq-deploy",
-          githubCurrentStatus: "present",
-          githubCurrentContentHash: contentHash,
-          githubScanStatus: "malicious",
-        },
-      ],
-      snapshot,
-      now: 123,
-    });
+  it("preserves failed scan status for unchanged current bytes", async () => {
+    const { plan, contentHash } = await buildUnchangedCurrentContentPlan("failed");
 
     expect(plan.skillPatches[0]?.patch).toMatchObject({
       githubCurrentContentHash: contentHash,
-      githubScanStatus: "malicious",
+      githubScanStatus: "failed",
       moderationStatus: "hidden",
-      moderationReason: "scanner.llm.malicious",
+      moderationReason: "scanner.failed",
     });
     expect(plan.skillPatches[0]?.patch).not.toHaveProperty("updatedAt");
     expect(plan.stats.unchanged).toBe(1);

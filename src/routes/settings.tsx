@@ -1,31 +1,47 @@
-import { Link, createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
+import { useAuthActions } from "@convex-dev/auth/react";
+import { Link, createFileRoute, useBlocker, useNavigate, useSearch } from "@tanstack/react-router";
 import { useAction, useMutation, useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import {
   Building2,
+  Check,
   CircleX,
   Code,
   Copy,
   GitBranch,
   KeyRound,
+  Mail,
   Monitor,
   Moon,
+  Package,
   Palette,
   Plus,
+  RefreshCw,
   Save,
+  Send,
   ShieldAlert,
   Sun,
   Trash2,
   type LucideIcon,
+  UserPlus,
   UserRound,
   Users,
   X,
+  Upload,
 } from "lucide-react";
-import { type CSSProperties, type FormEvent, type ReactNode, useEffect, useState } from "react";
+import {
+  type ComponentProps,
+  type CSSProperties,
+  type ChangeEvent,
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { api } from "../../convex/_generated/api";
-import type { Id } from "../../convex/_generated/dataModel";
+import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { EmptyState } from "../components/EmptyState";
-import { copyText } from "../components/InstallCopyButton";
 import { MarketplaceIcon } from "../components/MarketplaceIcon";
 import { SignInPrompt } from "../components/SignInPrompt";
 import { SettingsSkeleton } from "../components/skeletons/ProtectedPageSkeletons";
@@ -53,9 +69,11 @@ import {
 import { Separator } from "../components/ui/separator";
 import { Textarea } from "../components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "../components/ui/toggle-group";
+import { copyText } from "../lib/clipboard";
 import { getUserFacingConvexError } from "../lib/convexError";
 import { useThemeMode } from "../lib/theme";
 import { timeAgo } from "../lib/timeAgo";
+import { uploadFile } from "../lib/uploadUtils";
 import { useAuthStatus } from "../lib/useAuthStatus";
 
 const settingsViews = ["account", "organizations", "githubSources", "tokens", "danger"] as const;
@@ -66,87 +84,54 @@ function isSettingsView(value: unknown): value is SettingsView {
 }
 
 export const Route = createFileRoute("/settings")({
-  validateSearch: (search: Record<string, unknown>): { view?: SettingsView } => ({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): {
+    view?: SettingsView;
+    ownerHandle?: string;
+    repo?: string;
+    sourceRepo?: string;
+    sourceExternalId?: string;
+    sourcePath?: string;
+    sourceCommit?: string;
+    sourceContentHash?: string;
+  } => ({
     view: isSettingsView(search.view) ? search.view : undefined,
+    ownerHandle: typeof search.ownerHandle === "string" ? search.ownerHandle : undefined,
+    repo: typeof search.repo === "string" ? search.repo : undefined,
+    sourceRepo: typeof search.sourceRepo === "string" ? search.sourceRepo : undefined,
+    sourceExternalId:
+      typeof search.sourceExternalId === "string" ? search.sourceExternalId : undefined,
+    sourcePath: typeof search.sourcePath === "string" ? search.sourcePath : undefined,
+    sourceCommit: typeof search.sourceCommit === "string" ? search.sourceCommit : undefined,
+    sourceContentHash:
+      typeof search.sourceContentHash === "string" ? search.sourceContentHash : undefined,
   }),
   component: Settings,
 });
 
-type ApiToken = {
-  _id: Id<"apiTokens">;
-  label: string;
-  prefix: string;
-  createdAt: number;
-  lastUsedAt?: number;
-  revokedAt?: number;
-};
+type ApiToken = FunctionReturnType<typeof api.tokens.listMine>[number];
 
 type PublisherMembership = {
-  publisher: {
-    _id: Id<"publishers">;
-    handle: string;
-    displayName: string;
-    kind: "user" | "org";
-    image?: string | null;
-    bio?: string | null;
-    official?: boolean;
-  };
-  role: "owner" | "admin" | "publisher";
+  publisher: FunctionReturnType<typeof api.publishers.listMine>[number]["publisher"];
+  role: Doc<"publisherMembers">["role"];
 };
 
-type OrgMembersResult = {
-  publisher: { _id: Id<"publishers">; handle: string } | null;
-  members: Array<{
-    role: "owner" | "admin" | "publisher";
-    user: {
-      _id: Id<"users">;
-      handle: string | null;
-      displayName: string | null;
-      image: string | null;
-    };
-  }>;
+type PublisherDeletionInventory = FunctionReturnType<
+  typeof api.publishers.getDeletionInventory
+>[number];
+
+type PublisherInvite = FunctionReturnType<typeof api.publishers.listMyInvites>[number];
+type PublisherInviteRole = PublisherInvite["role"];
+
+type InviteResponseState = {
+  inviteId: Id<"publisherInvites">;
+  action: "accept" | "decline";
 };
 
-type GitHubSkillSource = {
-  _id: Id<"githubSkillSources">;
-  repo: string;
-  ownerPublisher?: {
-    _id: Id<"publishers">;
-    handle: string;
-    displayName: string;
-  } | null;
-  defaultBranch?: string;
-  lastSyncStatus?: "ok" | "failed" | "skipped";
-  lastSyncError?: string;
-  lastSyncErrorAt?: number;
-  displayManifestStatus?: "ok" | "missing" | "invalid" | "failed";
-  displayManifestFetchedAt?: number;
-  displayManifestCommit?: string;
-  lastSyncIssues?: Array<{
-    slug: string;
-    path: string;
-    displayName: string;
-    kind: "invalid_slug" | "slug_conflict";
-    severity: "error" | "warning";
-    message: string;
-    existingOwnerHandle?: string;
-  }>;
-  lastSyncInvalidSkills?: Array<{
-    slug: string;
-    path: string;
-    displayName: string;
-    error: string;
-  }>;
-  skills: Array<{
-    _id: Id<"skills">;
-    slug: string;
-    displayName: string;
-    githubPath?: string;
-    githubCurrentStatus?: "present" | "missing" | "unknown";
-  }>;
-  createdAt: number;
-  updatedAt: number;
-};
+type GitHubSkillSource = FunctionReturnType<
+  typeof api.githubSkillSources.listForManageableOfficialPublishers
+>[number];
 
 const navigationGroups: Array<{
   items: Array<{
@@ -193,29 +178,48 @@ const navigationGroups: Array<{
 
 const settingsStickyTop = "calc(128px + var(--space-4))";
 const settingsScrollMargin = "calc(128px + var(--space-5))";
+const publishedSkillBadgeVariant = ["com", "pact"].join("") as ComponentProps<
+  typeof Badge
+>["variant"];
 const themeToggleItemClass =
   "!h-20 min-w-0 flex-1 flex-col gap-2 !rounded-[var(--r-btn)] border border-[color:var(--line)] bg-[color:var(--surface)] px-3 text-sm font-semibold text-[color:var(--ink-soft)] opacity-70 hover:border-[color:var(--border-ui-hover)] hover:bg-[color:var(--surface-muted)] hover:text-[color:var(--ink)] hover:opacity-100 data-[state=on]:border-[color:var(--accent)] data-[state=on]:!bg-[color:var(--surface-muted)] data-[state=on]:text-[color:var(--ink)] data-[state=on]:opacity-100 sm:!w-28 sm:flex-none";
 
 export function Settings() {
+  const navigate = useNavigate();
+  const { signIn, signOut } = useAuthActions();
   const { isAuthenticated, isLoading: isAuthLoading, me } = useAuthStatus();
   const updateProfile = useMutation(api.users.updateProfile);
   const deleteAccount = useMutation(api.users.deleteAccount);
   const { mode: themeMode, setMode: setThemeMode } = useThemeMode();
-  const tokens = useQuery(api.tokens.listMine, me ? {} : "skip") as Array<ApiToken> | undefined;
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const shouldLoadAccountScopedQueries = Boolean(me) && !isDeletingAccount;
+  const tokens = useQuery(api.tokens.listMine, shouldLoadAccountScopedQueries ? {} : "skip");
   const createToken = useMutation(api.tokens.create);
   const revokeToken = useMutation(api.tokens.revoke);
-  const publisherMemberships = useQuery(api.publishers.listMine, me ? {} : "skip") as
-    | Array<PublisherMembership>
-    | undefined;
+  const publisherMemberships = useQuery(
+    api.publishers.listMine,
+    shouldLoadAccountScopedQueries ? { includePublishedItems: false } : "skip",
+  ) as Array<PublisherMembership> | undefined;
+  const githubOrgMemberships = useQuery(
+    api.githubOrgMemberships.listMine,
+    shouldLoadAccountScopedQueries ? {} : "skip",
+  );
+  const rolloutCapabilities = useQuery(api.rolloutCapabilities.getPublicCapabilities, {});
   const createOrg = useMutation(api.publishers.createOrg);
   const deleteOrg = useMutation(api.publishers.deleteOrg);
+  const createOrgImageUpload = useMutation(api.publishers.createImageUpload);
   const updateOrgProfile = useMutation(api.publishers.updateProfile);
   const addOrgMember = useMutation(api.publishers.addMember);
   const removeOrgMember = useMutation(api.publishers.removeMember);
+  const createMemberInvite = useMutation(api.publishers.createMemberInvite);
+  const revokeMemberInvite = useMutation(api.publishers.revokeMemberInvite);
+  const acceptMemberInvite = useMutation(api.publishers.acceptMemberInvite);
+  const declineMemberInvite = useMutation(api.publishers.declineMemberInvite);
   const configureGitHubSource = useAction(api.githubSkillSync.configurePublicGitHubSkillSource);
   const deleteGitHubSource = useMutation(api.githubSkillSources.deleteForPublisher);
   const [displayName, setDisplayName] = useState("");
   const [bio, setBio] = useState("");
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [tokenLabel, setTokenLabel] = useState("");
   const [newToken, setNewToken] = useState<string | null>(null);
   const [orgHandle, setOrgHandle] = useState("");
@@ -226,8 +230,10 @@ export function Settings() {
   const [selectedOrgDisplayName, setSelectedOrgDisplayName] = useState("");
   const [selectedOrgBio, setSelectedOrgBio] = useState("");
   const [selectedOrgImage, setSelectedOrgImage] = useState("");
-  const [memberHandle, setMemberHandle] = useState("");
-  const [memberRole, setMemberRole] = useState<"owner" | "admin" | "publisher">("publisher");
+  const [selectedOrgImageFile, setSelectedOrgImageFile] = useState<File | null>(null);
+  const [selectedOrgImagePreview, setSelectedOrgImagePreview] = useState<string | null>(null);
+  const [selectedGitHubOrgId, setSelectedGitHubOrgId] = useState("");
+  const [isUploadingOrgImage, setIsUploadingOrgImage] = useState(false);
   const [selectedSourcePublisherId, setSelectedSourcePublisherId] = useState("");
   const [githubRepo, setGithubRepo] = useState("");
   const [isSyncingSource, setIsSyncingSource] = useState(false);
@@ -235,10 +241,28 @@ export function Settings() {
   const [sourceToDelete, setSourceToDelete] = useState<GitHubSkillSource | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteOrgDialogOpen, setDeleteOrgDialogOpen] = useState(false);
+  const [isDeletingOrg, setIsDeletingOrg] = useState(false);
   const [createOrgDialogOpen, setCreateOrgDialogOpen] = useState(false);
-  const [addMemberDialogOpen, setAddMemberDialogOpen] = useState(false);
   const [revokeTokenId, setRevokeTokenId] = useState<Id<"apiTokens"> | null>(null);
-  const { activeView, navigateToView } = useActiveSettingsView();
+  const [isRevokingToken, setIsRevokingToken] = useState(false);
+  const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  const [inviteHandle, setInviteHandle] = useState("");
+  const [inviteRole, setInviteRole] = useState<PublisherInviteRole>("publisher");
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [isCreatingInvite, setIsCreatingInvite] = useState(false);
+  const [revokingInviteId, setRevokingInviteId] = useState<Id<"publisherInvites"> | null>(null);
+  const [respondingInvite, setRespondingInvite] = useState<InviteResponseState | null>(null);
+  const {
+    activeView,
+    navigateToView,
+    ownerHandle: requestedOwnerHandle,
+    repo: requestedRepo,
+    sourceRepo: requestedSourceRepo,
+    sourceExternalId: requestedSourceExternalId,
+    sourcePath: requestedSourcePath,
+    sourceCommit: requestedSourceCommit,
+    sourceContentHash: requestedSourceContentHash,
+  } = useActiveSettingsView();
   const orgs = (publisherMemberships ?? []).filter((entry) => entry.publisher.kind === "org");
   const manageablePublishers = (publisherMemberships ?? []).filter(
     (entry) => entry.role !== "publisher",
@@ -247,7 +271,9 @@ export function Settings() {
     (entry) => entry.publisher.official === true,
   );
   const publisherMembershipsLoaded = publisherMemberships !== undefined;
-  const canConfigureGitHubSources = officialGitHubSourcePublishers.length > 0;
+  const canConfigureGitHubSources =
+    rolloutCapabilities?.githubSkillSync.selfServiceEnabled === true &&
+    officialGitHubSourcePublishers.length > 0;
   const effectiveActiveView =
     activeView === "githubSources" && publisherMembershipsLoaded && !canConfigureGitHubSources
       ? "account"
@@ -259,12 +285,36 @@ export function Settings() {
     officialGitHubSourcePublishers[0] ??
     null;
   const selectedOrg =
-    orgs.find((entry) => entry.publisher.handle === selectedOrgHandle) ?? orgs[0] ?? null;
+    orgs.find((entry) => entry.publisher.handle === selectedOrgHandle) ??
+    orgs.find((entry) => entry.publisher.handle === requestedOwnerHandle) ??
+    orgs[0] ??
+    null;
+  const githubOrgMembershipsFresh = Boolean(
+    githubOrgMemberships?.syncedAt && Date.now() - githubOrgMemberships.syncedAt <= 15 * 60 * 1000,
+  );
+  const selectedGitHubOrgMembership = githubOrgMemberships?.memberships.find(
+    (membership) => membership.githubOrgId === selectedGitHubOrgId,
+  );
+  const linkedGitHubHandleNeedsRefresh = Boolean(
+    githubOrgMembershipsFresh &&
+    selectedGitHubOrgId &&
+    selectedGitHubOrgId === selectedOrg?.publisher.githubOrgId &&
+    selectedGitHubOrgMembership &&
+    selectedGitHubOrgMembership?.login !== selectedOrg.publisher.githubHandle,
+  );
   const hasOrgProfileChanges = selectedOrg
     ? selectedOrgDisplayName !== (selectedOrg.publisher.displayName ?? "") ||
       selectedOrgBio !== (selectedOrg.publisher.bio ?? "") ||
-      selectedOrgImage !== (selectedOrg.publisher.image ?? "")
+      selectedOrgImage !== (selectedOrg.publisher.image ?? "") ||
+      selectedGitHubOrgId !== (selectedOrg.publisher.githubOrgId ?? "") ||
+      linkedGitHubHandleNeedsRefresh ||
+      selectedOrgImageFile !== null
     : false;
+  const orgDraftBlocker = useBlocker({
+    shouldBlockFn: ({ next }) => hasOrgProfileChanges && next.pathname !== "/settings",
+    enableBeforeUnload: hasOrgProfileChanges,
+    withResolver: true,
+  });
   const hasProfileChanges = me
     ? displayName !== (me.displayName ?? "") || bio !== (me.bio ?? "")
     : false;
@@ -272,27 +322,61 @@ export function Settings() {
   const revokedTokens = (tokens ?? []).filter((token) => token.revokedAt);
   const orgMembers = useQuery(
     api.publishers.listMembers,
-    activeView === "organizations" && selectedOrg && selectedOrg.role !== "publisher"
+    shouldLoadAccountScopedQueries &&
+      activeView === "organizations" &&
+      selectedOrg &&
+      selectedOrg.role !== "publisher"
       ? { publisherHandle: selectedOrg.publisher.handle }
       : "skip",
-  ) as OrgMembersResult | null | undefined;
+  );
+  const pendingInvites = useQuery(
+    api.publishers.listInvitesForPublisher,
+    shouldLoadAccountScopedQueries &&
+      activeView === "organizations" &&
+      selectedOrg &&
+      selectedOrg.role !== "publisher"
+      ? { publisherId: selectedOrg.publisher._id }
+      : "skip",
+  );
+  const myInvites = useQuery(
+    api.publishers.listMyInvites,
+    shouldLoadAccountScopedQueries && activeView === "organizations" ? {} : "skip",
+  );
   const githubSources = useQuery(
     api.githubSkillSources.listForManageableOfficialPublishers,
-    effectiveActiveView === "githubSources" && canConfigureGitHubSources ? {} : "skip",
-  ) as GitHubSkillSource[] | undefined;
+    shouldLoadAccountScopedQueries &&
+      effectiveActiveView === "githubSources" &&
+      canConfigureGitHubSources
+      ? {}
+      : "skip",
+  );
+  const deletionInventory = useQuery(
+    api.publishers.getDeletionInventory,
+    shouldLoadAccountScopedQueries && deleteOrgDialogOpen && selectedOrg
+      ? { publisherId: selectedOrg.publisher._id }
+      : shouldLoadAccountScopedQueries && deleteDialogOpen
+        ? {}
+        : "skip",
+  );
+
+  useEffect(() => {
+    if (requestedOwnerHandle) setSelectedOrgHandle((current) => current || requestedOwnerHandle);
+  }, [requestedOwnerHandle]);
+
+  useEffect(() => {
+    // A membership update must not retarget an open deletion confirmation.
+    setDeleteOrgDialogOpen(false);
+  }, [selectedOrg?.publisher._id]);
+
+  useEffect(() => {
+    if (requestedRepo) setGithubRepo(requestedRepo);
+  }, [requestedRepo]);
 
   useEffect(() => {
     if (!me) return;
     setDisplayName(me.displayName ?? "");
     setBio(me.bio ?? "");
   }, [me]);
-
-  useEffect(() => {
-    if (selectedOrgHandle) return;
-    if (orgs[0]?.publisher.handle) {
-      setSelectedOrgHandle(orgs[0].publisher.handle);
-    }
-  }, [orgs, selectedOrgHandle]);
 
   useEffect(() => {
     if (!officialGitHubSourcePublishers.length) {
@@ -307,20 +391,43 @@ export function Settings() {
     ) {
       return;
     }
+    const requestedPublisher = requestedOwnerHandle
+      ? officialGitHubSourcePublishers.find(
+          (entry) => entry.publisher.handle === requestedOwnerHandle,
+        )
+      : null;
+    if (requestedPublisher) {
+      setSelectedSourcePublisherId(requestedPublisher.publisher._id);
+      return;
+    }
     setSelectedSourcePublisherId(officialGitHubSourcePublishers[0]?.publisher._id ?? "");
-  }, [officialGitHubSourcePublishers, selectedSourcePublisherId]);
+  }, [officialGitHubSourcePublishers, requestedOwnerHandle, selectedSourcePublisherId]);
 
   useEffect(() => {
     if (!selectedOrg) {
       setSelectedOrgDisplayName("");
       setSelectedOrgBio("");
       setSelectedOrgImage("");
+      setSelectedGitHubOrgId("");
+      setSelectedOrgImageFile(null);
       return;
     }
     setSelectedOrgDisplayName(selectedOrg.publisher.displayName ?? "");
     setSelectedOrgBio(selectedOrg.publisher.bio ?? "");
     setSelectedOrgImage(selectedOrg.publisher.image ?? "");
+    setSelectedGitHubOrgId(selectedOrg.publisher.githubOrgId ?? "");
+    setSelectedOrgImageFile(null);
   }, [selectedOrg]);
+
+  useEffect(() => {
+    if (!selectedOrgImageFile) {
+      setSelectedOrgImagePreview(null);
+      return undefined;
+    }
+    const previewUrl = URL.createObjectURL(selectedOrgImageFile);
+    setSelectedOrgImagePreview(previewUrl);
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [selectedOrgImageFile]);
 
   if (isAuthLoading) {
     return <SettingsSkeleton />;
@@ -335,9 +442,14 @@ export function Settings() {
     );
   }
 
+  if (isDeletingAccount) {
+    return <SettingsSkeleton />;
+  }
+
   const activeSectionLoading =
     (activeView === "organizations" &&
       (publisherMemberships === undefined ||
+        githubOrgMemberships === undefined ||
         (selectedOrg && selectedOrg.role !== "publisher" && orgMembers === undefined))) ||
     (activeView === "tokens" && tokens === undefined);
 
@@ -352,13 +464,44 @@ export function Settings() {
 
   async function onSave(event: FormEvent) {
     event.preventDefault();
-    await updateProfile({ displayName, bio });
-    toast.success("Saved");
+    if (isSavingProfile) return;
+    setIsSavingProfile(true);
+    try {
+      await updateProfile({ displayName, bio });
+      toast.success("Saved");
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Profile could not be saved. Try again."));
+    } finally {
+      setIsSavingProfile(false);
+    }
   }
 
   async function onDelete() {
     setDeleteDialogOpen(false);
-    await deleteAccount();
+    setIsDeletingAccount(true);
+    try {
+      await deleteAccount();
+      // The account deletion mutation purges auth rows server-side; sign-out is best-effort
+      // client cleanup before leaving the authenticated settings route.
+      await signOut().catch(() => undefined);
+      await navigate({ to: "/", replace: true });
+    } catch (error) {
+      setIsDeletingAccount(false);
+      toast.error(getUserFacingConvexError(error, "Account could not be deleted."));
+    }
+  }
+
+  async function onRevokeToken() {
+    if (!revokeTokenId || isRevokingToken) return;
+    setIsRevokingToken(true);
+    try {
+      await revokeToken({ tokenId: revokeTokenId });
+      setRevokeTokenId(null);
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Token could not be revoked. Try again."));
+    } finally {
+      setIsRevokingToken(false);
+    }
   }
 
   async function onCreateToken() {
@@ -395,23 +538,169 @@ export function Settings() {
 
   async function onSaveOrgProfile() {
     if (!selectedOrg) return;
-    await updateOrgProfile({
-      publisherId: selectedOrg.publisher._id,
-      displayName: selectedOrgDisplayName,
-      bio: selectedOrgBio || undefined,
-      image: selectedOrgImage || undefined,
-    });
-    toast.success("Organization updated");
+    setIsUploadingOrgImage(true);
+    try {
+      const githubOrgId =
+        selectedGitHubOrgId === (selectedOrg.publisher.githubOrgId ?? "") &&
+        !linkedGitHubHandleNeedsRefresh
+          ? undefined
+          : selectedGitHubOrgId || null;
+      if (selectedOrgImageFile) {
+        const upload = await createOrgImageUpload({
+          publisherId: selectedOrg.publisher._id,
+        });
+        const imageStorageId = await uploadFile(upload.uploadUrl, selectedOrgImageFile);
+        await updateOrgProfile({
+          publisherId: selectedOrg.publisher._id,
+          displayName: selectedOrgDisplayName,
+          bio: selectedOrgBio || undefined,
+          imageStorageId: imageStorageId as Id<"_storage">,
+          imageUploadTicket: upload.uploadTicket,
+          githubOrgId,
+        });
+      } else {
+        await updateOrgProfile({
+          publisherId: selectedOrg.publisher._id,
+          displayName: selectedOrgDisplayName,
+          bio: selectedOrgBio || undefined,
+          image: selectedOrgImage || undefined,
+          imageStorageId: selectedOrgImage
+            ? (selectedOrg.publisher.imageStorageId ?? undefined)
+            : undefined,
+          githubOrgId,
+        });
+      }
+      setSelectedOrgImageFile(null);
+      toast.success("Organization updated");
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Organization could not be updated."));
+    } finally {
+      setIsUploadingOrgImage(false);
+    }
+  }
+
+  async function onConnectGitHubOrganizations() {
+    const ownerHandle = selectedOrg?.publisher.handle;
+    const search = new URLSearchParams({ view: "organizations" });
+    if (ownerHandle) search.set("ownerHandle", ownerHandle);
+    await signIn("github", { redirectTo: `/settings?${search.toString()}` });
+  }
+
+  function onOrgImageFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0] ?? null;
+    event.target.value = "";
+    if (!file) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      toast.error("Choose a PNG, JPEG, or WebP logo.");
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      toast.error("Logo must be smaller than 2 MB.");
+      return;
+    }
+    setSelectedOrgImageFile(file);
   }
 
   async function onDeleteOrg() {
-    if (!selectedOrg) return;
+    if (!selectedOrg || isDeletingOrg) return;
     const deletingHandle = selectedOrg.publisher.handle;
-    await deleteOrg({ publisherId: selectedOrg.publisher._id });
-    setDeleteOrgDialogOpen(false);
-    const nextOrg = orgs.find((entry) => entry.publisher.handle !== deletingHandle);
-    setSelectedOrgHandle(nextOrg?.publisher.handle ?? "");
-    toast.success(`Deleted @${deletingHandle}`);
+    setIsDeletingOrg(true);
+    try {
+      await deleteOrg({ publisherId: selectedOrg.publisher._id });
+      setDeleteOrgDialogOpen(false);
+      const nextOrg = orgs.find((entry) => entry.publisher.handle !== deletingHandle);
+      setSelectedOrgHandle(nextOrg?.publisher.handle ?? "");
+      toast.success(`Deleted @${deletingHandle}`);
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Organization could not be deleted. Try again."));
+    } finally {
+      setIsDeletingOrg(false);
+    }
+  }
+
+  async function onCreateInvite() {
+    if (!selectedOrg || isCreatingInvite) return;
+    const handle = inviteHandle.trim();
+    if (!handle) {
+      setInviteError("Enter a user handle.");
+      return;
+    }
+    if (orgMembers === undefined) {
+      setInviteError("Members are still loading.");
+      return;
+    }
+    const normalizedHandle = normalizeSettingsHandle(handle);
+    const existingMember = (orgMembers?.members ?? []).find(
+      (member) =>
+        normalizeSettingsHandle(member.user.handle) === normalizedHandle ||
+        normalizeSettingsHandle(member.user.personalPublisherHandle) === normalizedHandle,
+    );
+    setInviteError(null);
+    setIsCreatingInvite(true);
+    try {
+      if (existingMember) {
+        await addOrgMember({
+          publisherId: selectedOrg.publisher._id,
+          userHandle: handle,
+          role: inviteRole,
+        });
+      } else {
+        await createMemberInvite({
+          publisherId: selectedOrg.publisher._id,
+          userHandle: handle,
+          role: inviteRole,
+        });
+      }
+      setInviteDialogOpen(false);
+      setInviteHandle("");
+      setInviteRole("publisher");
+      toast.success(existingMember ? `Updated @${handle} role` : `Invitation sent to @${handle}`);
+    } catch (error) {
+      const message = getUserFacingConvexError(
+        error,
+        existingMember ? "Member role could not be updated." : "Invitation could not be sent.",
+      );
+      setInviteError(message);
+      toast.error(message);
+    } finally {
+      setIsCreatingInvite(false);
+    }
+  }
+
+  async function onRevokeInvite(invite: PublisherInvite) {
+    setRevokingInviteId(invite._id);
+    try {
+      await revokeMemberInvite({ inviteId: invite._id });
+      toast.success(`Invitation to @${invite.targetHandle} revoked`);
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Invitation could not be revoked."));
+    } finally {
+      setRevokingInviteId(null);
+    }
+  }
+
+  async function onAcceptInvite(invite: PublisherInvite) {
+    setRespondingInvite({ inviteId: invite._id, action: "accept" });
+    try {
+      await acceptMemberInvite({ inviteId: invite._id });
+      toast.success(`Joined @${invite.publisher.handle}`);
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Invitation could not be accepted."));
+    } finally {
+      setRespondingInvite(null);
+    }
+  }
+
+  async function onDeclineInvite(invite: PublisherInvite) {
+    setRespondingInvite({ inviteId: invite._id, action: "decline" });
+    try {
+      await declineMemberInvite({ inviteId: invite._id });
+      toast.success(`Invitation from @${invite.publisher.handle} declined`);
+    } catch (error) {
+      toast.error(getUserFacingConvexError(error, "Invitation could not be declined."));
+    } finally {
+      setRespondingInvite(null);
+    }
   }
 
   async function onConfigureGitHubSource(event: FormEvent) {
@@ -419,12 +708,44 @@ export function Settings() {
     if (!selectedSourcePublisher) return;
     const repo = parseGitHubRepoInput(githubRepo);
     if (!repo) return;
+    const requestedSourceFields = [
+      requestedSourceRepo,
+      requestedSourceExternalId,
+      requestedSourcePath,
+      requestedSourceCommit,
+      requestedSourceContentHash,
+    ];
+    const hasRequestedSource = requestedSourceFields.some((value) => value !== undefined);
+    const hasCompleteRequestedSource = requestedSourceFields.every(
+      (value) => typeof value === "string" && value.trim().length > 0,
+    );
+    if (hasRequestedSource && !hasCompleteRequestedSource) {
+      toast.error("This Claim link is incomplete. Return to the skill listing and try again.");
+      return;
+    }
+    const expectedSkillsShSource = hasCompleteRequestedSource
+      ? {
+          repo: requestedSourceRepo as string,
+          externalId: requestedSourceExternalId as string,
+          path: requestedSourcePath as string,
+          commit: requestedSourceCommit as string,
+          contentHash: requestedSourceContentHash as string,
+        }
+      : undefined;
     setIsSyncingSource(true);
     try {
       const result = await configureGitHubSource({
         ownerPublisherId: selectedSourcePublisher.publisher._id,
         repo,
+        ...(expectedSkillsShSource ? { expectedSkillsShSource } : {}),
       });
+      if (expectedSkillsShSource) {
+        await navigate({
+          to: "/settings",
+          search: { view: "githubSources" },
+          replace: true,
+        });
+      }
       setGithubRepo("");
       toast.success(formatGitHubSourceSyncToast(result?.stats));
     } catch (error) {
@@ -456,8 +777,100 @@ export function Settings() {
     }
   }
 
+  function renderCreateOrgDialog(trigger: ReactNode, idSuffix = "") {
+    return (
+      <Dialog
+        open={createOrgDialogOpen}
+        onOpenChange={(open) => {
+          setCreateOrgDialogOpen(open);
+          if (open) setCreateOrgError(null);
+        }}
+      >
+        <DialogTrigger asChild>{trigger}</DialogTrigger>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Create organization</DialogTitle>
+            <DialogDescription>Create an organization for your team</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-4">
+            <Field label="Handle" htmlFor={`settings-org-handle${idSuffix}`}>
+              <Input
+                id={`settings-org-handle${idSuffix}`}
+                disabled={isCreatingOrg}
+                value={orgHandle}
+                onChange={(event) => {
+                  setOrgHandle(event.target.value);
+                  setCreateOrgError(null);
+                }}
+                placeholder="@openclaw"
+              />
+            </Field>
+            <Field label="Display name" htmlFor={`settings-org-display-name${idSuffix}`}>
+              <Input
+                id={`settings-org-display-name${idSuffix}`}
+                disabled={isCreatingOrg}
+                value={orgDisplayName}
+                onChange={(event) => {
+                  setOrgDisplayName(event.target.value);
+                  setCreateOrgError(null);
+                }}
+                placeholder="OpenClaw"
+              />
+            </Field>
+          </div>
+          {createOrgError ? (
+            <p className="text-sm font-medium text-status-error-fg" role="alert">
+              {createOrgError}
+            </p>
+          ) : null}
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setCreateOrgDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="button"
+              disabled={!orgHandle.trim() || isCreatingOrg}
+              onClick={() => void onCreateOrg()}
+            >
+              {isCreatingOrg ? "Creating..." : "Create"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
     <main className="border-b border-[color:var(--line)] bg-[color:var(--bg)]">
+      <Dialog
+        open={orgDraftBlocker.status === "blocked"}
+        onOpenChange={(open) => {
+          if (!open) orgDraftBlocker.reset?.();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Discard unsaved organization changes?</DialogTitle>
+            <DialogDescription>
+              Leaving settings will discard your changes to @{selectedOrg?.publisher.handle}. Your
+              saved organization profile will not change.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => orgDraftBlocker.reset?.()}>
+              Keep editing
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={isUploadingOrgImage}
+              onClick={() => orgDraftBlocker.proceed?.()}
+            >
+              Discard changes
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <div
         className="mx-auto flex w-full flex-col gap-6 px-4 py-8 sm:px-6 sm:py-10 lg:px-6"
         style={
@@ -565,6 +978,7 @@ export function Settings() {
                     <Field label="Display name" htmlFor="settings-display-name">
                       <Input
                         id="settings-display-name"
+                        disabled={isSavingProfile}
                         value={displayName}
                         onChange={(event) => setDisplayName(event.target.value)}
                       />
@@ -572,6 +986,7 @@ export function Settings() {
                     <Field label="Bio" htmlFor="settings-bio">
                       <Textarea
                         id="settings-bio"
+                        disabled={isSavingProfile}
                         rows={5}
                         value={bio}
                         onChange={(event) => setBio(event.target.value)}
@@ -580,13 +995,13 @@ export function Settings() {
                     </Field>
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
                       {hasProfileChanges ? (
-                        <span className="text-sm font-semibold text-red-700 dark:text-red-300">
+                        <span className="text-sm font-semibold text-status-error-fg">
                           You have unsaved changes.
                         </span>
                       ) : null}
-                      <Button variant="primary" type="submit">
+                      <Button variant="primary" type="submit" loading={isSavingProfile}>
                         <Save size={16} />
-                        Save profile
+                        {isSavingProfile ? "Saving..." : "Save profile"}
                       </Button>
                     </div>
                   </form>
@@ -654,6 +1069,13 @@ export function Settings() {
               description="Publisher profiles and access."
             >
               <div className="flex flex-col gap-5">
+                <InvitationsBlock
+                  invites={myInvites}
+                  respondingInvite={respondingInvite}
+                  onAccept={(invite) => void onAcceptInvite(invite)}
+                  onDecline={(invite) => void onDeclineInvite(invite)}
+                />
+
                 {orgs.length > 0 ? (
                   <>
                     <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -700,74 +1122,12 @@ export function Settings() {
                           ))}
                         </SelectContent>
                       </Select>
-                      <Dialog
-                        open={createOrgDialogOpen}
-                        onOpenChange={(open) => {
-                          setCreateOrgDialogOpen(open);
-                          if (open) setCreateOrgError(null);
-                        }}
-                      >
-                        <DialogTrigger asChild>
-                          <Button variant="outline" type="button" className="h-12 sm:w-auto">
-                            <Plus size={16} />
-                            Add new org
-                          </Button>
-                        </DialogTrigger>
-                        <DialogContent>
-                          <DialogHeader>
-                            <DialogTitle>Create organization</DialogTitle>
-                            <DialogDescription>
-                              Create a publisher profile for a team or project.
-                            </DialogDescription>
-                          </DialogHeader>
-                          <div className="grid gap-4">
-                            <Field label="Handle" htmlFor="settings-org-handle">
-                              <Input
-                                id="settings-org-handle"
-                                value={orgHandle}
-                                onChange={(event) => {
-                                  setOrgHandle(event.target.value);
-                                  setCreateOrgError(null);
-                                }}
-                                placeholder="openclaw"
-                              />
-                            </Field>
-                            <Field label="Display name" htmlFor="settings-org-display-name">
-                              <Input
-                                id="settings-org-display-name"
-                                value={orgDisplayName}
-                                onChange={(event) => {
-                                  setOrgDisplayName(event.target.value);
-                                  setCreateOrgError(null);
-                                }}
-                                placeholder="OpenClaw"
-                              />
-                            </Field>
-                          </div>
-                          {createOrgError ? (
-                            <p
-                              className="text-sm font-medium text-red-600 dark:text-red-400"
-                              role="alert"
-                            >
-                              {createOrgError}
-                            </p>
-                          ) : null}
-                          <DialogFooter>
-                            <Button variant="ghost" onClick={() => setCreateOrgDialogOpen(false)}>
-                              Cancel
-                            </Button>
-                            <Button
-                              variant="primary"
-                              type="button"
-                              disabled={!orgHandle.trim() || isCreatingOrg}
-                              onClick={() => void onCreateOrg()}
-                            >
-                              <Building2 size={16} />
-                              {isCreatingOrg ? "Creating..." : "Create org"}
-                            </Button>
-                          </DialogFooter>
-                        </DialogContent>
-                      </Dialog>
+                      {renderCreateOrgDialog(
+                        <Button variant="outline" type="button" className="h-12 sm:w-auto">
+                          <Plus size={16} />
+                          Add new org
+                        </Button>,
+                      )}
                     </div>
 
                     {selectedOrg && selectedOrg.role !== "publisher" ? (
@@ -776,7 +1136,9 @@ export function Settings() {
                           <div className="flex min-w-0 w-full flex-col gap-5">
                             <div className="flex min-w-0 items-center gap-4">
                               <OrgLogo
-                                image={selectedOrgImage.trim() || undefined}
+                                image={
+                                  selectedOrgImagePreview ?? (selectedOrgImage.trim() || undefined)
+                                }
                                 name={selectedOrgDisplayName}
                                 handle={selectedOrg.publisher.handle}
                                 className="h-16 w-16"
@@ -807,27 +1169,133 @@ export function Settings() {
                               </Field>
                               <div className="flex min-w-0 items-center gap-2">
                                 <div className="min-w-0 flex-1">
-                                  <Field label="Avatar URL" htmlFor="settings-selected-org-image">
+                                  <Field label="Logo" htmlFor="settings-selected-org-image">
                                     <Input
                                       id="settings-selected-org-image"
-                                      value={selectedOrgImage}
-                                      onChange={(event) => setSelectedOrgImage(event.target.value)}
-                                      placeholder="https://example.com/logo.png"
+                                      type="file"
+                                      accept="image/png,image/jpeg,image/webp"
+                                      onChange={onOrgImageFileChange}
+                                      className="file:mr-3 file:rounded-[var(--radius-sm)] file:border-0 file:bg-[color:var(--surface-muted)] file:px-3 file:py-2 file:font-semibold file:text-[color:var(--ink)]"
                                     />
+                                    <p className="mt-1 text-xs text-[color:var(--ink-soft)]">
+                                      PNG, JPEG, or WebP up to 2 MB.
+                                    </p>
                                   </Field>
                                 </div>
-                                {selectedOrgImage ? (
+                                {selectedOrgImage || selectedOrgImageFile ? (
                                   <Button
                                     type="button"
                                     variant="ghost"
                                     size="icon-sm"
-                                    aria-label="Clear avatar URL"
+                                    aria-label="Remove logo"
                                     className="mt-6 shrink-0"
-                                    onClick={() => setSelectedOrgImage("")}
+                                    onClick={() => {
+                                      setSelectedOrgImage("");
+                                      setSelectedOrgImageFile(null);
+                                    }}
                                   >
                                     <X size={15} />
                                   </Button>
                                 ) : null}
+                              </div>
+                              <div className="lg:col-span-2">
+                                <Field
+                                  label="GitHub organization"
+                                  htmlFor="settings-selected-org-github"
+                                >
+                                  {githubOrgMemberships?.syncedAt ||
+                                  selectedOrg.publisher.githubOrgId ? (
+                                    <>
+                                      <div className="flex min-w-0 flex-col gap-2 sm:flex-row">
+                                        <Select
+                                          value={selectedGitHubOrgId || "__none__"}
+                                          onValueChange={(value) =>
+                                            setSelectedGitHubOrgId(
+                                              value === "__none__" ? "" : value,
+                                            )
+                                          }
+                                        >
+                                          <SelectTrigger
+                                            id="settings-selected-org-github"
+                                            className="h-11 min-w-0 flex-1"
+                                          >
+                                            <SelectValue placeholder="Select a GitHub organization" />
+                                          </SelectTrigger>
+                                          <SelectContent>
+                                            <SelectItem value="__none__">
+                                              No GitHub organization
+                                            </SelectItem>
+                                            {selectedOrg.publisher.githubOrgId &&
+                                            !(githubOrgMemberships?.memberships ?? []).some(
+                                              (membership) =>
+                                                membership.githubOrgId ===
+                                                selectedOrg.publisher.githubOrgId,
+                                            ) ? (
+                                              <SelectItem
+                                                value={selectedOrg.publisher.githubOrgId}
+                                                disabled
+                                              >
+                                                @{selectedOrg.publisher.githubHandle} · unavailable
+                                              </SelectItem>
+                                            ) : null}
+                                            {(githubOrgMemberships?.memberships ?? []).map(
+                                              (membership) => (
+                                                <SelectItem
+                                                  key={membership.githubOrgId}
+                                                  value={membership.githubOrgId}
+                                                  disabled={!githubOrgMembershipsFresh}
+                                                >
+                                                  <span className="flex min-w-0 items-center gap-2">
+                                                    <OrgLogoSmall
+                                                      image={membership.avatarUrl}
+                                                      name={membership.login}
+                                                      handle={membership.login}
+                                                      className="h-6 w-6"
+                                                    />
+                                                    <span className="truncate">
+                                                      @{membership.login} · {membership.role}
+                                                    </span>
+                                                  </span>
+                                                </SelectItem>
+                                              ),
+                                            )}
+                                          </SelectContent>
+                                        </Select>
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          className="h-11 shrink-0"
+                                          onClick={() => void onConnectGitHubOrganizations()}
+                                        >
+                                          <RefreshCw size={16} />
+                                          Refresh
+                                        </Button>
+                                      </div>
+                                      <p className="text-xs text-[color:var(--ink-soft)]">
+                                        {githubOrgMembershipsFresh
+                                          ? "Only organizations where your GitHub account is an active member are shown."
+                                          : "Reconnect GitHub to choose another organization. You can still remove the current link."}
+                                      </p>
+                                    </>
+                                  ) : (
+                                    <div className="flex min-w-0 flex-col items-start gap-2">
+                                      <Button
+                                        id="settings-selected-org-github"
+                                        type="button"
+                                        variant="outline"
+                                        aria-label="Connect GitHub organizations"
+                                        onClick={() => void onConnectGitHubOrganizations()}
+                                      >
+                                        <GitHubIcon size={16} />
+                                        Connect GitHub
+                                      </Button>
+                                      <p className="text-xs text-[color:var(--ink-soft)]">
+                                        GitHub will ask for read-only access to your organization
+                                        memberships.
+                                      </p>
+                                    </div>
+                                  )}
+                                </Field>
                               </div>
                               <div className="lg:col-span-2">
                                 <Field label="Bio" htmlFor="settings-selected-org-bio">
@@ -842,13 +1310,17 @@ export function Settings() {
                               </div>
                               <div className="flex flex-col gap-3 lg:col-span-2 lg:flex-row lg:items-center lg:justify-end">
                                 {hasOrgProfileChanges ? (
-                                  <span className="text-sm font-semibold text-red-700 dark:text-red-300">
+                                  <span className="text-sm font-semibold text-status-error-fg">
                                     You have unsaved changes.
                                   </span>
                                 ) : null}
-                                <Button type="button" onClick={() => void onSaveOrgProfile()}>
-                                  <Save size={16} />
-                                  Save changes
+                                <Button
+                                  type="button"
+                                  disabled={isUploadingOrgImage}
+                                  onClick={() => void onSaveOrgProfile()}
+                                >
+                                  {selectedOrgImageFile ? <Upload size={16} /> : <Save size={16} />}
+                                  {isUploadingOrgImage ? "Uploading..." : "Save changes"}
                                 </Button>
                               </div>
                             </div>
@@ -873,75 +1345,96 @@ export function Settings() {
                               </div>
                             </div>
                             <Dialog
-                              open={addMemberDialogOpen}
-                              onOpenChange={setAddMemberDialogOpen}
+                              open={inviteDialogOpen}
+                              onOpenChange={(open) => {
+                                if (isCreatingInvite) return;
+                                setInviteDialogOpen(open);
+                                if (open) {
+                                  setInviteError(null);
+                                } else {
+                                  setInviteHandle("");
+                                  setInviteRole("publisher");
+                                  setInviteError(null);
+                                }
+                              }}
                             >
                               <DialogTrigger asChild>
-                                <Button
-                                  type="button"
-                                  className="h-10 w-auto shrink-0 px-3 text-sm sm:h-11 sm:px-4"
-                                >
-                                  <Users size={16} />
-                                  Add member
+                                <Button variant="outline" type="button">
+                                  <UserPlus size={15} />
+                                  Invite member
                                 </Button>
                               </DialogTrigger>
                               <DialogContent>
                                 <DialogHeader>
-                                  <DialogTitle>Add member</DialogTitle>
+                                  <DialogTitle>Invite member</DialogTitle>
                                   <DialogDescription>
-                                    Give a user access to @{selectedOrg.publisher.handle}.
+                                    Send an invitation to @{selectedOrg.publisher.handle}. The
+                                    invitee accepts or declines from their settings.
                                   </DialogDescription>
                                 </DialogHeader>
                                 <div className="grid gap-4">
-                                  <Field label="User handle" htmlFor="settings-add-member">
+                                  <Field label="User handle" htmlFor="settings-invite-handle">
                                     <Input
-                                      id="settings-add-member"
-                                      value={memberHandle}
-                                      onChange={(event) => setMemberHandle(event.target.value)}
-                                      placeholder="@username"
+                                      id="settings-invite-handle"
+                                      disabled={isCreatingInvite}
+                                      value={inviteHandle}
+                                      onChange={(event) => {
+                                        setInviteHandle(event.target.value);
+                                        setInviteError(null);
+                                      }}
+                                      placeholder="user-handle"
                                     />
                                   </Field>
-                                  <Field label="Role" htmlFor="settings-member-role">
+                                  <Field label="Role" htmlFor="settings-invite-role">
                                     <Select
-                                      value={memberRole}
-                                      onValueChange={(value) =>
-                                        setMemberRole(value as "owner" | "admin" | "publisher")
-                                      }
+                                      disabled={isCreatingInvite}
+                                      value={inviteRole}
+                                      onValueChange={(value) => {
+                                        setInviteRole(value as PublisherInviteRole);
+                                        setInviteError(null);
+                                      }}
                                     >
-                                      <SelectTrigger id="settings-member-role">
+                                      <SelectTrigger id="settings-invite-role" aria-label="Role">
                                         <SelectValue />
                                       </SelectTrigger>
                                       <SelectContent>
                                         <SelectItem value="publisher">Publisher</SelectItem>
                                         <SelectItem value="admin">Admin</SelectItem>
-                                        <SelectItem value="owner">Owner</SelectItem>
+                                        {selectedOrg.role === "owner" ? (
+                                          <SelectItem value="owner">Owner</SelectItem>
+                                        ) : null}
                                       </SelectContent>
                                     </Select>
                                   </Field>
                                 </div>
+                                {inviteError ? (
+                                  <p
+                                    className="text-sm font-medium text-status-error-fg"
+                                    role="alert"
+                                  >
+                                    {inviteError}
+                                  </p>
+                                ) : null}
                                 <DialogFooter>
                                   <Button
                                     variant="ghost"
-                                    onClick={() => setAddMemberDialogOpen(false)}
+                                    disabled={isCreatingInvite}
+                                    onClick={() => setInviteDialogOpen(false)}
                                   >
                                     Cancel
                                   </Button>
                                   <Button
+                                    variant="primary"
                                     type="button"
-                                    disabled={!memberHandle.trim()}
-                                    onClick={() =>
-                                      void addOrgMember({
-                                        publisherId: selectedOrg.publisher._id,
-                                        userHandle: memberHandle,
-                                        role: memberRole,
-                                      }).then(() => {
-                                        setMemberHandle("");
-                                        setAddMemberDialogOpen(false);
-                                      })
+                                    disabled={
+                                      !inviteHandle.trim() ||
+                                      isCreatingInvite ||
+                                      orgMembers === undefined
                                     }
+                                    onClick={() => void onCreateInvite()}
                                   >
-                                    <Users size={16} />
-                                    Add member
+                                    <Send size={15} />
+                                    {isCreatingInvite ? "Sending..." : "Send invite"}
                                   </Button>
                                 </DialogFooter>
                               </DialogContent>
@@ -1012,25 +1505,35 @@ export function Settings() {
                           </div>
                         </SettingsBlock>
 
+                        <PendingInvitesBlock
+                          invites={pendingInvites}
+                          viewerRole={selectedOrg.role}
+                          revokingInviteId={revokingInviteId}
+                          onRevoke={(invite) => void onRevokeInvite(invite)}
+                        />
+
                         {selectedOrg.role === "owner" ? (
                           <SettingsBlock tone="danger">
                             <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                               <div className="flex min-w-0 items-center gap-3">
-                                <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-red-300/40 bg-red-500/10 text-red-700 dark:border-red-500/30 dark:text-red-300">
+                                <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--oc-radius-inset)] border border-status-error-fg/30 bg-status-error-bg text-status-error-fg">
                                   <ShieldAlert size={17} />
                                 </span>
                                 <div className="min-w-0">
-                                  <h3 className="text-sm font-bold text-red-700 dark:text-red-300">
+                                  <h3 className="text-sm font-bold text-status-error-fg">
                                     Delete organization
                                   </h3>
                                   <p className="text-sm text-[color:var(--ink-soft)]">
-                                    Hide this org and its published skills and plugins.
+                                    Permanently remove this org and its published skills and
+                                    plugins.
                                   </p>
                                 </div>
                               </div>
                               <Dialog
                                 open={deleteOrgDialogOpen}
-                                onOpenChange={setDeleteOrgDialogOpen}
+                                onOpenChange={(open) => {
+                                  if (!isDeletingOrg) setDeleteOrgDialogOpen(open);
+                                }}
                               >
                                 <DialogTrigger asChild>
                                   <Button variant="destructive" type="button" className="sm:w-auto">
@@ -1038,26 +1541,35 @@ export function Settings() {
                                     Delete organization
                                   </Button>
                                 </DialogTrigger>
-                                <DialogContent>
+                                <DialogContent showCloseButton={!isDeletingOrg}>
                                   <DialogHeader>
                                     <DialogTitle>Delete organization</DialogTitle>
                                     <DialogDescription>
-                                      Delete @{selectedOrg.publisher.handle}? Its skills and plugins
-                                      will be hidden from public pages and installs.
+                                      Permanently delete @{selectedOrg.publisher.handle} and its
+                                      published resources. This action cannot be undone.
                                     </DialogDescription>
                                   </DialogHeader>
+                                  <DeletionResourceSummary
+                                    inventory={deletionInventory}
+                                    emptyLabel="This organization has no published skills or plugins."
+                                  />
                                   <DialogFooter>
                                     <Button
                                       variant="ghost"
+                                      disabled={isDeletingOrg}
                                       onClick={() => setDeleteOrgDialogOpen(false)}
                                     >
                                       Cancel
                                     </Button>
                                     <Button
                                       variant="destructive"
+                                      disabled={deletionInventory === undefined || isDeletingOrg}
+                                      loading={isDeletingOrg}
                                       onClick={() => void onDeleteOrg()}
                                     >
-                                      Delete organization
+                                      {isDeletingOrg
+                                        ? "Deleting..."
+                                        : "Permanently delete organization"}
                                     </Button>
                                   </DialogFooter>
                                 </DialogContent>
@@ -1087,78 +1599,17 @@ export function Settings() {
                             Create organization
                           </h3>
                           <p className="text-sm text-[color:var(--ink-soft)]">
-                            Add a publisher profile for a team or project.
+                            Create an organization for your team
                           </p>
                         </div>
                       </div>
-                      <Dialog
-                        open={createOrgDialogOpen}
-                        onOpenChange={(open) => {
-                          setCreateOrgDialogOpen(open);
-                          if (open) setCreateOrgError(null);
-                        }}
-                      >
-                        <DialogTrigger asChild>
-                          <Button variant="primary" type="button" className="lg:w-auto">
-                            <Building2 size={16} />
-                            Create org
-                          </Button>
-                        </DialogTrigger>
-                        <DialogContent>
-                          <DialogHeader>
-                            <DialogTitle>Create organization</DialogTitle>
-                            <DialogDescription>
-                              Create a publisher profile for a team or project.
-                            </DialogDescription>
-                          </DialogHeader>
-                          <div className="grid gap-4">
-                            <Field label="Handle" htmlFor="settings-org-handle-empty">
-                              <Input
-                                id="settings-org-handle-empty"
-                                value={orgHandle}
-                                onChange={(event) => {
-                                  setOrgHandle(event.target.value);
-                                  setCreateOrgError(null);
-                                }}
-                                placeholder="openclaw"
-                              />
-                            </Field>
-                            <Field label="Display name" htmlFor="settings-org-display-name-empty">
-                              <Input
-                                id="settings-org-display-name-empty"
-                                value={orgDisplayName}
-                                onChange={(event) => {
-                                  setOrgDisplayName(event.target.value);
-                                  setCreateOrgError(null);
-                                }}
-                                placeholder="OpenClaw"
-                              />
-                            </Field>
-                          </div>
-                          {createOrgError ? (
-                            <p
-                              className="text-sm font-medium text-red-600 dark:text-red-400"
-                              role="alert"
-                            >
-                              {createOrgError}
-                            </p>
-                          ) : null}
-                          <DialogFooter>
-                            <Button variant="ghost" onClick={() => setCreateOrgDialogOpen(false)}>
-                              Cancel
-                            </Button>
-                            <Button
-                              variant="primary"
-                              type="button"
-                              disabled={!orgHandle.trim() || isCreatingOrg}
-                              onClick={() => void onCreateOrg()}
-                            >
-                              <Building2 size={16} />
-                              {isCreatingOrg ? "Creating..." : "Create org"}
-                            </Button>
-                          </DialogFooter>
-                        </DialogContent>
-                      </Dialog>
+                      {renderCreateOrgDialog(
+                        <Button variant="primary" type="button" className="lg:w-auto">
+                          <Building2 size={16} />
+                          Create org
+                        </Button>,
+                        "-empty",
+                      )}
                     </div>
                   </SettingsBlock>
                 ) : null}
@@ -1199,6 +1650,7 @@ export function Settings() {
                         onGithubRepoChange={setGithubRepo}
                         onConfigure={onConfigureGitHubSource}
                         isSyncing={isSyncingSource}
+                        requestedSourcePath={requestedSourcePath}
                       />
                     ) : (
                       <p className="rounded-[var(--radius-sm)] border border-[color:var(--line)] bg-[color:var(--surface-muted)]/25 p-3 text-sm text-[color:var(--ink-soft)]">
@@ -1270,8 +1722,8 @@ export function Settings() {
                 </SettingsBlock>
 
                 {newToken ? (
-                  <div className="flex flex-col gap-3 rounded-[var(--radius-md)] border border-amber-300/30 bg-amber-500/[0.06] p-4 dark:border-amber-500/25 dark:bg-amber-500/[0.08]">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-amber-800 dark:text-amber-300">
+                  <div className="flex flex-col gap-3 rounded-[var(--oc-radius-surface)] border border-status-warning-fg/30 bg-status-warning-bg p-4">
+                    <div className="flex items-center gap-2 text-sm font-semibold text-status-warning-fg">
                       <ShieldAlert size={16} />
                       Copy this token now — it will not be shown again.
                     </div>
@@ -1329,10 +1781,10 @@ export function Settings() {
                 <Dialog
                   open={Boolean(revokeTokenId)}
                   onOpenChange={(open) => {
-                    if (!open) setRevokeTokenId(null);
+                    if (!open && !isRevokingToken) setRevokeTokenId(null);
                   }}
                 >
-                  <DialogContent>
+                  <DialogContent showCloseButton={!isRevokingToken}>
                     <DialogHeader>
                       <DialogTitle>Revoke token</DialogTitle>
                       <DialogDescription>
@@ -1341,21 +1793,21 @@ export function Settings() {
                       </DialogDescription>
                     </DialogHeader>
                     <DialogFooter>
-                      <Button variant="ghost" onClick={() => setRevokeTokenId(null)}>
+                      <Button
+                        variant="ghost"
+                        disabled={isRevokingToken}
+                        onClick={() => setRevokeTokenId(null)}
+                      >
                         Cancel
                       </Button>
                       <Button
                         variant="destructive"
                         disabled={!revokeTokenId}
-                        onClick={() => {
-                          if (!revokeTokenId) return;
-                          void revokeToken({ tokenId: revokeTokenId }).then(() =>
-                            setRevokeTokenId(null),
-                          );
-                        }}
+                        loading={isRevokingToken}
+                        onClick={() => void onRevokeToken()}
                       >
                         <Trash2 size={16} />
-                        Revoke token
+                        {isRevokingToken ? "Revoking..." : "Revoke token"}
                       </Button>
                     </DialogFooter>
                   </DialogContent>
@@ -1396,34 +1848,39 @@ export function Settings() {
                         <DialogHeader>
                           <DialogTitle>Delete account</DialogTitle>
                           <DialogDescription>
-                            Delete your account permanently? This cannot be undone. Your personal
-                            skills and plugins will be hidden.
+                            This permanently deletes your account and eligible owned resources. This
+                            action cannot be undone.
                           </DialogDescription>
                         </DialogHeader>
+                        <DeletionResourceSummary
+                          inventory={deletionInventory}
+                          emptyLabel="No published skills or plugins are attached to your account."
+                        />
                         <DialogFooter>
                           <Button variant="ghost" onClick={() => setDeleteDialogOpen(false)}>
                             Cancel
                           </Button>
-                          <Button variant="destructive" onClick={() => void onDelete()}>
-                            Delete account
+                          <Button
+                            variant="destructive"
+                            disabled={deletionInventory === undefined}
+                            onClick={() => void onDelete()}
+                          >
+                            Permanently delete account
                           </Button>
                         </DialogFooter>
                       </DialogContent>
                     </Dialog>
                   </div>
 
-                  <div className="flex items-start gap-3 rounded-[var(--radius-sm)] border border-red-300/20 bg-red-500/[0.04] p-4 dark:border-red-500/20 dark:bg-red-500/[0.06]">
-                    <ShieldAlert
-                      size={18}
-                      className="mt-0.5 shrink-0 text-red-600 dark:text-red-400"
-                    />
+                  <div className="flex items-start gap-3 rounded-[var(--oc-radius-control)] border border-status-error-fg/25 bg-status-error-bg p-4">
+                    <ShieldAlert size={18} className="mt-0.5 shrink-0 text-status-error-fg" />
                     <div className="flex flex-col gap-1">
-                      <p className="text-sm font-semibold text-red-700 dark:text-red-300">
+                      <p className="text-sm font-semibold text-status-error-fg">
                         This will permanently delete your account
                       </p>
                       <p className="text-sm text-[color:var(--ink-soft)]">
-                        Your profile, starred skills, and API tokens will be removed. Personal
-                        publisher resources and orgs where you are the only owner will be hidden.
+                        Your profile, API tokens, personal publisher resources, and sole-owner org
+                        resources will be permanently removed.
                       </p>
                     </div>
                   </div>
@@ -1462,6 +1919,270 @@ function formatGitHubSourceSyncToast(
   return `GitHub source synced (${details.join(", ")})`;
 }
 
+function DeletionResourceSummary({
+  inventory,
+  emptyLabel,
+}: {
+  inventory: PublisherDeletionInventory[] | undefined;
+  emptyLabel: string;
+}) {
+  if (inventory === undefined) {
+    return (
+      <div className="rounded-[var(--oc-radius-control)] border border-status-error-fg/30 bg-status-error-bg px-3 py-3 text-sm text-[color:var(--ink-soft)]">
+        Loading published resources...
+      </div>
+    );
+  }
+
+  const totals = inventory.reduce(
+    (acc, entry) => {
+      acc.skills += entry.stats.skills;
+      acc.plugins += entry.stats.packages;
+      return acc;
+    },
+    { skills: 0, plugins: 0 },
+  );
+  const resources = inventory.flatMap((entry) =>
+    entry.publishedItems.map((item) => ({
+      ...item,
+      publisherHandle: entry.handle,
+    })),
+  );
+  const totalResources = totals.skills + totals.plugins;
+  const summary =
+    totalResources > 0
+      ? `${totals.skills} skill${totals.skills === 1 ? "" : "s"} and ${totals.plugins} plugin${
+          totals.plugins === 1 ? "" : "s"
+        } will be permanently deleted.`
+      : emptyLabel;
+
+  return (
+    <div className="overflow-hidden rounded-[var(--oc-radius-control)] border border-status-error-fg/30 bg-status-error-bg text-sm">
+      <div className="border-b border-status-error-fg/25 px-3 py-2">
+        <p className="font-semibold text-status-error-fg">Resources permanently deleted</p>
+        <p className="mt-1 text-[color:var(--ink-soft)]">{summary}</p>
+      </div>
+      {resources.length ? (
+        <div className="max-h-72 divide-y divide-red-300/25 overflow-auto dark:divide-red-500/20">
+          {resources.map((resource, index) => {
+            const Icon = resource.kind === "plugin" ? Package : Code;
+            return (
+              <div
+                key={`${resource.kind}:${resource.publisherHandle}:${resource.displayName}:${index}`}
+                className="flex min-w-0 items-start gap-3 bg-[color:var(--surface)]/80 px-3 py-2.5"
+              >
+                <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[color:var(--line)] bg-[color:var(--surface-muted)] text-[color:var(--ink-soft)]">
+                  <Icon size={15} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                    <p className="truncate font-semibold text-[color:var(--ink)]">
+                      {resource.displayName}
+                    </p>
+                    <Badge
+                      variant={resource.kind === "plugin" ? "review" : publishedSkillBadgeVariant}
+                      size="sm"
+                      className="w-fit shrink-0 capitalize"
+                    >
+                      {resource.kind}
+                    </Badge>
+                  </div>
+                  <p className="mt-1 truncate text-xs text-[color:var(--ink-soft)]">
+                    @{resource.publisherHandle}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <p className="bg-[color:var(--surface)]/80 px-3 py-3 text-sm text-[color:var(--ink-soft)]">
+          {emptyLabel}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function PendingInvitesBlock({
+  invites,
+  viewerRole,
+  revokingInviteId,
+  onRevoke,
+}: {
+  invites: PublisherInvite[] | undefined;
+  viewerRole: "owner" | "admin" | "publisher";
+  revokingInviteId: Id<"publisherInvites"> | null;
+  onRevoke: (invite: PublisherInvite) => void;
+}) {
+  if (!invites || invites.length === 0) return null;
+
+  return (
+    <SettingsBlock>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[color:var(--line)] bg-[color:var(--surface)] text-[color:var(--ink)]">
+            <Mail size={16} />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-bold text-[color:var(--ink)]">Pending invites</h3>
+              <span className="inline-flex h-5 items-center rounded-full border border-[color:var(--line)] bg-[color:var(--surface-muted)] px-2 text-[11px] font-semibold text-[color:var(--ink-soft)]">
+                {invites.length}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="divide-y divide-[color:var(--line)] overflow-hidden">
+        {invites.map((invite) => {
+          const targetDisplayName =
+            invite.targetUser?.displayName ?? invite.targetUser?.handle ?? invite.targetHandle;
+          const inviterLabel = invite.inviter?.handle ?? invite.inviter?.displayName ?? "unknown";
+          const isRevoking = revokingInviteId === invite._id;
+          const canRevoke = invite.role !== "owner" || viewerRole === "owner";
+          return (
+            <div key={invite._id} className="flex items-center justify-between gap-3 py-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <Avatar className="h-9 w-9 rounded-full">
+                  {invite.targetUser?.image ? (
+                    <AvatarImage src={invite.targetUser.image} alt={targetDisplayName} />
+                  ) : null}
+                  <AvatarFallback>
+                    {(targetDisplayName || "U").charAt(0).toUpperCase()}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="flex min-w-0 flex-col gap-1">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate pr-1 text-sm font-semibold text-[color:var(--ink)]">
+                      @{invite.targetHandle}
+                    </span>
+                    <Badge className="shrink-0 self-center px-2.5 py-0.5 text-fs-xs">
+                      {invite.role}
+                    </Badge>
+                  </div>
+                  <div className="truncate text-xs text-[color:var(--ink-soft)]">
+                    Invited by @{inviterLabel} · expires {formatShortDate(invite.expiresAt)}
+                  </div>
+                </div>
+              </div>
+              {canRevoke ? (
+                <div className="flex shrink-0 items-center">
+                  <Button
+                    variant="ghost"
+                    type="button"
+                    disabled={isRevoking}
+                    onClick={() => onRevoke(invite)}
+                  >
+                    {isRevoking ? "Revoking..." : "Revoke"}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </SettingsBlock>
+  );
+}
+
+function InvitationsBlock({
+  invites,
+  respondingInvite,
+  onAccept,
+  onDecline,
+}: {
+  invites: PublisherInvite[] | undefined;
+  respondingInvite: InviteResponseState | null;
+  onAccept: (invite: PublisherInvite) => void;
+  onDecline: (invite: PublisherInvite) => void;
+}) {
+  if (!invites || invites.length === 0) return null;
+
+  return (
+    <SettingsBlock>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-[color:var(--line)] bg-[color:var(--surface)] text-[color:var(--ink)]">
+            <Mail size={16} />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-bold text-[color:var(--ink)]">Invitations</h3>
+              <span className="inline-flex h-5 items-center rounded-full border border-[color:var(--line)] bg-[color:var(--surface-muted)] px-2 text-[11px] font-semibold text-[color:var(--ink-soft)]">
+                {invites.length}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="divide-y divide-[color:var(--line)] overflow-hidden">
+        {invites.map((invite) => {
+          const inviterLabel = invite.inviter?.handle ?? invite.inviter?.displayName ?? "unknown";
+          const responseAction =
+            respondingInvite?.inviteId === invite._id ? respondingInvite.action : null;
+          const isResponding = responseAction !== null;
+          return (
+            <div
+              key={invite._id}
+              className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <Avatar className="h-9 w-9 rounded-[var(--radius-sm)]">
+                  {invite.publisher.image ? (
+                    <AvatarImage src={invite.publisher.image} alt={invite.publisher.displayName} />
+                  ) : null}
+                  <AvatarFallback>
+                    {(invite.publisher.displayName || invite.publisher.handle || "O")
+                      .charAt(0)
+                      .toUpperCase()}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="flex min-w-0 flex-col gap-1">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="min-w-0 break-words pr-1 text-sm font-semibold text-[color:var(--ink)] sm:truncate">
+                      {invite.publisher.displayName || `@${invite.publisher.handle}`}
+                    </span>
+                    <Badge className="shrink-0 self-center px-2.5 py-0.5 text-fs-xs">
+                      {invite.role}
+                    </Badge>
+                  </div>
+                  <div className="break-words text-xs text-[color:var(--ink-soft)] sm:truncate">
+                    @{invite.publisher.handle} · invited by @{inviterLabel} · expires{" "}
+                    {formatShortDate(invite.expiresAt)}
+                  </div>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center justify-end gap-2">
+                <Button
+                  variant="ghost"
+                  type="button"
+                  disabled={isResponding}
+                  onClick={() => onDecline(invite)}
+                >
+                  <X size={15} />
+                  {responseAction === "decline" ? "Declining..." : "Decline"}
+                </Button>
+                <Button
+                  variant="primary"
+                  type="button"
+                  disabled={isResponding}
+                  onClick={() => onAccept(invite)}
+                >
+                  <Check size={15} />
+                  {responseAction === "accept" ? "Accepting..." : "Accept"}
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </SettingsBlock>
+  );
+}
+
 function SettingsSection({
   id,
   icon,
@@ -1498,8 +2219,8 @@ function SettingsSection({
               <span
                 className={`mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border ${
                   tone === "danger"
-                    ? "border-red-300/40 bg-red-500/10 text-red-700 dark:border-red-500/30 dark:text-red-300"
-                    : "border-[color:var(--line)] bg-[color:var(--surface-muted)] text-[color:var(--ink)]"
+                    ? "border-status-error-fg/30 bg-status-error-bg text-status-error-fg"
+                    : "border-[color:var(--oc-border-subtle)] bg-[color:var(--oc-bg-surface)] text-[color:var(--oc-text-primary)]"
                 }`}
               >
                 {icon}
@@ -1507,7 +2228,9 @@ function SettingsSection({
               <div className="min-w-0">
                 <h2
                   className={`font-display text-2xl font-black leading-none ${
-                    tone === "danger" ? "text-red-700 dark:text-red-300" : "text-[color:var(--ink)]"
+                    tone === "danger"
+                      ? "text-status-error-fg"
+                      : "text-[color:var(--oc-text-primary)]"
                   }`}
                 >
                   {title}
@@ -1536,7 +2259,7 @@ function SettingsBlock({
     <div
       className={`flex min-w-0 flex-col gap-4 rounded-[var(--radius-md)] border p-4 sm:p-5 ${
         tone === "danger"
-          ? "border-red-300/50 bg-red-500/[0.035] dark:border-red-500/35 dark:bg-red-500/[0.045]"
+          ? "border-status-error-fg/30 bg-status-error-bg"
           : "border-[color:var(--line)] bg-[color:var(--surface)]"
       } ${className}`}
     >
@@ -1660,7 +2383,7 @@ function GitHubSourceList({
                         >
                           <div className="min-w-0">
                             <Link
-                              to="/$owner/$slug"
+                              to="/$owner/skills/$slug"
                               params={{
                                 owner: source.ownerPublisher?.handle ?? "",
                                 slug: skill.slug,
@@ -1699,9 +2422,9 @@ function GitHubSourceList({
                   </div>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="destructive"
                     loading={deletingSourceId === source._id}
-                    className="shrink-0 border-red-500/45 text-red-700 hover:not-disabled:border-red-500 hover:not-disabled:bg-red-500/10 dark:border-red-500/35 dark:text-red-300"
+                    className="shrink-0"
                     onClick={() => onDeleteSource(source)}
                   >
                     Delete
@@ -1841,7 +2564,7 @@ function GitHubSourceHealth({ source }: { source: GitHubSkillSource }) {
         </GitHubSourceOverviewRow>
       </div>
       {needsAttention && latestError ? (
-        <p className="border-t border-[color:var(--line)] px-3 py-2 text-sm text-red-700 dark:text-red-300">
+        <p className="border-t border-[color:var(--oc-border-subtle)] px-3 py-2 text-sm text-status-error-fg">
           <span className="font-semibold">Latest error:</span> {latestError}
         </p>
       ) : null}
@@ -1859,7 +2582,7 @@ function GitHubSourceSyncIssues({ source }: { source: GitHubSkillSource }) {
         <span className="text-xs font-semibold uppercase tracking-[0.08em] text-[color:var(--ink-soft)]">
           Sync issues
         </span>
-        <span className="inline-flex h-5 items-center rounded-full border border-red-500/35 bg-red-500/10 px-2 text-[11px] font-semibold text-red-700 dark:text-red-300">
+        <span className="inline-flex h-5 items-center rounded-[var(--oc-radius-control)] border border-status-error-fg/30 bg-status-error-bg px-2 text-[11px] font-semibold text-status-error-fg">
           {issues.length}
         </span>
       </div>
@@ -1878,7 +2601,7 @@ function GitHubSourceSyncIssues({ source }: { source: GitHubSkillSource }) {
                 {formatGitHubSourceIssueKind(skill.kind)}
               </div>
             </div>
-            <div className="shrink-0 text-left text-xs font-semibold text-red-700 dark:text-red-300 sm:max-w-[40%] sm:text-right">
+            <div className="shrink-0 text-left text-xs font-semibold text-status-error-fg sm:max-w-[40%] sm:text-right">
               {skill.message}
             </div>
           </div>
@@ -1932,10 +2655,10 @@ function GitHubSourceOverviewRow({ label, children }: { label: string; children:
 function GitHubSourceStatusPill({ needsAttention }: { needsAttention: boolean }) {
   return (
     <span
-      className={`inline-flex h-6 items-center rounded-full border px-2.5 text-xs font-semibold ${
+      className={`inline-flex h-6 items-center rounded-[var(--oc-radius-control)] border px-2.5 text-xs font-semibold ${
         needsAttention
-          ? "border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300"
-          : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+          ? "border-status-error-fg/30 bg-status-error-bg text-status-error-fg"
+          : "border-status-success-fg/30 bg-status-success-bg text-status-success-fg"
       }`}
     >
       {needsAttention ? "Needs attention" : "Healthy"}
@@ -1951,6 +2674,7 @@ function GitHubSourceForm({
   onGithubRepoChange,
   onConfigure,
   isSyncing,
+  requestedSourcePath,
 }: {
   publisherOptions: PublisherMembership[];
   selectedPublisherId: string;
@@ -1959,6 +2683,7 @@ function GitHubSourceForm({
   onGithubRepoChange: (repo: string) => void;
   onConfigure: (event: FormEvent) => void;
   isSyncing: boolean;
+  requestedSourcePath?: string;
 }) {
   return (
     <form className="flex flex-col gap-3 sm:flex-row sm:items-end" onSubmit={onConfigure}>
@@ -1994,6 +2719,11 @@ function GitHubSourceForm({
           {isSyncing ? "Adding..." : "Add repo"}
         </Button>
       </div>
+      {requestedSourcePath ? (
+        <p className="text-xs text-[color:var(--ink-soft)] sm:basis-full">
+          Requested skill path: <code>{requestedSourcePath}</code>
+        </p>
+      ) : null}
     </form>
   );
 }
@@ -2072,7 +2802,11 @@ function TokenList({
                 <td className="py-4 align-middle">
                   <div className="flex min-w-0 items-center gap-3">
                     {token.revokedAt ? (
-                      <CircleX size={16} aria-hidden="true" className="shrink-0 text-red-500" />
+                      <CircleX
+                        size={16}
+                        aria-hidden="true"
+                        className="shrink-0 text-status-error-fg"
+                      />
                     ) : (
                       <Code
                         size={16}
@@ -2115,7 +2849,7 @@ function TokenList({
                       size="sm"
                       type="button"
                       onClick={() => onRevoke?.(token._id)}
-                      className="h-8 gap-2 px-0 text-xs text-red-700 hover:bg-transparent hover:text-red-800 dark:text-red-400 dark:hover:text-red-300"
+                      className="h-8 gap-2 px-0 text-xs text-status-error-fg hover:bg-transparent hover:opacity-80"
                     >
                       <Trash2 size={14} />
                       Revoke
@@ -2136,7 +2870,7 @@ function TokenList({
           >
             <div className="flex min-w-0 items-center gap-2">
               {token.revokedAt ? (
-                <CircleX size={16} aria-hidden="true" className="shrink-0 text-red-500" />
+                <CircleX size={16} aria-hidden="true" className="shrink-0 text-status-error-fg" />
               ) : (
                 <Code
                   size={16}
@@ -2189,7 +2923,7 @@ function TokenList({
                   size="sm"
                   type="button"
                   onClick={() => onRevoke?.(token._id)}
-                  className="h-8 gap-2 px-0 text-xs text-red-700 hover:bg-transparent hover:text-red-800 dark:text-red-400 dark:hover:text-red-300"
+                  className="h-8 gap-2 px-0 text-xs text-status-error-fg hover:bg-transparent hover:opacity-80"
                 >
                   <Trash2 size={14} />
                   Revoke
@@ -2225,6 +2959,14 @@ function Field({
   );
 }
 
+function GitHubIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.02c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.78 1.2 1.78 1.2 1.04 1.77 2.72 1.26 3.39.96.1-.75.4-1.26.74-1.55-2.57-.3-5.28-1.29-5.28-5.73 0-1.27.45-2.3 1.2-3.12-.12-.3-.52-1.48.11-3.08 0 0 .98-.31 3.16 1.19a10.9 10.9 0 0 1 5.75 0c2.18-1.5 3.16-1.19 3.16-1.19.63 1.6.23 2.78.11 3.08.75.82 1.2 1.85 1.2 3.12 0 4.46-2.71 5.43-5.3 5.72.42.36.79 1.07.79 2.16v3.02c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z" />
+    </svg>
+  );
+}
+
 function useActiveSettingsView() {
   const navigate = useNavigate({ from: "/settings" });
   const search = useSearch({ from: "/settings" });
@@ -2246,7 +2988,19 @@ function useActiveSettingsView() {
     void navigate({ search: { view } });
   };
 
-  return { activeView, navigateToView };
+  return {
+    activeView,
+    navigateToView,
+    ownerHandle: typeof search.ownerHandle === "string" ? search.ownerHandle : undefined,
+    repo: typeof search.repo === "string" ? search.repo : undefined,
+    sourceRepo: typeof search.sourceRepo === "string" ? search.sourceRepo : undefined,
+    sourceExternalId:
+      typeof search.sourceExternalId === "string" ? search.sourceExternalId : undefined,
+    sourcePath: typeof search.sourcePath === "string" ? search.sourcePath : undefined,
+    sourceCommit: typeof search.sourceCommit === "string" ? search.sourceCommit : undefined,
+    sourceContentHash:
+      typeof search.sourceContentHash === "string" ? search.sourceContentHash : undefined,
+  };
 }
 
 function formatShortDate(value: number) {
@@ -2261,4 +3015,8 @@ function formatShortDate(value: number) {
   } catch {
     return String(value);
   }
+}
+
+function normalizeSettingsHandle(handle: string | null | undefined) {
+  return handle?.trim().replace(/^@+/, "").toLowerCase() ?? "";
 }

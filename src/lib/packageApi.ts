@@ -1,45 +1,66 @@
+import { createIsomorphicFn } from "@tanstack/react-start";
 import type {
+  PackageAigAnalysis,
+  PackageSkillSpectorAnalysis,
   ApiV1PackageResponse,
-  PackageCapabilitySummary,
+  ApiV1PackageVersionListResponse,
   PackageCompatibility,
+  PackageFamily,
+  PackageListItem as WirePackageListItem,
+  PackageEndorAnalysis,
+  PluginManifestSummary,
   PackageVerificationSummary,
+  TemplateDependencyInventory,
+  TemplateManifestSummary,
+  WorkflowPublication,
 } from "clawhub-schema";
 import { ApiRoutes } from "clawhub-schema/routes";
-import { hasOwnProperty } from "./hasOwnProperty";
+import { ConvexHttpClient } from "convex/browser";
+import type { Infer } from "convex/values";
+import { api } from "../../convex/_generated/api";
+import type { PublicPackageDocLike } from "../../convex/lib/packageReadProjection";
+import { getPluginBrowseSnapshotKind } from "../../convex/lib/pluginBrowseSnapshot";
+import type { llmAnalysisValidator } from "../../convex/schema";
+import { publicApiUrl } from "./publicApiUrl";
+import {
+  fetchInitialPublicPluginCatalog,
+  fetchInitialPublicPluginCategory,
+} from "./publicPluginBrowse";
 import { getRequiredRuntimeEnv, getRuntimeEnv } from "./runtimeEnv";
+import { getPublicClawHubSiteUrl } from "./site";
 
-export type PackageListItem = {
-  name: string;
-  displayName: string;
-  family: "skill" | "code-plugin" | "bundle-plugin";
-  runtimeId?: string | null;
-  channel: "official" | "community" | "private";
-  isOfficial: boolean;
-  summary?: string | null;
-  ownerHandle?: string | null;
-  createdAt: number;
-  updatedAt: number;
-  latestVersion?: string | null;
-  capabilityTags?: string[];
-  executesCode?: boolean;
+export type PackageListItem<
+  Family extends "skill" | "code-plugin" | "bundle-plugin" | "template" =
+    | "skill"
+    | "code-plugin"
+    | "bundle-plugin",
+> = Omit<WirePackageListItem, "family" | "verificationTier"> & {
+  family: Family;
+  iconAssetUrl?: string;
   verificationTier?: string | null;
-  stats?: {
-    downloads: number;
-    installs: number;
-    stars: number;
-    versions: number;
-  };
 };
 
-export type PackageDetailResponse = ApiV1PackageResponse;
+export type PackageDetailResponse = ApiV1PackageResponse & {
+  /** Optional wire field. A present but invalid display projection must fail closed. */
+  templateInventory?: unknown;
+  /** The verified release contains retired v1 grammar: original-file display only. */
+  templateDisplayOnly?: true;
+  /** Opt-in exact-release projection. Older registries return ordinary metadata. */
+  templateRelease?: {
+    version: string;
+    contents: string | null;
+    llmAnalysis: NonNullable<PackageVersionDetail["version"]>["llmAnalysis"] | null;
+  };
+};
 
 export type PackageVersionDetail = {
   package: {
     name: string;
     displayName: string;
-    family: "skill" | "code-plugin" | "bundle-plugin";
+    family: "skill" | "code-plugin" | "bundle-plugin" | "template";
   } | null;
   version: {
+    endorAnalysis?: PackageEndorAnalysis | null;
     version: string;
     createdAt: number;
     changelog: string;
@@ -51,138 +72,34 @@ export type PackageVersionDetail = {
       contentType?: string;
     }>;
     compatibility?: PackageCompatibility | null;
-    capabilities?: PackageCapabilitySummary | null;
+    pluginManifestSummary?: PluginManifestSummary | null;
+    templateManifestSummary?: TemplateManifestSummary | null;
+    templateInventory?: TemplateDependencyInventory;
     verification?: PackageVerificationSummary | null;
-    artifact?: {
-      kind: "legacy-zip" | "npm-pack";
-      sha256?: string;
-      size?: number;
-      format?: string;
-      npmIntegrity?: string;
-      npmShasum?: string;
-      npmTarballName?: string;
-      npmUnpackedSize?: number;
-      npmFileCount?: number;
-    } | null;
+    publication?: WorkflowPublication;
+    artifact?: NonNullable<PublicPackageDocLike["artifact"]> | null;
+    /** @deprecated Compatibility hash for exact /download ZIP bytes. Use artifact.sha256. */
     sha256hash?: string | null;
-    vtAnalysis?: {
-      status: string;
-      verdict?: string;
-      analysis?: string;
-      source?: string;
-      checkedAt: number;
-    } | null;
-    skillSpectorAnalysis?: {
-      status: string;
-      score?: number;
-      severity?: string;
-      recommendation?: string;
-      issueCount: number;
-      issues: Array<{
-        issueId: string;
-        category?: string;
-        pattern?: string;
-        severity: string;
-        confidence?: number;
-        file?: string;
-        startLine?: number;
-        endLine?: number;
-        explanation: string;
-        remediation?: string;
-        finding?: string;
-        codeSnippet?: string;
-      }>;
-      scannerVersion?: string;
-      summary?: string;
-      error?: string;
-      checkedAt: number;
-    } | null;
-    llmAnalysis?: {
-      status: string;
-      verdict?: string;
-      confidence?: string;
-      summary?: string;
-      dimensions?: Array<{
-        name: string;
-        label: string;
-        rating: string;
-        detail: string;
-      }>;
-      guidance?: string;
-      findings?: string;
-      agenticRiskFindings?: Array<{
-        categoryId: string;
-        categoryLabel: string;
-        riskBucket:
-          | "abnormal_behavior_control"
-          | "permission_boundary"
-          | "sensitive_data_protection";
-        status: "none" | "note" | "concern";
-        severity: string;
-        confidence: "high" | "medium" | "low";
-        evidence?: {
-          path: string;
-          snippet: string;
-          explanation: string;
-        };
-        userImpact: string;
-        recommendation: string;
-      }>;
-      riskSummary?: {
-        abnormal_behavior_control: {
-          status: "none" | "note" | "concern";
-          summary: string;
-          highestSeverity?: string;
-        };
-        permission_boundary: {
-          status: "none" | "note" | "concern";
-          summary: string;
-          highestSeverity?: string;
-        };
-        sensitive_data_protection: {
-          status: "none" | "note" | "concern";
-          summary: string;
-          highestSeverity?: string;
-        };
-      };
-      model?: string;
-      checkedAt: number;
-    } | null;
-    staticScan?: {
-      status: string;
-      reasonCodes: string[];
-      findings: Array<{
-        code: string;
-        severity: string;
-        file: string;
-        line: number;
-        message: string;
-        evidence: string;
-      }>;
-      summary: string;
-      engineVersion: string;
-      checkedAt: number;
-    } | null;
+    skillSpectorAnalysis?: PackageSkillSpectorAnalysis | null;
+    aigAnalysis?: PackageAigAnalysis | null;
+    llmAnalysis?: Infer<typeof llmAnalysisValidator> | null;
   } | null;
 };
 
-type PluginFamily = "code-plugin" | "bundle-plugin";
-type PackageCatalogSort = "updated" | "downloads";
+type PackageCatalogSort = "updated" | "recommended" | "downloads" | "trending";
 
 type PluginCatalogResult = {
   items: PackageListItem[];
   nextCursor: string | null;
-};
-
-type PackageCatalogBrowseResponse = {
-  items: PackageListItem[];
-  nextCursor: string | null;
+  totalCount?: number | null;
 };
 
 type PackageApiErrorOptions = {
   status: number;
   retryAfterSeconds?: number | null;
 };
+
+type PackageApiViewerMode = "request" | "anonymous";
 
 export class PackageApiError extends Error {
   status: number;
@@ -206,49 +123,8 @@ function normalizeApiPath(path: string) {
   return path.startsWith("/") ? path : `/${path}`;
 }
 
-function resolveAbsoluteBaseUrl(...candidates: Array<string | undefined>) {
-  for (const candidate of candidates) {
-    const value = candidate?.trim();
-    if (!value) continue;
-    try {
-      return new URL(value).toString();
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
 async function packageApiUrl(path: string) {
-  const normalizedPath = normalizeApiPath(path);
-  if (typeof window !== "undefined") {
-    // In production, Vercel rewrites /api/* to the Convex site, so relative
-    // paths work. In local dev, Nitro intercepts the request before Vite's
-    // proxy, so we must use the Convex site URL directly.
-    const convexClientBaseUrl = resolveAbsoluteBaseUrl(
-      getRuntimeEnv("VITE_CONVEX_SITE_URL"),
-      getRuntimeEnv("VITE_CONVEX_URL"),
-    );
-    if (
-      convexClientBaseUrl &&
-      (window.location.hostname === "localhost" ||
-        window.location.hostname === "127.0.0.1" ||
-        window.location.hostname === "0.0.0.0")
-    ) {
-      return new URL(normalizedPath, convexClientBaseUrl);
-    }
-    return new URL(normalizedPath, window.location.origin);
-  }
-  // On the server (SSR / loader), always use the Convex site URL directly.
-  // In production, Vercel rewrites /api/* but SSR loaders run server-side
-  // where the rewrite doesn't apply. Using getRequestUrl() would loop back
-  // into TanStack Start / Nitro, which rejects non-HTML requests.
-  const base =
-    resolveAbsoluteBaseUrl(
-      getRuntimeEnv("VITE_CONVEX_SITE_URL"),
-      getRuntimeEnv("VITE_CONVEX_URL"),
-    ) ?? getRequiredRuntimeEnv("VITE_CONVEX_URL");
-  return new URL(normalizedPath, base);
+  return publicApiUrl(path);
 }
 
 export function getPackageDownloadPath(name: string, version?: string | null) {
@@ -265,51 +141,85 @@ export function getPackageArtifactDownloadPath(name: string, version: string) {
   );
 }
 
-async function getForwardedHeaders() {
-  if (typeof window !== "undefined" || !import.meta.env.SSR) return {};
-  try {
-    const serverRuntimeModule = "@tanstack/react-start/server";
-    const { getRequestHeaders } = (await import(/* @vite-ignore */ serverRuntimeModule)) as {
-      getRequestHeaders: () => Headers;
-    };
-    const requestHeaders = getRequestHeaders();
-    const headers: Record<string, string> = {};
-    const cookie = requestHeaders.get("cookie");
-    const authorization = requestHeaders.get("authorization");
-    const clientIpHeaders = [
-      "cf-connecting-ip",
-      "x-forwarded-for",
-      "x-real-ip",
-      "fly-client-ip",
-    ] as const;
-    if (cookie) headers.cookie = cookie;
-    if (authorization) headers.authorization = authorization;
-    for (const headerName of clientIpHeaders) {
-      const value = requestHeaders.get(headerName);
-      if (value) headers[headerName] = value;
+const getForwardedHeaders = createIsomorphicFn()
+  .server(async (viewerMode: PackageApiViewerMode): Promise<Record<string, string>> => {
+    try {
+      // Keep the import visible to the server bundler: deployed artifacts do not
+      // include application dependencies for a Vite-ignored runtime import.
+      const { getRequestHeaders } = await import("@tanstack/react-start/server");
+      const requestHeaders = getRequestHeaders();
+      const headers: Record<string, string> = {};
+      const cookie = requestHeaders.get("cookie");
+      const authorization = requestHeaders.get("authorization");
+      const clientIpHeaders = [
+        "x-vercel-forwarded-for",
+        "cf-connecting-ip",
+        "x-forwarded-for",
+        "x-real-ip",
+        "fly-client-ip",
+      ] as const;
+      if (viewerMode === "request") {
+        if (cookie) headers.cookie = cookie;
+        if (authorization) headers.authorization = authorization;
+      }
+      for (const headerName of clientIpHeaders) {
+        const value = requestHeaders.get(headerName);
+        if (value) headers[headerName] = value;
+      }
+      return headers;
+    } catch {
+      return {};
     }
-    return headers;
-  } catch {
-    return {};
-  }
-}
+  })
+  .client(async (_viewerMode: PackageApiViewerMode): Promise<Record<string, string>> => ({}));
 
-async function packageFetch(url: URL, accept: string, signal?: AbortSignal) {
-  const forwarded = await getForwardedHeaders();
+const fetchPackageResponse = createIsomorphicFn()
+  .server(async (url: string, init: RequestInit, viewerMode: PackageApiViewerMode) => {
+    const requestUrl = new URL(url);
+    if (
+      viewerMode === "anonymous" &&
+      getRuntimeEnv("VITE_CLAWHUB_DEPLOY_ENV") === "production" &&
+      getPluginBrowseSnapshotKind(requestUrl)
+    ) {
+      // A native fetch reaches the CDN; Nitro's internal dispatch bypasses it.
+      const edgeUrl = new URL(
+        `${requestUrl.pathname}${requestUrl.search}`,
+        getPublicClawHubSiteUrl(),
+      );
+      return fetch(edgeUrl.toString(), init);
+    }
+    const { serverFetch } = await import("nitro/app");
+    // Nitro routes locally by path, even for absolute URLs. Our API proxy adds
+    // edge identity instead of following Convex redirects through Vercel protection.
+    return serverFetch(url, init);
+  })
+  .client((url: string, init: RequestInit, _viewerMode: PackageApiViewerMode) => fetch(url, init));
+
+async function packageFetch(
+  url: URL,
+  accept: string,
+  signal?: AbortSignal,
+  viewerMode: PackageApiViewerMode = "request",
+) {
+  const forwarded = await getForwardedHeaders(viewerMode);
   const isSameOrigin = typeof window !== "undefined" && url.origin === window.location.origin;
-  return await fetch(url.toString(), {
-    method: "GET",
-    // Only send credentials for same-origin requests (production Vercel
-    // rewrite). Cross-origin requests to the Convex site URL don't need
-    // cookies, and `credentials: "include"` is rejected when the server
-    // responds with `Access-Control-Allow-Origin: *`.
-    credentials: isSameOrigin ? "include" : "omit",
-    headers: {
-      Accept: accept,
-      ...forwarded,
+  return await fetchPackageResponse(
+    url.toString(),
+    {
+      method: "GET",
+      // Only send credentials for same-origin requests (production Vercel
+      // rewrite). Cross-origin requests to the Convex site URL don't need
+      // cookies, and `credentials: "include"` is rejected when the server
+      // responds with `Access-Control-Allow-Origin: *`.
+      credentials: viewerMode === "request" && isSameOrigin ? "include" : "omit",
+      headers: {
+        Accept: accept,
+        ...forwarded,
+      },
+      signal,
     },
-    signal,
-  });
+    viewerMode,
+  );
 }
 
 function parseRetryAfterSeconds(value: string | null): number | null {
@@ -351,130 +261,195 @@ function normalizePackageApiErrorBody(status: number, body: string) {
   return body || `Request failed with status ${status}`;
 }
 
-async function fetchJson<T>(url: URL, signal?: AbortSignal): Promise<T> {
-  const response = await packageFetch(url, "application/json", signal);
+async function fetchJson<T>(
+  url: URL,
+  signal?: AbortSignal,
+  viewerMode?: PackageApiViewerMode,
+): Promise<T> {
+  const response = await packageFetch(url, "application/json", signal, viewerMode);
   if (!response.ok) throw await createPackageApiError(response);
   return (await response.json()) as T;
 }
 
-export async function fetchPackages(params: {
-  q?: string;
-  cursor?: string;
-  family?: "skill" | "code-plugin" | "bundle-plugin";
-  isOfficial?: boolean;
-  featured?: boolean;
-  executesCode?: boolean;
-  capabilityTag?: string;
-  category?: string;
-  sort?: PackageCatalogSort;
-  limit?: number;
-  signal?: AbortSignal;
-}) {
-  if (params.q?.trim()) {
-    const url = await packageApiUrl(`${ApiRoutes.packages}/search`);
-    url.searchParams.set("q", params.q.trim());
-    if (typeof params.limit === "number") url.searchParams.set("limit", String(params.limit));
-    if (params.family) url.searchParams.set("family", params.family);
-    if (typeof params.isOfficial === "boolean") {
-      url.searchParams.set("isOfficial", String(params.isOfficial));
-    }
-    if (params.featured) url.searchParams.set("featured", "true");
-    if (typeof params.executesCode === "boolean") {
-      url.searchParams.set("executesCode", String(params.executesCode));
-    }
-    if (params.capabilityTag) url.searchParams.set("capabilityTag", params.capabilityTag);
-    if (params.category) url.searchParams.set("category", params.category);
-    return await fetchJson<{
-      results: Array<{
-        score: number;
-        package: PackageListItem;
-      }>;
-    }>(url, params.signal);
+async function fetchFastCategorySnapshot(url: URL, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const abortFromNavigation = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abortFromNavigation, { once: true });
+  // Preserve fast CDN hits without waiting seconds for a cold HTTP origin.
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Category cache request timed out", "TimeoutError"));
+  }, 250);
+  try {
+    return await fetchJson<PluginCatalogResult>(url, controller.signal, "anonymous");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abortFromNavigation);
   }
+}
 
-  const route =
-    params.family === "code-plugin"
-      ? ApiRoutes.codePlugins
-      : params.family === "bundle-plugin"
-        ? ApiRoutes.bundlePlugins
-        : ApiRoutes.packages;
-  const url = await packageApiUrl(route);
-  if (params.cursor) url.searchParams.set("cursor", params.cursor);
-  if (typeof params.limit === "number") url.searchParams.set("limit", String(params.limit));
-  if (params.family === "skill") url.searchParams.set("family", "skill");
-  if (typeof params.isOfficial === "boolean") {
-    url.searchParams.set("isOfficial", String(params.isOfficial));
+const TEMPLATE_PAGE_SIZE = 20;
+
+// A newly started Convex deployment can accept reads before its ranked search
+// index is ready. Repeat only this idempotent query, never a mutation or a 429.
+const SEARCH_RETRY_DELAYS_MS = [100, 300, 700];
+
+function waitForSearchRetry(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+async function readRankedTemplates<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await read();
+    } catch (error) {
+      const delay = SEARCH_RETRY_DELAYS_MS[attempt];
+      if (!(error instanceof PackageApiError) || error.status !== 503 || delay === undefined)
+        throw error;
+      const retryAfterMs = (error.retryAfterSeconds ?? 0) * 1000;
+      // Leave longer outages visible rather than holding navigation for a server-directed delay.
+      if (retryAfterMs > 2000) throw error;
+      await waitForSearchRetry(Math.max(delay, retryAfterMs), signal);
+    }
   }
-  if (params.featured) url.searchParams.set("featured", "true");
-  if (typeof params.executesCode === "boolean") {
-    url.searchParams.set("executesCode", String(params.executesCode));
+}
+
+function requireTemplateSummary(item: PackageListItem<PackageFamily>): PackageListItem<"template"> {
+  if (item.family !== "template") throw new Error("Unexpected family in Template catalog");
+  return { ...item, family: item.family };
+}
+
+export async function fetchTemplateCatalog(params: {
+  q?: string;
+  category?: string;
+  cursor?: string;
+  /** Rows to request; defaults to the Template catalog page size. */
+  limit?: number;
+  signal: AbortSignal;
+}): Promise<{ items: PackageListItem<"template">[]; nextCursor: string | null }> {
+  params.signal.throwIfAborted();
+  const limit = params.limit ?? TEMPLATE_PAGE_SIZE;
+  // These public queries use the same catalog implementations as the package HTTP
+  // router, without loading the compatibility router or making another service hop.
+  const client = new ConvexHttpClient(getRequiredRuntimeEnv("VITE_CONVEX_URL"), {
+    fetch: async (input, init) => {
+      const response = await fetch(input, { ...init, signal: params.signal, credentials: "omit" });
+      if (response.status === 429 || response.status === 503)
+        throw await createPackageApiError(response);
+      return response;
+    },
+  });
+  const filters = { family: "template" as const, category: params.category };
+  const query = params.q?.trim();
+  const legacyPrefix = "legacy-template-category:" + params.category + ":";
+  const legacyCategoryPage = !query && params.category && params.cursor?.startsWith(legacyPrefix);
+  if ((query || params.category) && !legacyCategoryPage) {
+    try {
+      const page = await readRankedTemplates(
+        () =>
+          client.query(api.templateCatalogPage.get, {
+            q: query || undefined,
+            category: params.category,
+            cursor: params.cursor,
+            limit,
+          }),
+        params.signal,
+      );
+      return { items: page.items.map(requireTemplateSummary), nextCursor: page.nextCursor };
+    } catch (error) {
+      // Only a positively absent capability can use the older registry. Never
+      // reinterpret an invalid ranked cursor as a new first page.
+      if (
+        params.cursor ||
+        !(error instanceof Error) ||
+        !error.message.includes("Could not find public function for 'templateCatalogPage:get'")
+      )
+        throw error;
+    }
   }
-  if (params.capabilityTag) url.searchParams.set("capabilityTag", params.capabilityTag);
-  if (params.category) url.searchParams.set("category", params.category);
-  if (params.sort) url.searchParams.set("sort", params.sort);
-  return await fetchJson<{ items: PackageListItem[]; nextCursor: string | null }>(
-    url,
-    params.signal,
-  );
+  if (query) {
+    const results = await readRankedTemplates(
+      () =>
+        client.query(api.packages.searchPublic, {
+          ...filters,
+          query,
+          limit,
+        }),
+      params.signal,
+    );
+    return {
+      items: results.map((entry) => requireTemplateSummary(entry.package)),
+      nextCursor: null,
+    };
+  }
+  const page = await client.query(api.packages.listPublicPage, {
+    ...filters,
+    sort: params.category ? undefined : "downloads",
+    paginationOpts: {
+      cursor: legacyCategoryPage
+        ? params.cursor!.slice(legacyPrefix.length)
+        : (params.cursor ?? null),
+      numItems: limit,
+    },
+  });
+  return {
+    items: page.page.map(requireTemplateSummary),
+    nextCursor: page.isDone ? null : (params.category ? legacyPrefix : "") + page.continueCursor,
+  };
 }
 
 export async function fetchPluginCatalog(params: {
   q?: string;
+  searchSource?: "clawhub-web";
   cursor?: string;
-  family?: PluginFamily;
   isOfficial?: boolean;
   featured?: boolean;
-  executesCode?: boolean;
+  createdAfter?: number;
   category?: string;
+  topic?: string;
+  officialFirst?: boolean;
+  curated?: boolean;
+  excludedScanStatuses?: Array<"clean" | "suspicious" | "malicious" | "pending" | "not-run">;
   sort?: PackageCatalogSort;
   limit?: number;
   signal?: AbortSignal;
+  viewerMode?: PackageApiViewerMode;
 }): Promise<PluginCatalogResult> {
-  if (params.family) {
-    const response = await fetchPackages({
-      q: params.q,
-      cursor: params.cursor,
-      family: params.family,
-      isOfficial: params.isOfficial,
-      featured: params.featured,
-      executesCode: params.executesCode,
-      category: params.category,
-      sort: params.sort,
-      limit: params.limit,
-      signal: params.signal,
-    });
-    if (hasOwnProperty(response, "results") && Array.isArray(response.results)) {
-      return {
-        items: response.results.map((entry) => entry?.package).filter(Boolean),
-        nextCursor: null,
-      };
-    }
-
-    const browseResponse = response as PackageCatalogBrowseResponse;
-    return {
-      items: browseResponse?.items ?? [],
-      nextCursor: browseResponse?.nextCursor ?? null,
-    };
-  }
-
   if (params.q?.trim()) {
     const url = await packageApiUrl(`${ApiRoutes.plugins}/search`);
     url.searchParams.set("q", params.q.trim());
+    if (params.searchSource) url.searchParams.set("searchSource", params.searchSource);
     if (typeof params.limit === "number") url.searchParams.set("limit", String(params.limit));
     if (typeof params.isOfficial === "boolean") {
       url.searchParams.set("isOfficial", String(params.isOfficial));
     }
     if (params.featured) url.searchParams.set("featured", "true");
-    if (typeof params.executesCode === "boolean") {
-      url.searchParams.set("executesCode", String(params.executesCode));
+    if (typeof params.createdAfter === "number") {
+      url.searchParams.set("createdAfter", String(params.createdAfter));
     }
     if (params.category) url.searchParams.set("category", params.category);
+    if (params.topic) url.searchParams.set("topic", params.topic);
+    if (params.excludedScanStatuses?.length) {
+      url.searchParams.set("excludeScanStatus", params.excludedScanStatuses.join(","));
+    }
     const response = await fetchJson<{
       results?: Array<{
         score: number;
         package: PackageListItem;
       }>;
-    }>(url, params.signal);
+    }>(url, params.signal, params.viewerMode);
     return {
       items: (response?.results ?? []).map((entry) => entry?.package).filter(Boolean),
       nextCursor: null,
@@ -488,20 +463,75 @@ export async function fetchPluginCatalog(params: {
     url.searchParams.set("isOfficial", String(params.isOfficial));
   }
   if (params.featured) url.searchParams.set("featured", "true");
-  if (typeof params.executesCode === "boolean") {
-    url.searchParams.set("executesCode", String(params.executesCode));
-  }
   if (params.category) url.searchParams.set("category", params.category);
+  if (params.topic) url.searchParams.set("topic", params.topic);
+  if (params.officialFirst) url.searchParams.set("officialFirst", "true");
+  if (params.curated && !params.q?.trim()) url.searchParams.set("curated", "true");
+  if (params.excludedScanStatuses?.length) {
+    url.searchParams.set("excludeScanStatus", params.excludedScanStatuses.join(","));
+  }
   if (params.sort) url.searchParams.set("sort", params.sort);
-  const result = await fetchJson<PluginCatalogResult>(url, params.signal);
+  const snapshotKind = params.viewerMode === "anonymous" ? getPluginBrowseSnapshotKind(url) : null;
+  if (snapshotKind === "category") {
+    try {
+      const result = await fetchFastCategorySnapshot(url, params.signal);
+      return {
+        items: result?.items ?? [],
+        nextCursor: result?.nextCursor ?? null,
+        totalCount: result?.totalCount ?? null,
+      };
+    } catch (error) {
+      if (params.signal?.aborted || isRateLimitedPackageApiError(error)) throw error;
+    }
+  }
+  if (snapshotKind) {
+    try {
+      const result =
+        snapshotKind === "category"
+          ? await fetchInitialPublicPluginCategory(url.searchParams.get("category")!, params.signal)
+          : await fetchInitialPublicPluginCatalog(params.signal);
+      return {
+        items: result.items,
+        nextCursor: result.nextCursor,
+        totalCount: result.totalCount ?? null,
+      };
+    } catch (error) {
+      if (params.signal?.aborted) throw error;
+      // Retain the HTTP path during deployment skew or a failed public read.
+    }
+  }
+  const result = await fetchJson<PluginCatalogResult>(url, params.signal, params.viewerMode);
   return {
     items: result?.items ?? [],
     nextCursor: result?.nextCursor ?? null,
+    totalCount: result?.totalCount ?? null,
   };
 }
 
-export async function fetchPackageDetail(name: string): Promise<PackageDetailResponse> {
+export async function fetchPackageDetail(
+  name: string,
+  view?: "template-detail" | "template-inventory",
+): Promise<PackageDetailResponse> {
   const url = await packageApiUrl(`${ApiRoutes.packages}/${encodeURIComponent(name)}`);
+  if (view === "template-inventory") {
+    url.searchParams.set("inventoryFallback", "website");
+    if (typeof window === "undefined") {
+      // SSR knows whether this request is carrying viewer credentials. Never probe a denied
+      // public inventory and then retry the same release using a more privileged read.
+      const headers = await getForwardedHeaders("request");
+      url.searchParams.set(
+        "view",
+        headers.authorization || headers.cookie ? "template-detail" : view,
+      );
+    } else {
+      // Same-origin visits let the web proxy inspect HttpOnly cookies. Direct cross-origin dev
+      // reads are always anonymous (packageFetch uses credentials:omit for those).
+      url.searchParams.set(
+        "view",
+        url.origin === window.location.origin ? "website-template" : view,
+      );
+    }
+  } else if (view) url.searchParams.set("view", view);
   const response = await packageFetch(url, "application/json");
   if (response.status === 404) {
     return { package: null, owner: null };
@@ -510,31 +540,57 @@ export async function fetchPackageDetail(name: string): Promise<PackageDetailRes
   return (await response.json()) as PackageDetailResponse;
 }
 
+export async function fetchPackageVersions(
+  name: string,
+  options?: {
+    cursor?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<ApiV1PackageVersionListResponse> {
+  const url = await packageApiUrl(`${ApiRoutes.packages}/${encodeURIComponent(name)}/versions`);
+  if (options?.cursor) url.searchParams.set("cursor", options.cursor);
+  if (typeof options?.limit === "number") url.searchParams.set("limit", String(options.limit));
+  return await fetchJson<ApiV1PackageVersionListResponse>(url, options?.signal);
+}
+
 export async function fetchPackageVersion(
   name: string,
   version: string,
+  options?: { throwOnError?: boolean },
 ): Promise<PackageVersionDetail | null> {
   try {
     const url = await packageApiUrl(
       `${ApiRoutes.packages}/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`,
     );
     return await fetchJson<PackageVersionDetail>(url);
-  } catch {
-    // Return null on API error to prevent SSR crashes
+  } catch (error) {
+    // Exact-release audit pages distinguish a missing release from a retryable
+    // registry failure. Keep other callers' existing best-effort SSR behavior.
+    if (options?.throwOnError && !(error instanceof PackageApiError && error.status === 404)) {
+      throw error;
+    }
     return null;
   }
 }
 
-export async function fetchPackageReadme(
+export async function fetchPackageFile(
   name: string,
+  path: string,
   version?: string | null,
 ): Promise<string | null> {
   const url = await packageApiUrl(`${ApiRoutes.packages}/${encodeURIComponent(name)}/file`);
-  url.searchParams.set("path", "README.md");
+  url.searchParams.set("path", path);
+  url.searchParams.set("preview", "1");
   if (version) url.searchParams.set("version", version);
   const response = await packageFetch(url, "text/plain");
   if (response.ok) return await response.text();
-  if (response.status === 403 || response.status === 404 || response.status === 423) {
+  if (
+    response.status === 403 ||
+    response.status === 404 ||
+    response.status === 415 ||
+    response.status === 423
+  ) {
     return null;
   }
   throw await createPackageApiError(response);

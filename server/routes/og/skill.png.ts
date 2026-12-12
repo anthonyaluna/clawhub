@@ -1,17 +1,16 @@
-import { Resvg } from "@resvg/resvg-wasm";
 import { defineEventHandler, getQuery, getRequestHost, setHeader } from "h3";
-import { fetchImageDataUrl } from "../../og/fetchImageDataUrl";
+import { fetchImageDataUrl, fetchPublisherProfileImageDataUrl } from "../../og/fetchImageDataUrl";
 import { fetchSkillOgMeta } from "../../og/fetchSkillOgMeta";
-import { formatOgStat } from "../../og/formatOgStats";
+import { resolveOgDownloadsDisplay } from "../../og/formatOgStats";
 import {
   ensureResvgWasm,
-  FONT_MONO,
-  FONT_SANS,
   getFontBuffers,
   getMarkDataUrl,
   getWatermarkDataUrl,
 } from "../../og/ogAssets";
+import { cleanString, getApiBase } from "../../og/ogRequest";
 import { pngResponse } from "../../og/pngResponse";
+import { buildOgDownloadsStat } from "../../og/registryOgSvg";
 import { buildSkillOgSvg } from "../../og/skillOgSvg";
 
 type OgQuery = {
@@ -21,26 +20,11 @@ type OgQuery = {
   title?: string;
   description?: string;
   downloads?: string;
+  installs?: string;
   audit?: string;
   avatar?: string;
   v?: string;
 };
-
-function cleanString(value: unknown) {
-  if (typeof value !== "string") return "";
-  return value.trim();
-}
-
-function getApiBase(eventHost: string | null) {
-  const direct = process.env.VITE_CONVEX_SITE_URL?.trim();
-  if (direct) return direct;
-
-  const site = process.env.SITE_URL?.trim() || process.env.VITE_SITE_URL?.trim();
-  if (site) return site;
-
-  if (eventHost) return `https://${eventHost}`;
-  return "https://clawhub.ai";
-}
 
 export default defineEventHandler(async (event) => {
   const query = getQuery(event) as OgQuery;
@@ -54,13 +38,14 @@ export default defineEventHandler(async (event) => {
   const versionFromQuery = cleanString(query.version);
   const titleFromQuery = cleanString(query.title);
   const descriptionFromQuery = cleanString(query.description);
-  const downloadsFromQuery = cleanString(query.downloads);
   const auditFromQuery = cleanString(query.audit);
   const avatarFromQuery = cleanString(query.avatar);
 
   const needFetch =
     !titleFromQuery || !descriptionFromQuery || !ownerFromQuery || !versionFromQuery;
-  const meta = needFetch ? await fetchSkillOgMeta(slug, getApiBase(getRequestHost(event))) : null;
+  const meta = needFetch
+    ? await fetchSkillOgMeta(slug, getApiBase(getRequestHost(event)), ownerFromQuery || undefined)
+    : null;
 
   const owner = ownerFromQuery || meta?.owner || "";
   const version = versionFromQuery || meta?.version || "";
@@ -83,12 +68,19 @@ export default defineEventHandler(async (event) => {
     getWatermarkDataUrl(),
     ensureResvgWasm().then(() => getFontBuffers()),
   ]);
-  const avatarDataUrl = await fetchImageDataUrl(avatarFromQuery || meta?.ownerImage);
+  const skillIconDataUrl = avatarFromQuery
+    ? null
+    : await fetchPublisherProfileImageDataUrl(meta?.icon);
+  const avatarDataUrl = avatarFromQuery
+    ? await fetchImageDataUrl(avatarFromQuery)
+    : (skillIconDataUrl ?? (await fetchPublisherProfileImageDataUrl(meta?.ownerImage)));
 
   const svg = buildSkillOgSvg({
     markDataUrl,
     watermarkDataUrl,
     avatarDataUrl,
+    avatarShape: skillIconDataUrl ? "rounded" : "circle",
+    avatarFit: skillIconDataUrl ? "contain" : "cover",
     title,
     description,
     ownerLabel,
@@ -99,24 +91,10 @@ export default defineEventHandler(async (event) => {
       target: slug,
     },
     stats: [
-      {
-        value: downloadsFromQuery || formatOgStat(meta?.stats.downloads),
-        label: "Downloads",
-      },
+      buildOgDownloadsStat(resolveOgDownloadsDisplay(query, meta?.stats.downloads)),
       { value: auditLabel.replace(/^Audit\s+/i, ""), label: "Audit" },
     ],
   });
 
-  const resvg = new Resvg(svg, {
-    fitTo: { mode: "width", value: 1200 },
-    font: {
-      fontBuffers,
-      defaultFontFamily: FONT_SANS,
-      sansSerifFamily: FONT_SANS,
-      monospaceFamily: FONT_MONO,
-    },
-  });
-  const png = resvg.render().asPng();
-  resvg.free();
-  return pngResponse(png, cacheKey);
+  return pngResponse(svg, fontBuffers, cacheKey, { mode: "width", value: 1200 });
 });

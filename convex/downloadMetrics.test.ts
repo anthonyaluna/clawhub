@@ -1,35 +1,29 @@
 /* @vitest-environment node */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createMockDb } from "../src/__tests__/helpers/convexDb";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 import {
   __test,
   pruneDownloadMetricDedupesInternal,
   recordDownloadMetricInternal,
 } from "./downloadMetrics";
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
+const recordDownloadMetricHandler = getTestHandler<
+  {
+    target: { kind: "skill"; id: string } | { kind: "package"; id: string };
+    identityKind: "user" | "ip";
+    identityHash: string;
+    dayStart: number;
+    occurredAt?: number;
+  },
+  void
+>(recordDownloadMetricInternal);
 
-const recordDownloadMetricHandler = (
-  recordDownloadMetricInternal as unknown as WrappedHandler<
-    {
-      target: { kind: "skill"; id: string } | { kind: "package"; id: string };
-      identityKind: "user" | "ip";
-      identityHash: string;
-      dayStart: number;
-      occurredAt?: number;
-    },
-    void
-  >
-)._handler;
-
-const pruneDownloadMetricDedupesHandler = (
-  pruneDownloadMetricDedupesInternal as unknown as WrappedHandler<
-    Record<string, never>,
-    { deleted: number; hasMore: boolean }
-  >
-)._handler;
+const pruneDownloadMetricDedupesHandler = getTestHandler<
+  Record<string, never>,
+  { deleted: number; hasMore: boolean }
+>(pruneDownloadMetricDedupesInternal);
 
 function makeQueryBuilder() {
   const builder = {
@@ -67,13 +61,10 @@ function makeDb(
   const delete_ = vi.fn();
   return {
     db: {
+      ...createMockDb(),
       query,
-      get: vi.fn(),
       insert,
-      patch: vi.fn(),
-      replace: vi.fn(),
       delete: delete_,
-      normalizeId: vi.fn(),
       system: {
         get: vi.fn(),
         query: vi.fn(),
@@ -89,6 +80,7 @@ function makeDb(
 describe("download metric helpers", () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
 
   it("uses a day bucket for download dedupe", () => {
@@ -96,7 +88,8 @@ describe("download metric helpers", () => {
     expect(__test.getDayStart(86_400_000)).toBe(86_400_000);
   });
 
-  it("prefers user identity and falls back to IP identity", () => {
+  it("prefers user identity and rejects unverified IP identity", () => {
+    vi.stubEnv("TRUST_FORWARDED_IPS", "true");
     const request = new Request("https://example.com", {
       headers: { "cf-connecting-ip": "203.0.113.10" },
     });
@@ -105,10 +98,7 @@ describe("download metric helpers", () => {
       identityKind: "user",
       identityValue: "users:one",
     });
-    expect(__test.getDownloadIdentity(request, null)).toEqual({
-      identityKind: "ip",
-      identityValue: "203.0.113.10",
-    });
+    expect(__test.getDownloadIdentity(request, null)).toBeNull();
   });
 
   it("does not create a metering identity when user and IP are missing", () => {
@@ -227,14 +217,38 @@ describe("download metric helpers", () => {
     expect(result).toEqual({ deleted: 2, hasMore: false });
     expect(indexCalls[0]?.table).toBe("downloadMetricDedupes");
     expect(indexCalls[0]?.indexName).toBe("by_day");
-    expect(take).toHaveBeenCalledWith(200);
+    expect(take).toHaveBeenCalledWith(500);
     expect(delete_).toHaveBeenCalledWith("downloadMetricDedupes:one");
     expect(delete_).toHaveBeenCalledWith("downloadMetricDedupes:two");
   });
 
+  it("prunes stale package install metric dedupe rows after download rows", async () => {
+    vi.setSystemTime(30 * 86_400_000);
+    const { db, delete_, indexCalls } = makeDb(
+      {},
+      {
+        packageInstallMetricDedupes: [
+          { _id: "packageInstallMetricDedupes:one" },
+          { _id: "packageInstallMetricDedupes:two" },
+        ],
+      },
+    );
+
+    const result = await pruneDownloadMetricDedupesHandler({ db }, {});
+
+    expect(result).toEqual({ deleted: 2, hasMore: false });
+    expect(indexCalls.map((call) => call.table)).toEqual([
+      "downloadMetricDedupes",
+      "packageInstallMetricDedupes",
+    ]);
+    expect(indexCalls[1]?.indexName).toBe("by_day");
+    expect(delete_).toHaveBeenCalledWith("packageInstallMetricDedupes:one");
+    expect(delete_).toHaveBeenCalledWith("packageInstallMetricDedupes:two");
+  });
+
   it("reschedules stale dedupe pruning when one bounded batch fills", async () => {
     vi.setSystemTime(30 * 86_400_000);
-    const rows = Array.from({ length: 200 }, (_, index) => ({
+    const rows = Array.from({ length: 500 }, (_, index) => ({
       _id: `downloadMetricDedupes:${index}`,
     }));
     const { db, delete_ } = makeDb({}, { downloadMetricDedupes: rows });
@@ -242,8 +256,8 @@ describe("download metric helpers", () => {
 
     const result = await pruneDownloadMetricDedupesHandler({ db, scheduler: { runAfter } }, {});
 
-    expect(result).toEqual({ deleted: 200, hasMore: true });
-    expect(delete_).toHaveBeenCalledTimes(200);
+    expect(result).toEqual({ deleted: 500, hasMore: true });
+    expect(delete_).toHaveBeenCalledTimes(500);
     expect(runAfter).toHaveBeenCalledWith(0, expect.anything(), {});
   });
 });

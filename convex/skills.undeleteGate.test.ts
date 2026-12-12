@@ -1,24 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 
 vi.mock("@convex-dev/auth/server", () => ({
   getAuthUserId: vi.fn(),
   authTables: {},
 }));
 
-import { setSkillSoftDeletedInternal } from "./skills";
+import { getAuthUserId } from "@convex-dev/auth/server";
+import { setOwnedSkillSoftDeleted, setSkillSoftDeletedInternal } from "./skills";
 
-type WrappedHandler<TArgs> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<unknown>;
-};
-
-const setSkillSoftDeletedInternalHandler = (
-  setSkillSoftDeletedInternal as unknown as WrappedHandler<{
-    userId: string;
-    slug: string;
-    deleted: boolean;
-    reason?: string;
-  }>
-)._handler;
+const setSkillSoftDeletedInternalHandler = getTestHandler<{
+  userId: string;
+  slug: string;
+  deleted: boolean;
+  reason?: string;
+}>(setSkillSoftDeletedInternal);
+const setOwnedSkillSoftDeletedHandler = getTestHandler<{
+  skillId: string;
+}>(setOwnedSkillSoftDeleted);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -59,6 +58,7 @@ function makeCtx({
     get: vi.fn(async (id: string) => {
       if (id === actor._id) return actor;
       if (hiddenBy && id === hiddenBy._id) return hiddenBy;
+      if (skill && id === skill._id) return skill;
       return null;
     }),
     query: vi.fn((table: string) => {
@@ -73,6 +73,11 @@ function makeCtx({
       if (table === "skillEmbeddings") {
         return {
           withIndex: () => ({ collect: async () => [] }),
+        };
+      }
+      if (table === "skillSlugAliases") {
+        return {
+          withIndex: () => ({ take: async () => [], unique: async () => null }),
         };
       }
       if (table === "publisherMembers") {
@@ -100,6 +105,97 @@ function makeCtx({
 }
 
 describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
+  it("allows direct owners to delete through the public owner settings mutation", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:owner" as never);
+    const skill = makeSkill({
+      moderationStatus: "active",
+      softDeletedAt: undefined,
+      hiddenAt: undefined,
+      hiddenBy: undefined,
+      moderationReason: undefined,
+    });
+    const { ctx, patch } = makeCtx({
+      skill,
+      actor: { _id: "users:owner", role: "user" },
+    });
+
+    await expect(
+      setOwnedSkillSoftDeletedHandler(ctx, {
+        skillId: "skills:1",
+      }),
+    ).resolves.toEqual({ ok: true, slugReservedUntil: now + 30 * 24 * 60 * 60 * 1000 });
+
+    expect(patch).toHaveBeenCalledWith(
+      "skills:1",
+      expect.objectContaining({
+        moderationStatus: "hidden",
+        hiddenBy: "users:owner",
+        unpublishedSlugReservedUntil: now + 30 * 24 * 60 * 60 * 1000,
+      }),
+    );
+  });
+
+  it("rejects non-owner moderators through the public owner settings mutation", async () => {
+    vi.mocked(getAuthUserId).mockResolvedValue("users:mod" as never);
+    const skill = makeSkill({
+      moderationStatus: "active",
+      softDeletedAt: undefined,
+      hiddenAt: undefined,
+      hiddenBy: undefined,
+      moderationReason: undefined,
+    });
+    const { ctx, patch, insert } = makeCtx({
+      skill,
+      actor: { _id: "users:mod", role: "moderator" },
+    });
+
+    await expect(
+      setOwnedSkillSoftDeletedHandler(ctx, {
+        skillId: "skills:1",
+      }),
+    ).rejects.toThrow(/forbidden/i);
+
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it("allows org admins to delete org-owned skills through the public owner settings mutation", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.mocked(getAuthUserId).mockResolvedValue("users:org-admin" as never);
+    const skill = makeSkill({
+      ownerUserId: "users:creator",
+      ownerPublisherId: "publishers:org",
+      moderationStatus: "active",
+      softDeletedAt: undefined,
+      hiddenAt: undefined,
+      hiddenBy: undefined,
+      moderationReason: undefined,
+    });
+    const { ctx, patch } = makeCtx({
+      skill,
+      actor: { _id: "users:org-admin", role: "user" },
+      membership: { _id: "publisherMembers:1", role: "admin" },
+    });
+
+    await expect(
+      setOwnedSkillSoftDeletedHandler(ctx, {
+        skillId: "skills:1",
+      }),
+    ).resolves.toEqual({ ok: true, slugReservedUntil: now + 30 * 24 * 60 * 60 * 1000 });
+
+    expect(patch).toHaveBeenCalledWith(
+      "skills:1",
+      expect.objectContaining({
+        moderationStatus: "hidden",
+        hiddenBy: "users:org-admin",
+        unpublishedSlugReservedUntil: now + 30 * 24 * 60 * 60 * 1000,
+      }),
+    );
+  });
+
   it("allows org publisher admins to restore org-admin hidden skills", async () => {
     const skill = makeSkill({
       ownerUserId: "users:creator",
@@ -251,64 +347,6 @@ describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
   // undefined` here would trap owners who delete a normal freshly-published
   // skill and then try to undelete it. The gate must only deny on reasons
   // that describe a system/admin-originated hide.
-  it("allows owner undelete when skill carries benign pending.scan reason (freshly-published owner delete)", async () => {
-    const skill = makeSkill({
-      moderationReason: "pending.scan",
-      hiddenBy: "users:owner",
-    });
-    const { ctx, patch, insert } = makeCtx({
-      skill,
-      actor: { _id: "users:owner", role: "user" },
-    });
-
-    await expect(
-      setSkillSoftDeletedInternalHandler(ctx, {
-        userId: "users:owner",
-        slug: "demo",
-        deleted: false,
-      }),
-    ).resolves.toEqual({ ok: true });
-
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        moderationStatus: "active",
-        softDeletedAt: undefined,
-      }),
-    );
-    expect(insert).toHaveBeenCalledWith(
-      "auditLogs",
-      expect.objectContaining({ action: "skill.undelete", actorUserId: "users:owner" }),
-    );
-  });
-
-  it("allows owner undelete when skill carries benign scanner.aggregate.clean reason", async () => {
-    const skill = makeSkill({
-      moderationReason: "scanner.aggregate.clean",
-      hiddenBy: "users:owner",
-    });
-    const { ctx, patch } = makeCtx({
-      skill,
-      actor: { _id: "users:owner", role: "user" },
-    });
-
-    await expect(
-      setSkillSoftDeletedInternalHandler(ctx, {
-        userId: "users:owner",
-        slug: "demo",
-        deleted: false,
-      }),
-    ).resolves.toEqual({ ok: true });
-
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        moderationStatus: "active",
-        softDeletedAt: undefined,
-      }),
-    );
-  });
-
   // BLOCKER regression: a moderator restore (`setSoftDeleted` with
   // deleted=false) clears `hiddenBy` but does NOT clear `moderationReason`,
   // so a row can carry a stale "auto.reports" reason while being
@@ -316,63 +354,55 @@ describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
   // hide is owner-initiated (hiddenBy === owner) and a later self-undelete
   // must be allowed — the stale historical reason must not create a sticky
   // 403 that requires moderator intervention.
-  it("allows owner undelete when hiddenBy === owner even though stale moderationReason is auto.reports", async () => {
-    const skill = makeSkill({
-      moderationReason: "auto.reports",
-      hiddenBy: "users:owner",
+  for (const { name, reason } of [
+    {
+      name: "allows owner undelete when skill carries benign pending.scan reason (freshly-published owner delete)",
+      reason: "pending.scan",
+    },
+    {
+      name: "allows owner undelete when skill carries benign scanner.aggregate.clean reason",
+      reason: "scanner.aggregate.clean",
+    },
+    {
+      name: "allows owner undelete when hiddenBy === owner even though stale moderationReason is auto.reports",
+      reason: "auto.reports",
+    },
+    {
+      name: "allows owner undelete when hiddenBy === owner even though stale moderationReason is manual.report",
+      reason: "manual.report",
+    },
+  ] as const) {
+    it(name, async () => {
+      const skill = makeSkill({
+        moderationReason: reason,
+        hiddenBy: "users:owner",
+      });
+      const { ctx, patch, insert } = makeCtx({
+        skill,
+        actor: { _id: "users:owner", role: "user" },
+      });
+
+      await expect(
+        setSkillSoftDeletedInternalHandler(ctx, {
+          userId: "users:owner",
+          slug: "demo",
+          deleted: false,
+        }),
+      ).resolves.toEqual({ ok: true });
+
+      expect(patch).toHaveBeenCalledWith(
+        "skills:1",
+        expect.objectContaining({
+          moderationStatus: "active",
+          softDeletedAt: undefined,
+        }),
+      );
+      expect(insert).toHaveBeenCalledWith(
+        "auditLogs",
+        expect.objectContaining({ action: "skill.undelete", actorUserId: "users:owner" }),
+      );
     });
-    const { ctx, patch, insert } = makeCtx({
-      skill,
-      actor: { _id: "users:owner", role: "user" },
-    });
-
-    await expect(
-      setSkillSoftDeletedInternalHandler(ctx, {
-        userId: "users:owner",
-        slug: "demo",
-        deleted: false,
-      }),
-    ).resolves.toEqual({ ok: true });
-
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        moderationStatus: "active",
-        softDeletedAt: undefined,
-      }),
-    );
-    expect(insert).toHaveBeenCalledWith(
-      "auditLogs",
-      expect.objectContaining({ action: "skill.undelete", actorUserId: "users:owner" }),
-    );
-  });
-
-  it("allows owner undelete when hiddenBy === owner even though stale moderationReason is manual.report", async () => {
-    const skill = makeSkill({
-      moderationReason: "manual.report",
-      hiddenBy: "users:owner",
-    });
-    const { ctx, patch } = makeCtx({
-      skill,
-      actor: { _id: "users:owner", role: "user" },
-    });
-
-    await expect(
-      setSkillSoftDeletedInternalHandler(ctx, {
-        userId: "users:owner",
-        slug: "demo",
-        deleted: false,
-      }),
-    ).resolves.toEqual({ ok: true });
-
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        moderationStatus: "active",
-        softDeletedAt: undefined,
-      }),
-    );
-  });
+  }
 
   // Data hygiene: when the owner self-deletes a skill that carried a stale
   // moderation reason (e.g. left over from a previous moderator restore),
@@ -591,7 +621,7 @@ describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
     );
   });
 
-  it("allows admin to undelete moderator-hidden skill", async () => {
+  it("rejects admin restore when suspicious scanner state cannot be reconstructed", async () => {
     const skill = makeSkill({ moderationReason: "scanner.vt.suspicious" });
     const { ctx, patch } = makeCtx({
       skill,
@@ -604,15 +634,35 @@ describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
         slug: "demo",
         deleted: false,
       }),
-    ).resolves.toEqual({ ok: true });
+    ).rejects.toThrow("scanner state cannot be reconstructed");
 
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({ moderationStatus: "active" }),
-    );
+    expect(patch).not.toHaveBeenCalled();
   });
 
-  it("lets moderators unhide scanner-blocked skills as a manual clean override", async () => {
+  it("rejects admin restore when a clean-looking skill references a missing scanner source", async () => {
+    const skill = makeSkill({
+      latestVersionId: "skillVersions:missing",
+      moderationStatus: "active",
+      moderationVerdict: "clean",
+      moderationReason: "manual.override.okay",
+    });
+    const { ctx, patch } = makeCtx({
+      skill,
+      actor: { _id: "users:admin", role: "admin" },
+    });
+
+    await expect(
+      setSkillSoftDeletedInternalHandler(ctx, {
+        userId: "users:admin",
+        slug: "demo",
+        deleted: false,
+      }),
+    ).rejects.toThrow("scanner state cannot be reconstructed");
+
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("does not let a moderator note clear a scanner malware block", async () => {
     const now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockReturnValue(now);
     const skill = makeSkill({
@@ -638,107 +688,106 @@ describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
         deleted: false,
         reason: "VT false positive; reanalysis clean",
       }),
-    ).resolves.toEqual({ ok: true });
+    ).rejects.toThrow("scanner state cannot be reconstructed");
 
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        softDeletedAt: undefined,
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  for (const { name, ownerRole } of [
+    {
+      name: "still allows owner to soft-delete (deleted=true) their own skill regardless of gate",
+      ownerRole: "user",
+    },
+    {
+      name: "returns a slug reservation when an elevated owner soft-deletes their own skill",
+      ownerRole: "admin",
+    },
+  ] as const) {
+    it(name, async () => {
+      const now = 1_700_000_000_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      const skill = makeSkill({
         moderationStatus: "active",
-        moderationReason: "manual.override.clean",
-        moderationFlags: undefined,
-        moderationVerdict: "clean",
-        moderationReasonCodes: undefined,
-        moderationEvidence: undefined,
-        moderationEngineVersion: undefined,
-        moderationSourceVersionId: undefined,
-        moderationNotes: "VT false positive; reanalysis clean",
+        softDeletedAt: undefined,
         hiddenAt: undefined,
         hiddenBy: undefined,
-        manualOverride: expect.objectContaining({
-          verdict: "clean",
-          note: "VT false positive; reanalysis clean",
-          reviewerUserId: "users:mod",
-          updatedAt: now,
-        }),
-      }),
-    );
-    expect(insert).toHaveBeenCalledWith(
-      "auditLogs",
-      expect.objectContaining({
-        action: "skill.undelete",
-        metadata: expect.objectContaining({
-          reason: "VT false positive; reanalysis clean",
-          actorRole: "moderator",
-        }),
-      }),
-    );
-  });
+        moderationReason: undefined,
+      });
+      const { ctx, patch } = makeCtx({
+        skill,
+        actor: { _id: "users:owner", role: ownerRole },
+      });
 
-  it("still allows owner to soft-delete (deleted=true) their own skill regardless of gate", async () => {
-    const now = 1_700_000_000_000;
-    vi.spyOn(Date, "now").mockReturnValue(now);
-    const skill = makeSkill({
-      moderationStatus: "active",
-      softDeletedAt: undefined,
-      hiddenAt: undefined,
-      hiddenBy: undefined,
-      moderationReason: undefined,
+      await expect(
+        setSkillSoftDeletedInternalHandler(ctx, {
+          userId: "users:owner",
+          slug: "demo",
+          deleted: true,
+        }),
+      ).resolves.toEqual({ ok: true, slugReservedUntil: now + 30 * 24 * 60 * 60 * 1000 });
+
+      expect(patch).toHaveBeenCalledWith(
+        "skills:1",
+        expect.objectContaining({
+          moderationStatus: "hidden",
+          hiddenBy: "users:owner",
+          unpublishedSlugReservedUntil: now + 30 * 24 * 60 * 60 * 1000,
+        }),
+      );
     });
-    const { ctx, patch } = makeCtx({
+  }
+
+  it("rejects delete attempts for removed skills without downgrading them to hidden", async () => {
+    const skill = makeSkill({
+      moderationStatus: "removed",
+      softDeletedAt: 1_000,
+      hiddenAt: 1_000,
+      hiddenBy: "users:mod",
+      moderationReason: "user.banned",
+    });
+    const { ctx, patch, insert } = makeCtx({
       skill,
-      actor: { _id: "users:owner", role: "user" },
+      actor: { _id: "users:mod", role: "moderator" },
+      hiddenBy: { _id: "users:mod", role: "moderator" },
     });
 
     await expect(
       setSkillSoftDeletedInternalHandler(ctx, {
-        userId: "users:owner",
+        userId: "users:mod",
         slug: "demo",
         deleted: true,
       }),
-    ).resolves.toEqual({ ok: true, slugReservedUntil: now + 30 * 24 * 60 * 60 * 1000 });
+    ).rejects.toThrow(/removed skills cannot be deleted/i);
 
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        moderationStatus: "hidden",
-        hiddenBy: "users:owner",
-        unpublishedSlugReservedUntil: now + 30 * 24 * 60 * 60 * 1000,
-      }),
-    );
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
   });
 
-  it("returns a slug reservation when an elevated owner soft-deletes their own skill", async () => {
-    const now = 1_700_000_000_000;
-    vi.spyOn(Date, "now").mockReturnValue(now);
+  it("does not reveal removed-skill state before authorization", async () => {
     const skill = makeSkill({
-      moderationStatus: "active",
-      softDeletedAt: undefined,
-      hiddenAt: undefined,
-      hiddenBy: undefined,
-      moderationReason: undefined,
+      moderationStatus: "removed",
+      softDeletedAt: 1_000,
+      hiddenAt: 1_000,
+      hiddenBy: "users:mod",
+      moderationReason: "user.banned",
     });
-    const { ctx, patch } = makeCtx({
+    const { ctx, patch, insert } = makeCtx({
       skill,
-      actor: { _id: "users:owner", role: "admin" },
+      actor: { _id: "users:stranger", role: "user" },
+      hiddenBy: { _id: "users:mod", role: "moderator" },
     });
 
     await expect(
       setSkillSoftDeletedInternalHandler(ctx, {
-        userId: "users:owner",
+        userId: "users:stranger",
         slug: "demo",
         deleted: true,
       }),
-    ).resolves.toEqual({ ok: true, slugReservedUntil: now + 30 * 24 * 60 * 60 * 1000 });
+    ).rejects.toThrow(/forbidden/i);
 
-    expect(patch).toHaveBeenCalledWith(
-      "skills:1",
-      expect.objectContaining({
-        moderationStatus: "hidden",
-        hiddenBy: "users:owner",
-        unpublishedSlugReservedUntil: now + 30 * 24 * 60 * 60 * 1000,
-      }),
-    );
+    expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
   });
 
   // BLOCKER regression: the owner MUST NOT be able to "re-delete" a skill
@@ -817,6 +866,9 @@ describe("setSkillSoftDeletedInternal B1 undelete gate", () => {
         }
         if (table === "skillEmbeddings") {
           return { withIndex: () => ({ collect: async () => [] }) };
+        }
+        if (table === "skillSlugAliases") {
+          return { withIndex: () => ({ take: async () => [], unique: async () => null }) };
         }
         if (table === "globalStats") {
           return { withIndex: () => ({ unique: async () => null }) };

@@ -15,11 +15,21 @@ OpenAPI: `/api/v1/openapi.json`.
 
 ## Public catalog reuse
 
-Third-party directories may use the public read endpoints to list or search ClawHub skills. Please cache results, honor `429`/`Retry-After`, link users back to the canonical ClawHub listing (`https://clawhub.ai/<owner>/<slug>`), and avoid implying ClawHub endorsement of the third-party site. Do not attempt to mirror hidden, private, or moderation-blocked content outside the public API surface.
+Third-party directories may use the public read endpoints to list or search ClawHub skills. Please cache results, honor `429`/`Retry-After`, link users back to the canonical ClawHub listing (`https://clawhub.ai/<owner>/skills/<slug>`), and avoid implying ClawHub endorsement of the third-party site. Do not attempt to mirror hidden, private, or moderation-blocked content outside the public API surface.
 
 Web slug shortcuts resolve across registry families, but API clients should use
 the canonical URLs returned by read endpoints instead of reconstructing route
 precedence.
+
+### Hosted plugin feed
+
+`GET /v1/feeds/plugins` returns an anonymous, cacheable snapshot of official plugins.
+Two optional fields on each plugin entry support filtering and ranking locally:
+
+- `categories` is the same ordered array of canonical category slugs as in `GET /api/v1/plugins` (for example, `["documents-files", "productivity"]`).
+- `downloads` is the non-negative integer from the list API’s `stats.downloads`, sampled when the feed is built. Sort it numerically in descending order for popularity; the feed itself remains ordered by entry ID. Zero is a measured count; a missing count is unknown.
+
+Older snapshots can omit both fields. The feed normally refreshes every six hours, not on each download. Check `generatedAt` for the snapshot’s age: missed publications, cached copies, or unprocessed download events can make a count older.
 
 ## Rate limits
 
@@ -37,17 +47,19 @@ Enforcement model:
 - Write: 300/min per IP, 3000/min per key
 - Download: 1200/min per IP, 6000/min per key (download endpoints)
 
-Headers:
+Headers are sent only on a `429` the limiter actually denied. Admitted requests,
+including ones that later fail for another reason, carry no rate-limit headers:
 
-- Legacy compatibility: `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`
-- Standardized: `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`
-- On `429`: `Retry-After`
+- Legacy compatibility: `X-RateLimit-Limit`, `X-RateLimit-Reset`, `X-RateLimit-Remaining: 0`
+- Standardized: `RateLimit-Limit`, `RateLimit-Reset`, `RateLimit-Remaining: 0`
+- `Retry-After`
 
 Header semantics:
 
 - `X-RateLimit-Reset`: absolute Unix epoch seconds
 - `RateLimit-Reset`: seconds until reset (delay)
-- `Retry-After`: seconds to wait before retry (delay) on `429`
+- `X-RateLimit-Remaining` / `RateLimit-Remaining`: `0` on a denied request
+- `Retry-After`: seconds to wait before retry (delay)
 
 Example `429` response:
 
@@ -73,20 +85,109 @@ Client guidance:
 
 IP source:
 
-- Uses `cf-connecting-ip` (Cloudflare) for client IP by default.
+- Uses trusted client IP headers, including `cf-connecting-ip`, only when the
+  deployment explicitly enables trusted forwarded headers.
 - ClawHub uses trusted forwarding headers to identify client IPs at the edge.
-- If no trusted client IP is available, anonymous download requests use an endpoint-scoped fallback bucket instead of one global `ip:unknown` bucket. Anonymous read/write requests still use the shared unknown bucket so missing-IP routing remains visible and conservative.
+- If no trusted client IP is available, anonymous requests use fallback buckets
+  scoped only by rate-limit kind. These fallback buckets do not include
+  caller-supplied paths, slugs, package names, versions, query strings, or other
+  artifact parameters.
 
 ## Error responses
 
 Public v1 error responses are plain text with `content-type: text/plain; charset=utf-8`.
 This includes validation failures (`400`), missing public resources (`404`), auth and
-permission failures (`401`/`403`), rate limits (`429`), and blocked downloads. Clients
-should read the response body as a human-readable string. Unknown query parameters are
+permission failures (`401`/`403`), rate limits (`429`), temporary backend failures
+(`503`), and blocked downloads. Clients should read the response body as a
+human-readable string. A `503` with `Retry-After` is a transient backend failure
+(overload, internal error, or write contention), not a validation or rate-limit
+failure: retry after the hinted delay with jitter. Unknown query parameters are
 ignored for compatibility, but recognized query parameters with invalid values return
 `400`.
 
 ## Public endpoints (no auth)
+
+### Plugin SDK usage
+
+These endpoints report static SDK references in the latest eligible public release
+of each code or bundle plugin. Private, deleted, unpublished, and moderation-blocked
+releases are excluded. An import or call site is evidence of a dependency, not proof
+that the code executed. Type dependencies also matter when changing the SDK.
+
+All three endpoints accept `limit` (integer 1–100, default 50) and an opaque `cursor`.
+Follow `nextCursor` until it is `null`, including after an empty page. Counts describe
+only their page, never the whole catalog. Pages are live reads, not a frozen snapshot;
+deduplicate by package and release and retry if releases change during traversal.
+
+Usage lookup and coverage also accept `releasedSince`: an inclusive Unix timestamp
+in milliseconds. This selects plugins whose **latest eligible public release** was
+uploaded at or after that instant, using its immutable `createdAt` timestamp.
+Public approval may happen later. Listing edits and rescan times do not change
+release age.
+Use the same cutoff on both endpoints so consumer counts and coverage describe the
+same population. Responses echo `releasedSince` (`null` when unfiltered), and the
+returned `coverageUrl` preserves it. Keep the cutoff unchanged while paging.
+For a calendar-month window, calculate the UTC cutoff once before querying and
+state that exact instant in the answer.
+
+#### `GET /api/v1/sdk-usage?key=api-member%3Aapi.registerTool`
+
+`key` is required and uses one of these canonical forms:
+
+| Kind              | Example                                                        |
+| ----------------- | -------------------------------------------------------------- |
+| SDK module        | `sdk-module:openclaw/plugin-sdk/core`                          |
+| SDK export        | `sdk-export:openclaw/plugin-sdk/core#definePluginEntry`        |
+| Plugin API member | `api-member:api.registerTool`                                  |
+| Runtime member    | `runtime-member:runtime.channel.reply.dispatchReplyFromConfig` |
+| Hook              | `hook:hook.before_agent_start`                                 |
+| Manifest contract | `manifest-contract:manifest.contracts.tools:example_tool`      |
+
+Returns `{ key, items, nextCursor, counts, coverage, coverageUrl }`. Each item identifies
+the package, version, release, and `releaseCreatedAt` (Unix milliseconds), followed
+by the usage entry and scan metadata.
+`counts` contains `{ scope: "page", distinctPlugins }`. `coverage` is the first coverage
+page (up to 100 packages); follow its cursor at `coverageUrl`.
+
+Usage entries contain `key`, `kind`, `identity`, `classification` (`runtime`, `type`,
+`mixed`, or `declarative`), `referenceKinds`, `deprecationCodes`, and source `evidence`.
+Each evidence item has `path`, `line`, `snippet`, and optionally `note`. ClawHub retains
+up to three examples per identity; `evidenceCount` records the supplied total.
+Filter on a nonempty `deprecationCodes` array for deprecated usages. Existing author
+warnings and remediation remain available through the existing validation UI.
+
+#### `GET /api/v1/sdk-usage/coverage`
+
+Returns `{ scope: "page", counts, unresolvedReferences, items, nextCursor }`.
+`counts` includes `eligible`, `complete`, `partial`, `failed`, `missing`, and `incompatible`.
+Each roster item contains `packageName`, `version`, `releaseId`, `releaseCreatedAt`,
+`status`, and `unknownCount`.
+This lets clients reconcile which plugins were actually inspected, including plugins
+with no observed SDK usage.
+Coverage examines each package's current release, so historical releases do not add
+pages. If a deployment invalidates a cursor, restart from the first page.
+
+#### `GET /api/v1/sdk-usage/plugin?package=example-plugin`
+
+`package` is required. Returns `{ packageName, version, releaseId, releaseCreatedAt, scan, items, nextCursor }`.
+Missing or ineligible public plugins return `404`. A plugin without a current usable
+inventory returns empty `items` and an explicit `missing`, `failed`, or `incompatible`
+scan status. Inventories come from the daily Package Inspector scan, not from
+publication, so a newly published release reports `missing` until that scan inspects
+it. A successfully inspected plugin with no references returns `complete` and empty
+`items`.
+
+Scan metadata includes `inputKind` (`artifact` for eligible inventories), the inventory schema/analysis versions, Inspector version,
+target OpenClaw version, artifact hash, completion time, coverage counters, entry and
+unknown counts, and bounded unknown examples. Partial inventories expose the references
+that were resolved and preserve unresolved cases. Older or failed scans cannot make a
+new release appear covered.
+
+**Interpreting zero results:** check the canonical key and finish both usage and coverage
+traversals. Missing, failed, partial, incompatible, or unresolved analysis makes the
+answer incomplete. Even complete coverage means only “no observed references in this
+public latest-release corpus”; it does not authorize removal or establish that private,
+unpublished, or dynamically selected uses do not exist.
 
 ### `GET /api/v1/search`
 
@@ -94,9 +195,19 @@ Query params:
 
 - `q` (required): query string
 - `limit` (optional): integer
+- `category` (optional): restrict results to a skill category slug from `GET /api/v1/skills/-/categories`; works with default and exact search.
+- `mode` (optional): `exact` for deterministic exact-slug matches
 - `highlightedOnly` (optional): `true` to filter to highlighted skills
 - `nonSuspiciousOnly` (optional): `true` to hide suspicious (`flagged.suspicious`) skills
 - `nonSuspicious` (optional): legacy alias for `nonSuspiciousOnly`
+
+Skill results may include `categories: string[]` (canonical browse slugs). An external row without a recognized stored category omits the field.
+
+Search modes:
+
+- Omit `mode` for the default relevance-ranked skill search.
+- `mode=exact` treats `q` as an exact skill slug and bypasses native semantic/vector recall.
+- Invalid `mode` values return `400 Invalid search mode`.
 
 Response:
 
@@ -123,10 +234,10 @@ Response:
 
 Notes:
 
-- Results are returned in relevance order (embedding similarity + exact slug/name token boosts + a small popularity prior from stars, all-time installs, and downloads).
-- Relevance is stronger than popularity. A precise slug or display-name token match can outrank a looser match with many more downloads.
+- Results are returned in relevance order (embedding similarity + exact slug/name token boosts + a small popularity prior).
+- Relevance is stronger than popularity. A precise slug or display-name token match can outrank a looser match with much stronger engagement.
 - ASCII text is tokenized on word and punctuation boundaries. For example, `personal-map` contains a standalone `map` token, while `amap-jsapi-skill` contains `amap`, `jsapi`, and `skill`; searching for `map` therefore gives `personal-map` a stronger lexical match than `amap-jsapi-skill`.
-- Popularity is log-scaled and capped. Stars carry the strongest weight, all-time installs carry a smaller weight, and downloads are only a tiny fallback signal. High-download skills can rank lower when the query text is a weaker match.
+- Popularity is log-scaled and capped. High-engagement skills can rank lower when the query text is a weaker match.
 - Suspicious or hidden moderation state can remove a skill from public search depending on caller filters and current moderation status.
 
 Publisher discoverability guidance:
@@ -134,7 +245,15 @@ Publisher discoverability guidance:
 - Put the terms users will literally search for in the display name, summary, and tags. Use a standalone slug token only when it is also a stable identity you want to keep.
 - Do not rename a slug just to chase one query unless the new slug is a better long-term canonical name. Old slugs become redirect aliases, but the canonical URL, displayed slug, and future search digests use the new slug.
 - Rename aliases preserve resolution for old URLs and installs that resolve through the registry, but search ranking is based on the canonical skill metadata after the rename has indexed. Existing stats stay with the skill.
-- If a skill is unexpectedly invisible, check moderation state first with `clawhub inspect <slug>` while logged in before changing ranking-related metadata.
+- If a skill is unexpectedly invisible, check moderation state first with `clawhub inspect @owner/slug` while logged in before changing ranking-related metadata.
+
+### `GET /api/v1/trending?kind=skills`
+
+Use this mixed-source, ranked feed for the skill discovery overview. Each `items[]` row may include `categories: string[]` using the browse slugs below. This adds no client-side detail requests: group the current page using those slugs and leave unclassified external rows ungrouped. Keep the feed order, cursor, `source`, `install`, and trust metadata unchanged. Use the category-filtered skills list for full category browsing, not a filter over one Trending page.
+
+### `GET /api/v1/skills/-/categories`
+
+Returns `{ "categories": [...] }` in the same display order as the Skills directory, including Other. Each entry has `slug`, `label`, `description`, and a Lucide `icon` key. This is the public taxonomy, not a count of available skills. Use the returned slug with list or search, for example `GET /api/v1/skills?category=research&limit=10` or `GET /api/v1/search?q=notes&category=research`.
 
 ### `GET /api/v1/skills`
 
@@ -142,7 +261,10 @@ Query params:
 
 - `limit` (optional): integer (1–200)
 - `cursor` (optional): pagination cursor for any non-`trending` sort
-- `sort` (optional): `updated` (default), `recommended` (alias: `default`), `createdAt` (alias: `newest`), `downloads`, `stars` (alias: `rating`), `installsCurrent` (alias: `installs`), `installsAllTime`, `trending`
+- `sort` (optional): `updated` (default), `recommended` (alias: `default`), `createdAt` (alias: `newest`), `downloads`, `stars` (alias: `rating`), `name`, legacy install aliases `installsCurrent`/`installs`/`installsAllTime` map to `downloads`, `trending`
+- `category` (optional): filter by a canonical skill category; invalid slugs or combining `category` with `prefix` return `400`. Keep the category and sort fixed when following `nextCursor`. Bounded category reads may return a short or empty page with a continuation.
+- `owner` (optional; alias: `ownerHandle`): list one publisher’s public profile skills, most recently updated first. Handles are case-insensitive and may start with `@`. Supports `limit`, `cursor`, and `sort=updated`; other sorts, `category`, `prefix`, or `nonSuspiciousOnly=true` return `400`. Keep the same owner when continuing.
+- `prefix` (optional): literal skill-slug prefix; results use ascending slug order and require `sort=name` when `sort` is supplied
 - `nonSuspiciousOnly` (optional): `true` to hide suspicious (`flagged.suspicious`) skills
 - `nonSuspicious` (optional): legacy alias for `nonSuspiciousOnly`
 
@@ -150,9 +272,14 @@ Invalid `sort` values return `400`.
 
 Notes:
 
-- `recommended` ranks by stars, then all-time installs, then downloads, then `updatedAt`.
+- Example: `GET /api/v1/skills?owner=openclaw&limit=10`. The response includes the normalized `owner` alongside `items` and `nextCursor`. An unknown, unavailable, or public-skill-less publisher gets the same empty result for the requested handle. Authentication does not expand visibility. Older servers ignore this filter: clients must check the response’s `owner` before treating it as a publisher inventory.
+- `recommended` uses engagement and recency signals.
 - `trending` ranks by installs in the last 7 days (telemetry-based).
 - `createdAt` is stable for new-skill crawls; `updated` changes when existing skills are republished.
+- Each item includes canonical browse `categories` (string slugs); older deployments may omit the field.
+- Each item is identified by the owner-qualified pair `ownerHandle/slug`; slugs are not globally unique across publishers.
+- `latestVersion` is always present. It is `null` when the skill has no public version.
+- Prefix listing is complete across pages: keep following `nextCursor` until it is `null`.
 - When `nonSuspiciousOnly=true`, cursor-based sorts may return fewer than `limit` items on a page because suspicious skills are filtered after page retrieval.
 - Use `nextCursor` to continue pagination when present. A short page does not by itself mean end-of-results.
 
@@ -162,9 +289,11 @@ Response:
 {
   "items": [
     {
+      "ownerHandle": "steipete",
       "slug": "gifgrep",
       "displayName": "GifGrep",
       "summary": "…",
+      "topics": ["Productivity"],
       "tags": { "latest": "1.2.3" },
       "stats": {},
       "createdAt": 0,
@@ -187,6 +316,7 @@ Response:
     "slug": "gifgrep",
     "displayName": "GifGrep",
     "summary": "…",
+    "topics": ["Productivity"],
     "tags": { "latest": "1.2.3" },
     "stats": {},
     "createdAt": 0,
@@ -346,7 +476,44 @@ Query params:
 Returns version metadata + files list.
 
 - `version.security` includes normalized scan verification status and scanner details
-  (VirusTotal + LLM), when available.
+  (SkillSpector + ClawScan), when available.
+
+### `GET /api/v1/skills/{slug}/versions/{version}/publication`
+
+Returns the exact version's publication status to an authenticated skill owner,
+current organization owner/admin/publisher, or moderator. Use an API bearer token
+and `ownerHandle=<publisher>` to select the publisher explicitly. Anonymous or
+invalid/revoked credentials return `401`; unauthorized callers, missing versions
+and deleted versions return `404`. Responses use `Cache-Control: private, no-store`.
+
+```json
+{
+  "skill": { "slug": "example", "displayName": "Example" },
+  "publication": {
+    "version": "2.0.0",
+    "stage": "checks_failed",
+    "retrying": true,
+    "updatedAt": 1700000000000,
+    "checks": { "trufflehog": "clean", "clawscan": "failed" }
+  }
+}
+```
+
+Stages are `pending_checks`, `checks_failed`, `checks_incomplete`,
+`ready_to_finalize`, `finalizing`, `failed`, `blocked`, `expired`, `unavailable`
+and `published`. `checks_failed` means a required check could not complete;
+`checks_incomplete` means required supporting evidence is missing. `retrying`
+means the retained upload is awaiting another attempt, so another version is not
+needed. `unavailable` means no trustworthy matching attempt was found. Completed
+or legacy published versions return `published` without old attempt checks.
+
+Only safe stage/check values are returned. Worker errors, findings, attempt IDs,
+artifact fingerprints and storage IDs remain private. Publication status does not
+grant file, download or installation access; ordinary version reads keep their
+existing public visibility rules. Retrieve any stored report with
+`clawhub scan download @owner/slug --version <version>`, and contact
+[support](https://github.com/openclaw/clawhub/issues/new) with the exact version
+for recovery or an appeal. This read does not start a rescan or release a version.
 
 ### `GET /api/v1/skills/{slug}/scan`
 
@@ -361,10 +528,6 @@ Notes:
 
 - If neither `version` nor `tag` is provided, uses the latest version.
 - Includes normalized verification status plus scanner-specific details.
-- `security.capabilityTags` includes deterministic capability/risk labels such as
-  `crypto`, `financial-authority`, `requires-wallet`, `can-make-purchases`,
-  `can-sign-transactions`, `requires-paid-service`, `requires-oauth-token`, and
-  `posts-externally` when detected.
 - `security.hasScanResult` is `true` only when a scanner produced a definitive verdict (`clean`, `suspicious`, or `malicious`).
 - `moderation` is a current skill-level moderation snapshot derived from the latest version.
 - When querying a historical version, check `moderation.matchesRequestedVersion` and `moderation.sourceVersion` before treating `moderation` and `security` as the same version context.
@@ -373,10 +536,8 @@ Notes:
 
 Authenticated submit endpoint for new ClawScan jobs.
 
-Local upload scans use `multipart/form-data`:
-
-- `payload`: JSON string, usually `{ "source": { "kind": "upload" }, "update": false }`
-- `files`: repeated local skill files
+Local upload scans are no longer supported. Requests using
+`multipart/form-data` or `{ "source": { "kind": "upload" } }` return `410`.
 
 Published scans use JSON:
 
@@ -389,12 +550,10 @@ Published scans use JSON:
 
 Notes:
 
-- Local upload scans require auth but are ephemeral. They never mutate public skill, version, moderation, or trust state.
 - Scan request payloads and downloadable reports expire from the scan-request store after the retention window.
-- Local upload scans reject `update: true`.
 - Published scans require owner/publisher management access, or platform moderator/admin authority.
 - Published scans write back only when `update: true` and the scan completes successfully.
-- Response is `202` with `{ "ok": true, "scanId": "...", "jobId": "...", "status": "queued", "sourceKind": "upload|published", "update": false, "queue": { "queuedAhead": 0, "queuedAheadIsEstimate": false, "position": 1, "running": 0, "runningIsEstimate": false, "note": "Scans are asynchronous and may take time to complete." } }`.
+- Response is `202` with `{ "ok": true, "scanId": "...", "jobId": "...", "status": "queued", "sourceKind": "published", "update": false, "queue": { "queuedAhead": 0, "queuedAheadIsEstimate": false, "position": 1, "running": 0, "runningIsEstimate": false, "note": "Scans are asynchronous and may take time to complete." } }`.
 - Scan jobs are asynchronous. Manual scan requests are prioritized ahead of normal publish/backfill work, but completion still depends on worker availability.
 
 ### `GET /api/v1/skills/-/scan/{scanId}`
@@ -403,7 +562,7 @@ Authenticated poll endpoint for a submitted scan.
 
 - Returns queued/running/succeeded/failed status.
 - Returns `queue.queuedAhead` and `queue.position` while queued so clients can show how many prioritized manual scans are ahead of the request. Very large queues are bounded and reported with `queuedAheadIsEstimate: true`.
-- When available, `report` contains `clawscan`, `skillspector`, `staticAnalysis`, and `virustotal` sections.
+- When available, `report` contains `aig`, `clawscan`, and `skillspector` sections.
 - Failed scan jobs return `status: "failed"` with `lastError`.
 
 ### `GET /api/v1/skills/-/scan/{scanId}/download`
@@ -411,11 +570,62 @@ Authenticated poll endpoint for a submitted scan.
 Authenticated report archive endpoint.
 
 - Requires a succeeded scan; non-terminal scans return `409`.
-- Returns a ZIP with `manifest.json`, `clawscan.json`, `skillspector.json`, `static-analysis.json`, `virustotal.json`, and `README.md`.
+- Returns a ZIP with `manifest.json`, `clawscan.json`, `endor.json`, `skillspector.json`, and `README.md`.
+
+### `GET /api/v1/skills/-/scan/download/{name}?version=<version>&kind=skill|plugin`
+
+Authenticated stored report archive endpoint for submitted versions.
+
+- Requires owner/publisher management access to the skill or plugin, or platform moderator/admin authority.
+- Returns stored scan results for the exact submitted version, including blocked or hidden versions.
+- `kind` defaults to `skill`; use `kind=plugin` for plugin/package scans.
+- Returns the same ZIP shape as scan-request downloads.
+
+### `POST /api/v1/packages/-/scan/batch`
+
+Admin-only bulk ClawScan rescan for active code/bundle plugins' latest releases.
+Accepts `{ "mode": "all-active-latest", "cursor": null, "batchSize": 10, "dryRun": true }`.
+The backend caps pages at 10 package rows. Deleted/non-plugin packages and
+missing/deleted/revoked latest releases are skipped. Existing active jobs are
+preserved; other eligible releases receive a lowest-priority `bulk-rescan` job.
+
+Returns `ok`, `mode`, `queued`, `alreadyQueued`, `skipped`, `jobIds`, `nextCursor`,
+`done`, and `sampleNames`. Dry runs return would-queue counts with empty `jobIds`
+and create no jobs or batch audit entries. Resume with `nextCursor`; catalog
+pagination uses stable creation order. Wait for the batch before submitting the
+next page. Existing successful scans are eligible, regardless of AIG coverage.
+
+### `POST /api/v1/packages/-/scan/batch/status`
+
+Admin-only job status aggregate. Accepts `{ "jobIds": ["..."] }` (at most 200).
+Returns `ok`, `total`, `queued`, `running`, `succeeded`, `failed`, `missing`,
+`terminal`, `done`, and `failedJobIds`. `done` means no jobs remain queued/running;
+check `failed` and `missing` before reporting success. Duplicate IDs count once.
 
 ### `POST /api/v1/skills/-/scan/batch`
 
 Admin-only canonical batch rescan route. It accepts the same payload shape as legacy `POST /api/v1/skills/-/rescan-batch`.
+
+For recoverable campaigns, save a unique `requestId` before sending each batch.
+It accepts 1–128 letters, digits, dots, underscores, colons or hyphens and is
+scoped to the authenticated administrator. Repeating the same request returns
+the original receipt and job IDs, including after those jobs become terminal.
+Reusing the ID with a different cursor, normalized batch size, mode or expected
+version list fails. Dry runs do not reserve request IDs.
+
+Optional `expectedVersionIds` (at most 100) is the ordered list of eligible
+version IDs in the captured page. If the current page differs, the whole enqueue
+rolls back. A saved receipt is replayed before checking current page contents.
+Keep the original request parameters when recovering a lost response.
+
+### `POST /api/v1/skills/-/scan/batch/jobs`
+
+Admin-only, read-only job history for an exact skill version. Accepts
+`{ "versionId": "...", "cursor": null }`. Returns `ok`, `jobs`, `nextCursor`
+and `done`. Each job has `jobId`, `versionId`, `source`, `status`, `createdAt`,
+`updatedAt` and nullable `completedAt`. Follow `nextCursor` until `done` before
+concluding that a legacy enqueue created no jobs. This endpoint does not retry
+or replace jobs and does not expose worker lease credentials.
 
 ### `POST /api/v1/skills/-/scan/batch/status`
 
@@ -423,19 +633,28 @@ Admin-only canonical batch status route. It accepts `{ "jobIds": ["..."] }` and 
 
 ### `GET /api/v1/skills/{slug}/verify`
 
-Returns the Skill Card verification envelope used by `clawhub skill verify`.
+Returns the Skill Card verification envelope used by `clawhub skill verify` and
+`openclaw skills verify`.
+
+If card regeneration fails, the previously attached card remains available. Existing bundle fingerprints continue to resolve after successful regeneration.
 
 Query params:
 
+- `ownerHandle` (optional): publisher handle for owner-qualified resolution. Use this when multiple publishers share the slug.
 - `version` (optional): specific version string.
 - `tag` (optional): resolve a tagged version (for example `latest`).
 
 Notes:
 
-- `ok` is `true` only when the selected version has a generated Skill Card, is not malware-blocked by moderation, and ClawScan verification is clean.
+- `ownerHandle` is normalized by trimming whitespace, removing leading `@` characters, and lowercasing.
+- `ok` is `true` when the selected version is not malware-blocked by moderation and ClawScan verification is clean.
+- A missing Skill Card does not affect `ok`, `decision`, or `reasons`. Automatic card generation is retired, so most releases have no card. `card.available` still reports whether a generated card matching this release exists, and `card.url` serves it when it does. Servers before this change reported `card.missing` as a failing reason; clients can ignore that reason.
 - Skill identity, publisher identity, and selected version metadata are top-level envelope fields (`slug`, `displayName`, `publisherHandle`, `version`, `resolvedFrom`, `tag`, `createdAt`) so shell automation can read them without unpacking nested wrappers.
 - `security` is the top-level ClawScan/security verdict. Automation should key off `ok`, `decision`, `reasons`, and `security.status`.
-- `security.signals` contains supporting scanner evidence such as `staticScan`, `virusTotal`, `skillSpector`, and `dependencyRegistry`.
+- `security.scannerReports.aig` contains the complete upstream A.I.G SARIF JSON, and `security.scannerReports.skillspector` contains the complete upstream SkillSpector JSON, including completeness, limitations, findings, and scanner-specific metadata. These reports are supporting evidence; they do not override the ClawScan verdict or verification exit codes.
+- Verification returns scanner details only under `security.scannerReports`; it does not include duplicate `security.signals` summaries or a top-level `scannerReports` field.
+- Each raw report is `null` when it was not retained for the selected scan. Older scans require a rescan to populate it. While a rescan is committing, reports are withheld if they no longer match the stored scanner summaries. No findings or strings are truncated in these raw reports.
+- Raw reports are included by default and can make verification output substantially larger. CI can select only the existing verdict fields when needed (for example, `jq '{ok, decision, reasons}'`).
 - `provenance` is `server-resolved-github-import` only when ClawHub resolved and stored a GitHub repo/ref/commit/path during publish or import; otherwise it is `unavailable`.
 
 ### `POST /api/v1/skills/-/security-verdicts`
@@ -448,15 +667,22 @@ Request:
 
 ```json
 {
-  "items": [{ "slug": "gifgrep", "version": "1.2.3" }]
+  "items": [
+    { "slug": "gifgrep", "ownerHandle": "steipete", "version": "1.2.3" },
+    { "slug": "gifgrep", "ownerHandle": "another-publisher", "version": "1.2.3" }
+  ]
 }
 ```
 
 Notes:
 
-- `items` must contain 1-100 unique `{ slug, version }` pairs.
-- Results are per item; one missing skill or version does not fail the whole response.
+- `ownerHandle` is optional. When present, it selects that publisher's skill before exact-version resolution; omitting it preserves legacy unqualified slug resolution.
+- Owner handles are normalized by trimming whitespace, removing leading `@` characters, and lowercasing.
+- `items` must contain 1-100 unique `{ ownerHandle?, slug, version }` combinations. The same slug and version may appear under different owners.
+- Qualified success and failure items echo the normalized owner as `requestedOwnerHandle`; unqualified items omit that field.
+- Results are per item; one missing skill, owner-qualified skill, or version does not fail the whole response.
 - The response is security-only. It does not include Skill Card data, generated card status, artifact file lists, or detailed scanner payloads.
+- Successful items include top-level `overview`, the canonical audit-page text composed from the ClawScan summary and guidance. Install clients may present this text without reconstructing it from scanner fields.
 - `security.signals` contains status-level supporting evidence only; use `/scan` or the ClawHub security-audit page for full scanner details.
 - Skill Card absence does not affect this endpoint's `ok`, `decision`, or `reasons`; clients should read installed `skill-card.md` locally when they need card content.
 - Use `/verify` when you need the single-skill Skill Card verification envelope, `/card` when you need generated card markdown, and `/scan` when you need detailed scanner data.
@@ -472,6 +698,7 @@ Response:
       "decision": "pass",
       "reasons": [],
       "requestedSlug": "gifgrep",
+      "requestedOwnerHandle": "steipete",
       "slug": "gifgrep",
       "displayName": "GifGrep",
       "publisherHandle": "steipete",
@@ -480,14 +707,13 @@ Response:
       "version": "1.2.3",
       "createdAt": 0,
       "checkedAt": 0,
-      "skillUrl": "https://clawhub.ai/steipete/gifgrep",
-      "securityAuditUrl": "https://clawhub.ai/steipete/gifgrep/security-audit?version=1.2.3",
+      "skillUrl": "https://clawhub.ai/steipete/skills/gifgrep",
+      "securityAuditUrl": "https://clawhub.ai/steipete/skills/gifgrep/security-audit?version=1.2.3",
+      "overview": "ClawScan found no material security concerns.\n\nUse least-privileged credentials when configuring this skill.",
       "security": {
         "status": "clean",
         "passed": true,
         "signals": {
-          "staticScan": { "status": "clean", "reasonCodes": [] },
-          "virusTotal": null,
           "skillSpector": null,
           "dependencyRegistry": null
         }
@@ -498,6 +724,7 @@ Response:
       "decision": "fail",
       "reasons": ["version.not_found"],
       "requestedSlug": "missing-version",
+      "requestedOwnerHandle": "another-publisher",
       "requestedVersion": "1.0.0",
       "error": { "code": "version_not_found", "message": "Version not found" },
       "security": null
@@ -508,18 +735,22 @@ Response:
 
 ### `GET /api/v1/skills/{slug}/file`
 
-Returns raw text content.
+Returns exact stored file bytes as a download. Add `preview=1` to request a bounded escaped-text
+preview; any file with valid UTF-8 bytes can be previewed, regardless of its extension or MIME
+metadata.
 
 Query params:
 
 - `path` (required)
 - `version` (optional)
 - `tag` (optional)
+- `preview=1` (optional; returns `text/plain` or `415` when the bytes are not valid UTF-8)
 
 Notes:
 
 - Defaults to latest version.
-- File size limit: 200KB.
+- Raw download limit: 10MB.
+- Text preview limit: 200KB.
 
 ### `GET /api/v1/packages`
 
@@ -528,76 +759,67 @@ Unified catalog endpoint for:
 - skills
 - code plugins
 - bundle plugins
+- experimental whole-agent Templates
 
 Query params:
 
 - `limit` (optional): integer (1–100)
 - `cursor` (optional): pagination cursor
-- `family` (optional): `skill`, `code-plugin`, or `bundle-plugin`
+- `family` (optional): `skill`, `code-plugin`, `bundle-plugin`, or `template`
 - `channel` (optional): `official`, `community`, or `private`
 - `isOfficial` (optional): `true` or `false`
-- `executesCode` (optional): `true` or `false`
-- `capabilityTag` (optional): capability filter for plugin packages
-- `category` (optional): plugin category filter. Supported only when the
-  request is scoped to plugin packages (`/api/v1/plugins`,
+- `sort` (optional): `updated` (default), `recommended`, `trending`, `downloads`, legacy alias `installs`
+- `category` (optional): plugin or Template category filter. For plugins, scope
+  the request to plugin packages (`/api/v1/plugins`,
   `/api/v1/code-plugins`, `/api/v1/bundle-plugins`, or package endpoints with
-  `family=code-plugin`/`family=bundle-plugin`).
-- `target` / `hostTarget` (optional): shorthand for `host:<target>`
-- `os`, `arch`, `libc` (optional): shorthand for host capability filters
-- `requiresBrowser`, `requiresDesktop`, `requiresNativeDeps`,
-  `requiresExternalService`, `requiresBinary`, `requiresOsPermission`
-  (optional): `true`/`1` shorthand for environment requirement tags
-- `externalService`, `binary`, `osPermission` (optional): shorthand for named
-  environment requirement tags
-- `artifactKind` (optional): `legacy-zip` or `npm-pack`
-- `npmMirror` (optional): `true`/`1` to show ClawPack-backed package versions
-  available through the npm mirror
+  `family=code-plugin`/`family=bundle-plugin`). Controlled categories and
+  legacy v1 filter aliases are documented under `GET /api/v1/plugins`. With
+  `family=template`, use a [Template category](./templates.md), `other`, or a
+  removed Template category (`personal`, `governance`, `finance`, `people`);
+  unrecognized categories are rejected.
 
 Notes:
 
-- Invalid values for `family`, `channel`, `isOfficial`, `executesCode`,
-  `featured`, `highlightedOnly`, `artifactKind`, or boolean capability shorthands
-  return `400`. Unknown query parameters are ignored.
+- Invalid values for `family`, `channel`, `isOfficial`, `featured`,
+  `highlightedOnly`, or `sort` return `400`. Unknown query parameters are ignored.
 - `GET /api/v1/code-plugins` and `GET /api/v1/bundle-plugins` remain fixed-family aliases.
 - Skill entries stay backed by the skill registry and can still be published only through `POST /api/v1/skills`.
-- `POST /api/v1/packages` is still only for code-plugin and bundle-plugin releases.
+- `POST /api/v1/packages` publishes code-plugin, bundle-plugin, and Template releases;
+  Templates require an already-built exact `.tgz` artifact and its expected SHA-256.
 - Anonymous callers only see public package channels.
-- Authenticated callers can see private packages for publishers they belong to in list/search results.
-- `channel=private` only returns packages the authenticated caller can read.
+- List/search defaults to public, published plugin packages, including for authenticated callers.
+- Explicit `channel=private` returns published private packages the authenticated caller can read.
+- Reservations, unpublished, deleted, and blocked plugin packages are excluded from list/search.
+- Plugin catalog items expose `ownerOfficial` for the current publisher badge, separately
+  from package `isOfficial` and `channel`. Publisher badges do not change official-only
+  filtering or package endorsement.
 
 ### `GET /api/v1/packages/search`
 
-Unified catalog search across skills + plugin packages.
+Unified catalog search across skills, plugin packages, and Templates.
 
 Query params:
 
 - `q` (required): query string
 - `limit` (optional): integer (1–100)
-- `family` (optional): `skill`, `code-plugin`, or `bundle-plugin`
+- `family` (optional): `skill`, `code-plugin`, `bundle-plugin`, or `template`
 - `channel` (optional): `official`, `community`, or `private`
 - `isOfficial` (optional): `true` or `false`
-- `executesCode` (optional): `true` or `false`
-- `capabilityTag` (optional): capability filter for plugin packages
-- `category` (optional): plugin category filter. Supported only when the
-  request is scoped to plugin packages.
-- `target` / `hostTarget`, `os`, `arch`, `libc`, `requiresBrowser`,
-  `requiresDesktop`, `requiresNativeDeps`, `requiresExternalService`,
-  `requiresBinary`, `requiresOsPermission`, `externalService`, `binary`, and
-  `osPermission` are accepted as shorthands for common capability tags
-- `artifactKind` (optional): `legacy-zip` or `npm-pack`
-- `npmMirror` (optional): `true`/`1` to search ClawPack-backed package versions
-  available through the npm mirror
+- `category` (optional): plugin or Template category filter. For plugins, scope
+  the request to plugin packages. Controlled categories and legacy v1
+  filter aliases are documented under `GET /api/v1/plugins`. With
+  `family=template`, use a [Template category](./templates.md), `other`, or a
+  removed Template category (`personal`, `governance`, `finance`, `people`);
+  unrecognized categories are rejected.
 
 Notes:
 
-- Invalid values for `family`, `channel`, `isOfficial`, `executesCode`,
-  `featured`, `highlightedOnly`, `artifactKind`, or boolean capability shorthands
-  return `400`. Unknown query parameters are ignored.
+- Invalid values for `family`, `channel`, `isOfficial`, `featured`, or
+  `highlightedOnly` return `400`. Unknown query parameters are ignored.
 - Anonymous callers only see public package channels.
-- Authenticated callers can search private packages for publishers they belong to.
-- `channel=private` only returns packages the authenticated caller can read.
-- Artifact filters are backed by indexed capability tags:
-  `artifact:legacy-zip`, `artifact:npm-pack`, and `npm-mirror:available`.
+- Search defaults to public, published plugin packages, including for authenticated callers.
+- Explicit `channel=private` returns published private packages the authenticated caller can read.
+- Reservations, unpublished, deleted, and blocked plugin packages are excluded from search.
 
 ### `GET /api/v1/plugins`
 
@@ -608,11 +830,178 @@ Query params:
 - `limit` (optional): integer (1-100)
 - `cursor` (optional): pagination cursor
 - `isOfficial` (optional): `true` or `false`
-- `executesCode` (optional): `true` or `false`
-- `capabilityTag` (optional): capability filter for plugin packages
-- `category` (optional): plugin category filter. Current values:
-  `channels`, `mcp-tooling`, `data`, `security`, `observability`,
-  `automation`, `deployment`, `dev-tools`.
+- `sort` (optional): `recommended` (default), `trending`, `downloads`, `updated`, legacy alias `installs`
+- `featured` (optional): `true` returns Featured plugins in newest-featured order,
+  regardless of `sort`. Removing and re-featuring a plugin moves it to the front;
+  retaining an existing selection preserves its position.
+- `category` (optional): plugin category filter. The active browse values are
+  returned by `GET /api/v1/plugins/categories`, including their descriptions and
+  icons. The 23 categories cover core configuration surfaces and product uses,
+  including Computer use after Web for interactive desktop/browser control.
+  Retired values `tools`, `runtime`, and `gateway` remain readable for existing
+  metadata and links, but do not appear in the active browse list.
+- `curated` (optional): `true` requires `category` and `sort=downloads`, and cannot
+  be combined with `featured` or `officialFirst`. Eligible canonical package pins
+  come first in configured order, then unpinned official plugins, then community
+  plugins. Each unpinned tier sorts by downloads descending and canonical name
+  ascending, consistently across pages and both plugin families, before the page
+  limit. Official status uses the public catalog classification, including current
+  official organization badges. Pins appear once even when official. Category browse
+  started without an overview `previewCursor` retains all listing languages. The
+  response includes category metadata with optional ordered `pinnedPackages`.
+  Follow a non-null `nextCursor` even when a bounded scan returns an empty page.
+
+Legacy v1 filter aliases remain accepted on read endpoints:
+
+- `mcp-tooling`, `data`, and `automation` resolve to `tools`.
+- `observability` and `deployment` resolve to `gateway`.
+- `dev-tools` resolves to `runtime`.
+
+`trending` ranks activity in the latest 24 completed UTC hours, refreshed hourly.
+Its score is downloads plus three times net installs, with negative net installs
+clamped to zero. Trending items expose window metrics in the optional `trending24h`
+object: downloads, net installs, and `windowStart`/`windowEnd` timestamps in
+milliseconds (start inclusive, end exclusive). Regular `stats` fields are unchanged;
+`stats.downloads` remains the lifetime download total. During upgrade, the existing leaderboard remains available
+without window metrics until the first 24-hour snapshot is ready.
+On the unified `/api/v1/packages` endpoint it is plugin-only; use
+`/api/v1/skills?sort=trending` for the skill catalog.
+
+Legacy aliases are not accepted as stored or author-declared category values.
+
+### `GET /api/v1/plugins/overview`
+
+Returns the bounded data needed to render the plugin marketplace home page in
+one cacheable request: the canonical category metadata plus the union of the
+top eight Featured, Trending, and curated plugins for each category. Category
+shelves resolve eligible canonical pins in configured order, then unpinned official
+plugins, then community plugins, before the eight-card limit. Each unpinned tier
+sorts by downloads descending and canonical package name ascending. Models pin only
+OpenAI, Anthropic, and Google. Other is omitted from homepage sections. Homepage
+discovery applies English-listing eligibility before filling its limits; complete
+category browse, search, and direct lookup retain all listing languages.
+Each category shelf may use up to four bounded selection queries. A sparse shelf
+can return fewer than eight cards at that limit. Its preview cursor, when requested,
+continues the selection without delaying other shelves.
+Items may include `featured` and `trending` markers.
+Marked items also include their zero-based `featuredRank` or `trendingRank`, so
+clients preserve each shelf's independent order after deduplicating metadata.
+Featured ranks follow newest-featured order, matching `GET /api/v1/plugins?featured=true`.
+
+Request `?previewCursors=true` to include an opaque `previewCursor` on each
+category whose English shelf may have more results. Pass it as `cursor` to
+`GET /api/v1/plugins?curated=true&category=<slug>&sort=downloads&limit=100`.
+Follow any returned `nextCursor` to stay in the same public, English-only order;
+a bounded scan can return an empty page before reaching further eligible packages.
+Stop when `nextCursor` is null. Omit the
+cursor to start a complete, multilingual category browse instead.
+
+Featured, Trending, and search ordering are unchanged. Cursors issued before the
+tiered ordering continue their original download/name tail without restarting.
+
+The response is public and carries shared-cache headers.
+
+### `GET /api/v1/plugins/categories`
+
+Returns the canonical plugin discovery taxonomy in display order. Each category
+contains `slug`, `label`, `description`, a bare Lucide `icon` key, and numeric
+`order`, plus optional ordered `pinnedPackages` for curated ordering. This full
+taxonomy includes Other even though homepage discovery omits its shelf.
+
+Use each category's description to choose the main reason someone installs the
+plugin. New plugin releases may declare exactly one category in
+`openclaw.plugin.json`, for example `"categories": ["developer-tools"]`. When the
+declaration is absent, ClawHub generates one category from bounded manifest,
+package, and documentation evidence using `gpt-6-luna` by default. Operators can
+override this with `OPENAI_PLUGIN_CATEGORY_MODEL`; the skill-summary model setting
+does not affect plugin classification.
+
+Historical declarations remain readable. The reviewed metadata refresh reclassifies
+retired or multiple categories from source evidence, preserving current single-purpose
+declarations and archived artifact bytes. New generated assignments and bundled
+manifests use one active category. A failed model request falls back to `other` during publication and is
+not accepted by the reviewed backfill.
+
+### `GET /api/v1/skills/export`
+
+Bulk export of latest public skills for offline analysis.
+
+Auth:
+
+- API token required.
+
+Query params:
+
+- `startDate` (required): Unix milliseconds lower bound for skill `updatedAt`.
+- `endDate` (required): Unix milliseconds upper bound for skill `updatedAt`.
+- `limit` (optional): integer (1-250), default `250`.
+- `cursor` (optional): pagination cursor from the previous response.
+
+Response:
+
+- Body: ZIP archive.
+- Each exported skill is rooted at `{publisher}/{slug}/`.
+- Hosted skills include the latest stored version files and are listed in
+  `_manifest.json` with `sourceRef: "public-clawhub"`.
+- Current GitHub-backed skills with a `clean` or `suspicious` scan include
+  `_source_handoff.json` with `sourceRef: "public-github"`, repo, commit, path,
+  content hash, and archive URL. They do not include ClawHub-hosted source files.
+- Each skill includes `_export_skill_meta.json`.
+- Archive entry paths are limited to 900 bytes in their signed JSON encoding;
+  files beyond that limit are reported in `_errors.json`.
+- `_manifest.json` is always included at the ZIP root.
+- `_errors.json` is included when individual skills or files could not be
+  exported before the archive manifest is sealed. `X-Export-Errors` reports
+  those same pre-stream errors.
+- Once streaming starts, every hosted file is bound to the signed archive
+  manifest by path, size, and SHA-256. If a signed file disappears or fails an
+  integrity check, the stream terminates and the client must discard the
+  partial ZIP and retry; the proxy never emits a completed archive whose
+  `_manifest.json` or `X-Export-Errors` misstates its contents.
+
+Headers:
+
+- `X-Next-Cursor`
+- `X-Has-More`
+- `X-Total-Returned`
+- `X-Date-Range`
+- `X-Export-Errors`
+
+### `GET /api/v1/plugins/export`
+
+Bulk export of latest public plugin releases for offline analysis.
+
+Auth:
+
+- API token required.
+
+Query params:
+
+- `startDate` (required): Unix milliseconds lower bound for plugin `updatedAt`.
+- `endDate` (required): Unix milliseconds upper bound for plugin `updatedAt`.
+- `limit` (optional): integer (1-250), default `250`.
+- `cursor` (optional): pagination cursor from the previous response.
+- `family` (optional): `code-plugin` or `bundle-plugin`. Omitted means both
+  plugin families.
+
+Response:
+
+- Body: ZIP archive.
+- Each exported plugin is rooted at `{family}/{packageName}/`.
+- Each exported plugin includes the latest release's stored files.
+- Per-plugin export metadata is stored at
+  `__clawhub_export/{family}/{packageName}/plugin_meta.json`.
+- `_manifest.json` is always included at the ZIP root.
+- `_errors.json` is included when individual plugins or files could not be
+  exported.
+
+Headers:
+
+- `X-Next-Cursor`
+- `X-Has-More`
+- `X-Total-Returned`
+- `X-Date-Range`
+- `X-Export-Errors`
 
 ### `GET /api/v1/plugins/search`
 
@@ -620,31 +1009,91 @@ Plugin-only search across code-plugin and bundle-plugin packages.
 
 Query params:
 
-- `q` (required): query string
+- `q` (optional): query string. Omitting it returns empty `results` and `connections`.
 - `limit` (optional): integer (1-100)
 - `isOfficial` (optional): `true` or `false`
-- `executesCode` (optional): `true` or `false`
-- `capabilityTag` (optional): capability filter for plugin packages
-- `category` (optional): plugin category filter. Current values:
-  `channels`, `mcp-tooling`, `data`, `security`, `observability`,
-  `automation`, `deployment`, `dev-tools`.
+- `category` (optional): plugin category filter. Use the 22 active values from
+  `GET /api/v1/plugins/categories`. Retired `tools`, `runtime`, and `gateway`
+  values remain readable for existing metadata and links.
 
 Notes:
 
+- The legacy v1 filter aliases documented under `GET /api/v1/plugins` are also
+  accepted.
 - Category filtering is a real API filter backed by plugin category digest
   rows, not a search-query rewrite.
-- Results are returned in relevance order and do not currently paginate.
+- `results` contains matching plugins in relevance order and does not paginate.
+- `connections` is separate from plugin results and their filters. An exact app name or
+  reviewed alias (for example, `gmail` or `gcal`), ignoring request words like `install`
+  and `plugin`, can return one app (`slug`, `name`, optional HTTPS `iconUrl`) and its
+  official `connectors` (`id`, `name`, `packageName`, vendor-specific `appId`).
+  An official plugin match does not hide the app connection.
+- `connectionsIncomplete: true` means a catalog or connector package lookup failed or
+  timed out; an empty `connections` array is then **not** evidence of no connection.
 - Browser UI sort controls for plugin search reorder the loaded relevance results,
   matching the current `/skills` browse behavior.
 
+### `GET /api/v1/feeds/templates` and `GET /v1/feeds/templates`
+
+Returns the separate experimental Official Templates feed, not an extension of
+stable plugin/skill feed v1. Its id is `clawhub-official-templates`; entries have
+`type: "template"`, bounded `templateManifestSummary`, and exactly one
+`public-clawhub` candidate with an exact version and `sha256:` artifact integrity.
+
+Only eligible canonical `@openclaw/*` Templates owned by the active, currently
+Official OpenClaw publisher are exported. This feed restriction does not remove
+otherwise eligible community Templates from the package APIs.
+
+Responses use `Cache-Control: no-store`, with ETag and Last-Modified validators
+and conditional `304` support. Missing, uninitialized, or policy-invalid snapshots
+return `503`; a nonempty snapshot also fails closed after publisher authority is
+revoked. See [Template authoring and feed consumption](./templates.md).
+
 ### `GET /api/v1/packages/{name}`
 
-Returns package detail metadata.
+Returns package detail metadata. The `owner.official` flag is the current publisher
+badge, independent of the package’s `isOfficial` flag. Response readers allow this
+field to be absent when querying registries that predate it.
 
 Notes:
 
-- Skills can also resolve through this route in the unified catalog.
+- `package.latestVersionPublication`, when present, identifies the trusted GitHub Actions workflow that published `package.latestVersion`. See `version.publication` below for its fields.
+- Skills and Templates can also resolve through this route in the unified catalog.
+- Package read routes also accept a Template's publisher-qualified reference:
+  `@publisher/slug` resolves an unscoped Template `slug` owned by `publisher`
+  when no package has that exact scoped name. The response keeps the stored
+  `package.name`. Plugins resolve by exact name only.
+- Template package metadata may include bounded `templateManifestSummary` and
+  `templateProfilePolicyVersion: 1`. The summary exposes identity and resource
+  counts, never the full manifest, prompt body, bootstrap, or profile contents.
+- The website can request `?view=template-detail`. A matching published latest
+  Template may add `templateRelease: { version, contents, llmAnalysis }` alongside
+  the unchanged `package` and `owner`. `contents` is the bounded UTF-8 preview
+  of the exact `CLAW.md` declared by that release’s validated `package.json`;
+  `llmAnalysis` is the same analysis returned by its exact-version endpoint.
+  Either may be null. Private or download-blocked content is not embedded.
+  Older servers and releases without a validated entry point omit the expansion;
+  clients can use the existing exact-version and file endpoints instead. Other
+  files are fetched explicitly, never inlined by this view.
+- Eligible community and official Templates are discoverable with `family=template`;
+  their current publisher must be active and match the package scope. The separate
+  Official feed has the narrower publisher policy described below.
 - Private packages return `404` unless the caller can read the owning publisher.
+
+### `GET /api/v1/packages/{name}/detail`
+
+Returns a plugin detail snapshot in one request: `package`, `owner`, `versions`
+(the first 10 published versions and `nextCursor`), the selected `version`,
+`readme`, and `security`. Existing package, version, and security field shapes are
+preserved. Code plugins and bundle plugins support this route.
+
+- `version` (optional query parameter) selects an exact release; otherwise the
+  current latest release is selected. A missing exact release returns `404`.
+- Package visibility and publisher permissions match the package metadata route.
+- Missing, moderation-blocked, or non-text README previews return `readme: null`.
+  The existing 200 KiB preview limit applies; oversized previews return `413`.
+- Security describes the selected release. Downloads still enforce their own
+  current moderation checks. Responses are not cached.
 
 ### `DELETE /api/v1/packages/{name}`
 
@@ -671,16 +1120,79 @@ Notes:
 ### `GET /api/v1/packages/{name}/versions/{version}`
 
 Returns one package version, including file metadata, compatibility,
-capabilities, verification, artifact metadata, and scan data.
+verification, artifact metadata, and scan data.
 
 Notes:
 
+- `version.publication`, when present, contains `kind: "github-actions"`, `repository`, `workflow` (filename), and `runId`. It identifies the workflow that authenticated this publish, not how the artifact was built. Manual publishes and releases with no recorded actor omit the field.
+- Template versions may include bounded `version.templateManifestSummary`; full
+  manifests remain only in the exact immutable artifact.
+- `version.pluginManifestSummary` exposes optional declared `contracts` (capability
+  family to name arrays), `providers`, and `channels`. For example, `contracts.tools`
+  names plugin tools; `contracts.videoGenerationProviders` names providers, not tools.
+  These declarations describe the published artifact, not current Gateway registrations.
+  Older summaries may omit these fields. A loose `SKILL.md` is not a bundled skill
+  unless the plugin manifest declares its skill root.
 - `version.artifact.kind` is `legacy-zip` for old-world package archives or
   `npm-pack` for ClawPack-backed releases.
 - ClawPack releases include npm-compatible `npmIntegrity`, `npmShasum`, and
   `npmTarballName` fields.
-- `version.sha256hash`, `version.vtAnalysis`, `version.llmAnalysis`, and `version.staticScan` are included when scan data exists.
+- `version.sha256hash` is deprecated compatibility metadata for old clients. It
+  hashes the exact ZIP bytes returned by `/api/v1/packages/{name}/download`.
+  Modern clients should use `version.artifact.sha256`, which identifies the
+  canonical release artifact.
+- `version.llmAnalysis` (ClawScan) and the other supporting scanner analyses are
+  included when scan data exists.
 - Private packages return `404` unless the caller can read the owning publisher.
+
+Template responses also expose `templateInventory`, an array of declared
+`{kind, source: "clawhub", ref, version}` references or
+`{kind, source: "bundled", path, name?}` directories for that exact release.
+The package-level inventory describes its current release. Counts in
+`templateManifestSummary.packages` are derived from the same inventory. These are
+declarations, not evidence of local installation; artifact provenance remains in
+`artifact.sha256` and the exact release version.
+
+### `GET /api/v1/packages/{name}/versions/{version}/publication`
+
+Returns publication state for an exact package version. This is a public read
+endpoint in the `read` rate-limit bucket. An optional bearer token affects
+package visibility exactly as on the version endpoint. Encode scoped names as
+`%40openclaw%2Fdiscord`; the `/@openclaw/discord/versions/...` path form also works.
+
+The response is a closed object with `name`, `version`, and one of these shapes:
+
+```json
+{ "name": "@openclaw/discord", "version": "2026.9.2", "state": "published" }
+{ "name": "@openclaw/discord", "version": "2026.9.2", "state": "absent" }
+{ "name": "@openclaw/discord", "version": "2026.9.2", "state": "pending", "stage": "staging" }
+{ "name": "@openclaw/discord", "version": "2026.9.2", "state": "pending", "stage": "checks", "attemptId": "..." }
+{ "name": "@openclaw/discord", "version": "2026.9.2", "state": "pending", "stage": "finalization", "attemptId": "..." }
+{ "name": "@openclaw/discord", "version": "2026.9.2", "state": "failed", "attemptId": "...", "recoverable": true }
+```
+
+An unknown version returns `200` with `absent`. Pending releases without a bound
+attempt return `staging`; checks and finalization include the bound attempt ID.
+Blocked or expired attempts, and blocked releases, return `failed` with
+`recoverable: false`. Failed responses omit `attemptId` only when no attempt row
+is bound. `recoverable` is advisory static recovery eligibility: it checks
+artifact/token bindings, package family, and moderation, but does not check the
+caller's publisher membership, active claims, or stored bytes. Recovery revalidates
+all of these and requires a current publisher's user API token.
+
+Invisible or soft-deleted packages and skill names return `404 Package not found`.
+Published releases follow the existing version endpoint's visibility: hidden
+published versions return `404 Version not found`, while moderated releases whose
+metadata remains readable return `published`. Publication state does not imply
+download permission. Error text, scanner results, identities, token IDs, GitHub
+run IDs, idempotency keys, artifact digests, and storage IDs are never returned.
+Attempt IDs grant no access to attempt details or recovery.
+
+Older servers may serve ordinary version JSON for this path. Clients should use
+a recognized, valid `state` response; on `404`, or `200` without `state`, fall back
+to `GET /api/v1/packages/{name}/versions/{version}` (`200` means published, `404`
+means not published). A `200` with an unknown state or malformed recognized shape
+must fail closed. Other non-2xx responses retain normal error handling and retries.
 
 ### `GET /api/v1/packages/{name}/versions/{version}/security`
 
@@ -697,6 +1209,9 @@ Response:
 
 ```json
 {
+  "overview": "ClawScan found no material security concerns.\n\nUse least-privileged credentials when configuring this plugin.",
+  "securityAuditUrl": "https://clawhub.ai/openclaw/plugins/example-plugin/security-audit?version=1.2.3",
+  "verdict": "malicious",
   "package": {
     "name": "@openclaw/example-plugin",
     "displayName": "Example Plugin",
@@ -725,6 +1240,13 @@ Response:
 
 Response fields:
 
+- `overview` is the canonical summary-and-guidance text shown by the package
+  security-audit page. Install clients may present it without reconstructing
+  audit text from scanner fields.
+- `verdict` is the display verdict used by the package security-audit page, derived from ClawScan including visible agentic-risk findings. It can differ from the download-policy `trust.scanStatus`. Older registries may omit it; clients should treat that as unavailable display metadata.
+- `securityAuditUrl` links to the exact release's package security-audit page.
+  A Template release links to `/<publisher>/templates/<name>/security-audit`;
+  plugin releases link to their plugin security-audit page.
 - `package.name`, `package.displayName`, and `package.family` identify the
   resolved registry package.
 - `release.releaseId`, `release.version`, and `release.createdAt` identify the
@@ -1116,59 +1638,25 @@ Supported states:
 Quarantined and revoked releases return `403` from artifact download routes.
 Every change writes an audit log entry.
 
-### `POST /api/v1/packages/backfill/artifacts`
-
-Admin-only maintenance endpoint for labeling older package releases with
-explicit artifact-kind metadata.
-
-Request body:
-
-```json
-{
-  "cursor": null,
-  "batchSize": 100,
-  "dryRun": true
-}
-```
-
-Response:
-
-```json
-{
-  "ok": true,
-  "scanned": 100,
-  "updated": 12,
-  "nextCursor": "cursor...",
-  "done": false,
-  "dryRun": true
-}
-```
-
-Notes:
-
-- Defaults to dry-run.
-- Releases without ClawPack storage are labeled `legacy-zip`.
-- Existing ClawPack-backed rows missing `artifactKind` are repaired as
-  `npm-pack`.
-- This does not generate ClawPacks or mutate artifact bytes.
-
 ### `GET /api/v1/packages/{name}/file`
 
-Returns raw text content for a package file.
+Returns exact stored package file bytes as a download. Add `preview=1` to request the same bounded
+UTF-8 text preview used for skill files.
 
 Query params:
 
 - `path` (required)
 - `version` (optional)
 - `tag` (optional)
+- `preview=1` (optional; returns `text/plain` or `415` when the bytes are not valid UTF-8)
 
 Notes:
 
 - Defaults to the latest release.
 - Uses the read rate bucket, not the download bucket.
-- Binary files return `415`.
-- File size limit: 200KB.
-- Pending VirusTotal scans do not block reads; malicious releases may still be withheld elsewhere.
+- Raw download limit: 10MB.
+- Text preview limit: 200KB; opaque files return `415` only for preview requests.
+- Pending security scans do not block reads; malicious releases may still be withheld elsewhere.
 - Private packages return `404` unless the caller can read the owning publisher.
 
 ### `GET /api/v1/packages/{name}/download`
@@ -1190,7 +1678,7 @@ Notes:
 - Responses include `ETag`, `Digest`, `X-ClawHub-Artifact-Type`, and
   `X-ClawHub-Artifact-Sha256` headers for resolver integrity checks.
 - Registry-only metadata is not injected into the downloaded archive.
-- Pending VirusTotal scans do not block downloads; malicious releases return `403`.
+- Pending security scans do not block downloads; malicious releases return `403`.
 - Private packages return `404` unless the caller is the owner.
 
 ### `GET /api/npm/{package}`
@@ -1233,7 +1721,9 @@ Response:
 
 ### `GET /api/v1/download`
 
-Downloads a zip of a skill version.
+Downloads a hosted skill version ZIP, or returns a GitHub source handoff for a
+current GitHub-backed skill with a `clean` or `suspicious` scan and no hosted
+version.
 
 Query params:
 
@@ -1245,7 +1735,14 @@ Notes:
 
 - If neither `version` nor `tag` is provided, the latest version is used.
 - Soft-deleted versions return `410`.
-- Download stats are counted as unique identities per hour (`userId` when API token is valid, otherwise IP).
+- Hosted skill versions return a streamed deterministic ZIP with
+  `Content-Disposition: attachment; filename="<slug>-<version>.zip"`. ClawHub
+  applies moderation, rate limiting, and download metering before streaming.
+- GitHub-backed skill handoffs do not proxy or mirror bytes. The JSON response
+  includes `sourceRef: "public-github"`, `repo`, `commit`, `path`, `contentHash`,
+  and `archiveUrl`; scan/current state is a gate and is not included as success
+  payload metadata.
+- Download stats are counted as unique identities per UTC day (`userId` when API token is valid, otherwise IP).
 
 ## Auth endpoints (Bearer token)
 
@@ -1274,7 +1771,7 @@ Publishes a new version.
 
 ### `POST /api/v1/packages`
 
-Publishes a code-plugin or bundle-plugin release.
+Publishes a code-plugin, bundle-plugin, or experimental Template release.
 
 - Requires Bearer token auth.
 - Requires `multipart/form-data`.
@@ -1285,15 +1782,33 @@ Publishes a code-plugin or bundle-plugin release.
 - Use either `files` or `clawpack`, never both in the same request.
 - JSON bodies and caller-supplied `payload.files` / `payload.artifact`
   metadata are rejected.
-- Direct multipart publish requests are capped at 18MB. ClawPack tarballs may
-  use the upload-url flow up to the 120MB tarball cap.
-- Optional payload field: `ownerHandle`. When present, only admins may publish on behalf of that owner.
+- Direct multipart publish requests are capped at 4MB because the public API is
+  served through Vercel functions, which reject larger request bodies with
+  `413` before ClawHub sees them. Larger ClawPack tarballs must use the
+  upload-url flow, up to the 120MB tarball cap.
+- Optional payload field: `ownerHandle`. The actor must have publish access to the selected publisher.
 
 Validation highlights:
 
-- `family` must be `code-plugin` or `bundle-plugin`.
-- Plugin packages require `openclaw.plugin.json`. ClawPack `.tgz` uploads must
-  contain it at `package/openclaw.plugin.json`.
+- `family` must be `code-plugin`, `bundle-plugin`, or `template`.
+- Templates require a safe package-relative `package.json.openclaw.template`
+  manifest pointer (normally `CLAW.md`), an already-built npm-pack `.tgz` in
+  `clawpack`, and canonical lowercase `expectedArtifactSha256`. Missing or
+  mismatched digests, source-folder/extracted-file payloads, and invalid manifests
+  are rejected. Publication, retry, and download retain those exact artifact bytes.
+  Template validation does not bypass ownership, moderation, or scanning. See
+  [Template packages](./templates.md) for the full manifest contract.
+- Code plugins require `openclaw.plugin.json` with their native `id`. ClawPack
+  `.tgz` uploads must contain it at `package/openclaw.plugin.json`.
+- Bundle plugins require at least one supported host manifest. When several are present,
+  ClawHub selects `.codex-plugin/plugin.json`, then `.cursor-plugin/plugin.json`, then
+  `.claude-plugin/plugin.json`, matching OpenClaw. The selected manifest must have a non-empty
+  `name`. Its runtime identity is OpenClaw's lowercase, hyphen-normalized name,
+  never a native envelope, upload hint, or temporary directory name. Path-like,
+  control-character, or unidentifiable names are rejected. A supplied bundle
+  `format` or `id` must match the selected manifest. Unknown formats are rejected. Native package entrypoints require `code-plugin`.
+- Plugin metadata files are bounded to 256 KiB and must be UTF-8 JSON objects.
+  Selecting a manifest does not remove any files from security inspection.
 - Code plugins require `package.json`, source repo metadata, source commit
   metadata, config schema metadata, `openclaw.compat.pluginApi`, and
   `openclaw.build.openclawVersion`.
@@ -1301,6 +1816,28 @@ Validation highlights:
 - Only the `openclaw` org publisher and current `openclaw` org members'
   personal publishers may publish to the `official` channel.
 - On-behalf publishes still validate official-channel eligibility against the target owner account.
+
+### `POST /api/v1/publish/attempts/{id}/recover`
+
+Recover a failed staged OpenClaw plugin release with a normal user Bearer token
+and current package publish access. The only accepted JSON field is:
+
+```json
+{ "manualOverrideReason": "Retry the retained artifacts after workflow failure" }
+```
+
+The reason must contain 1–500 characters after trimming. A new successor returns
+`202`; an exact authorized replay returns `200` and its existing outcome.
+Responses contain `ok`, `attemptId`, `recoveredFromAttemptId`, `packageId`,
+`releaseId`, `name`, `version`, `status`, `publicationStatus`, and `reused`.
+Follow the successor with `GET /api/v1/publish/attempts/{id}` using the same user
+token. Pending is not published; fresh security checks and current authorization
+must pass before the retained release becomes public.
+
+Invalid bodies return `400`, invalid credentials `401`, undisclosed or missing
+attempts `404`, and conflicting or ineligible recovery state `409`. A `409` with
+`Retry-After` means the sealed attempt is still active and may be retried after
+the indicated delay; other `409` responses are terminal for that request.
 
 ### `DELETE /api/v1/skills/{slug}` / `POST /api/v1/skills/{slug}/undelete`
 
@@ -1359,6 +1896,27 @@ owner can later publish the real code-plugin or bundle-plugin release into that 
 
 - Body: `{ "handle": "openclaw", "slugs": ["diffs"], "packageNames": ["@openclaw/diffs"], "reason": "reserved for official OpenClaw plugin" }`
 - Response: `{ "ok": true, "succeeded": 2, "failed": 0, "results": [{ "kind": "slug", "name": "diffs", "ok": true, "action": "reserved" }] }`
+
+### `POST /api/v1/users/publisher-recovery`
+
+Admin-only. Recovers a personal publisher for a verified replacement GitHub OAuth principal
+without editing Convex Auth account rows. The request must name both immutable GitHub
+provider account ids; mutable handles are only used as an operator-facing guard.
+
+The endpoint defaults to dry-run. Applying recovery requires `dryRun: false` and
+`confirmIdentityVerified: true` after staff independently verify continuity between both
+GitHub principals. Recovery fails closed when the destination user's current personal
+publisher has skills, packages, or GitHub skill sources.
+Recovery also migrates legacy `ownerUserId` fields for the recovered publisher's skills,
+skill slug aliases, packages, package inspector warnings, and derived search digest rows so
+direct-owner paths agree with the new publisher authority. An active protected-handle
+reservation for the recovered handle is also reassigned to the replacement user so later
+profile synchronization cannot restore the former user's competing authority. Each primary table is bounded to
+100 rows per apply transaction; larger recoveries must first use a resumable owner migration.
+GitHub skill sources are publisher-scoped and reported as checked rather than rewritten.
+
+- Body: `{ "handle": "gingiris", "nextUserHandle": "gingiris-1031", "previousGitHubProviderAccountId": "123", "nextGitHubProviderAccountId": "456", "reason": "Verified account continuity for issue #2555", "confirmIdentityVerified": true, "dryRun": false }`
+- Response: `{ "ok": true, "dryRun": false, "recovered": true, "publisherId": "...", "handle": "gingiris", "previousUser": { "userId": "...", "handle": "gingiris", "nextHandle": "gingiris-recovered", "githubProviderAccountId": "123", "authAccountCount": 1 }, "nextUser": { "userId": "...", "handle": "gingiris-1031", "nextHandle": "gingiris", "githubProviderAccountId": "456", "authAccountCount": 1 }, "retiredPersonalPublisher": null, "resourceOwnerMigration": { "limitPerTable": 100, "skills": 1, "skillSlugAliases": 1, "packages": 0, "packageInspectorWarnings": 0, "githubSourcesChecked": 1, "handleReservations": 1 }, "identityVerified": true, "reason": "Verified account continuity for issue #2555" }`
 
 ### Owner slug management endpoints
 
@@ -1514,7 +2072,8 @@ Response:
 
 ### `POST /api/v1/stars/{slug}` / `DELETE /api/v1/stars/{slug}`
 
-Add/remove a star (highlights). Both endpoints are idempotent.
+Add/remove a Bookmark. The legacy `stars` route and response field names remain
+for compatibility. Both endpoints are idempotent.
 
 Responses:
 
@@ -1533,7 +2092,7 @@ Still supported for older CLI versions:
 - `GET /api/cli/whoami`
 - `POST /api/cli/upload-url`
 - `POST /api/cli/publish`
-- `POST /api/cli/telemetry/sync`
+- `POST /api/cli/telemetry/install` — also used by the current CLI for install events.
 - `POST /api/cli/skill/delete`
 - `POST /api/cli/skill/undelete`
 
@@ -1541,7 +2100,14 @@ See `DEPRECATIONS.md` for removal plan.
 
 `POST /api/cli/upload-url` returns `uploadUrl` and `uploadTicket`. Package
 publishes that stage a ClawPack tarball must send the resulting storage id as
-`clawpack` and the returned ticket as `clawpackUploadTicket`.
+`clawpack` and the returned ticket as `clawpackUploadTicket`. GitHub Actions
+publishes use separate upload- and publish-scoped credentials; the server
+accepts the ticket only when both credentials belong to the same authorization
+transaction.
+
+## Agent Skills discovery
+
+`GET` and `HEAD /{owner}/skills/{slug}/.well-known/agent-skills/index.json` proxy the skill's Agent Skills index. Each upstream request has a ten-second deadline covering both response headers and the complete GET body. An upstream timeout fails discovery instead of returning a partial index. Completed responses preserve the upstream status, content type, and cache policy; HEAD returns no body.
 
 ## Registry discovery (`/.well-known/clawhub.json`)
 
@@ -1557,3 +2123,63 @@ Schema:
 ```
 
 If you self-host, serve this file (or set `CLAWHUB_REGISTRY` explicitly; legacy `CLAWDHUB_REGISTRY`).
+
+## Staff Featured curation
+
+These endpoints require an active moderator/admin API token and return private,
+uncached results. Recommendations never publish themselves.
+
+- `GET /api/v1/featured/{plugin|skill}` returns editorial revision, reservations
+  (including pending reasons), and the last approved publication in its explicit order.
+- `POST /api/v1/skills-sh/{owner}/{repo}/{slug}/featured` accepts `{ "featured": true }`
+  (or `false`) for a public, installable mirrored entry. It shares the sixteen-slot
+  skill limit, preserves timestamps on repeated adds, and records staff audit history.
+  CLI: `clawhub-admin skills feature skills-sh:humanlayer/skills/show-me`.
+- `POST /api/v1/featured/plugin/editorial` accepts `expectedRevision` and up to
+  eight `{ id, name, displayName, reason }` entries. Identities use `plugin:<package>`.
+  Missing catalog entries remain reserved; saving does not change public badges.
+- `POST /api/v1/featured/{plugin|skill}/publish` accepts exactly sixteen distinct
+  `items`, the reviewed recommendation `reportId`, `expectedEditorialRevision`, `expectedPublicationAt` (null initially),
+  `periodStart`, `periodEnd`, and `dryRun`. Timestamps are Unix milliseconds;
+  the evidence period is thirty completed UTC days, end exclusive.
+
+Each publication item has `id`, `version`, `selectionBasis` (`editorial` or
+`telemetry`) and `reason`. Automatic plugin entries include positive `downloads30d`
+and nonnegative `downloads7d` from metered ClawHub downloads (`package-daily-downloads`);
+skills keep `installs30d` and `installs7d` (`skill-daily-installs`). Both rank by the
+30-day count, then the final seven days, then stable identity. Downloads measure
+ClawHub activity, not unique users or successful installs, and exclude npm traffic.
+Plugin order is all eight saved editorial reservations followed by eight telemetry
+selections. Skills use sixteen native `clawhub:<skill-id>` identities, all telemetry
+selections. Include the matching editorial counts when the report provides them.
+Regenerate saved plugin recommendations based on installs before publishing.
+Native-only skill reports
+cannot publish while skills.sh selections are present; remove those selections first.
+
+Create the recommendation report through `POST /api/v1/search-insights/reports`
+with `view: "recommendations"`, the catalog and completed `endDay`, then read its
+ready result. Publication must match that saved report's exact identities, order,
+versions, reasons, counts and period. Expired reports or changed evidence require a
+new report and review. The publication retains its report ID and evidence hash
+after the private report expires.
+
+Publication revalidates current public versions, security and installability before
+changing any badges. Version/revision/publication conflicts return `409`; other
+invalid selections return `400`. With `dryRun: true`, no badges, audit records or
+notifications change. Applying the set atomically removes former members outside
+it, preserves retained badge timestamps, records selection provenance/order in the
+audit history, and sends no digest or Featured notification.
+
+The staff CLI reads the same API and emits JSON:
+
+```bash
+clawhub-admin featured get plugin
+clawhub-admin featured editorial editorial.json
+clawhub-admin featured publish plugin approved-plugins.json
+clawhub-admin featured publish plugin approved-plugins.json --apply
+clawhub-admin featured publish skill approved-skills.json --apply
+```
+
+`publish` defaults to a dry run regardless of the file's `dryRun` value. Use
+`--apply` only after the exact selection has been approved. Counts describe recorded
+install events, not unique users or proven successful runtime installations.

@@ -1,8 +1,8 @@
 ---
-summary: "CLI reference: commands, flags, config, lockfile, sync behavior."
+summary: "CLI reference: commands, flags, config, and lockfile behavior."
 read_when:
   - Using the ClawHub CLI
-  - Debugging install, update, publish, or sync
+  - Debugging install, update, or publish
 ---
 
 # CLI
@@ -29,7 +29,7 @@ clawhub whoami
 
 - `--workdir <dir>`: working directory (default: cwd; falls back to Clawdbot workspace if configured)
 - `--dir <dir>`: install dir under workdir (default: `skills`)
-- `--site <url>`: base URL for browser login (default: `https://clawhub.ai`)
+- `--site <url>`: site base URL for registry discovery and device verification (default: `https://clawhub.ai`). A saved token is sent only to the registry origin stored with it. Discovery of another origin leaves that login in place, including a legacy `auth.clawhub.ai` registry. Discovered registry URLs must be `http` or `https` and must not contain userinfo.
 - `--registry <url>`: API base URL (default: discovered, else `https://clawhub.ai`)
 - `--no-input`: disable prompts
 
@@ -81,9 +81,20 @@ Stores your API token + cached registry URL.
 
 ### `login` / `auth login`
 
-- Default: opens browser to `<site>/cli/auth` and completes via loopback callback.
-- Headless: `clawhub login --token clh_...`
-- Remote/headless interactive: `clawhub login --device` prints a code and waits while you authorize it at `<site>/cli/device`.
+- Default: prints a one-time code and verification URL. Open the printed URL
+  on this or another device, sign in with GitHub if needed, type the code from
+  the terminal, and select **Authorize**. The page does not fill the code in
+  from the link.
+  The CLI polls for approval, verifies the API token via `whoami`, and saves it
+  in your config. It does not open a browser or start a local callback server.
+- `--device`: explicitly selects the default device flow.
+- `--no-browser`: accepted without `--token`; device login already prints the URL.
+- `--label <label>`: labels the token created by device login (default:
+  `CLI device login`). Does not rename a token supplied with `--token`.
+- Unattended/CI: `clawhub login --token <token>` verifies and stores an existing
+  API token. `--no-input` alone still waits for device approval.
+
+See [CLI login](./auth.md#cli-login) for the approval steps and expiry guidance.
 
 ### `whoami`
 
@@ -94,9 +105,10 @@ Stores your API token + cached registry URL.
 - Prints the stored API token to stdout.
 - Useful for piping a local login token into CI secret setup commands.
 
-### `star <slug>` / `unstar <slug>`
+### `star <skill>` / `unstar <skill>`
 
-- Adds/removes a skill from your highlights.
+- Adds/removes a skill from your Bookmarks. Command names remain `star` and
+  `unstar` for compatibility.
 - Calls `POST /api/v1/stars/<slug>` and `DELETE /api/v1/stars/<slug>`.
 - `--yes` skips confirmation.
 
@@ -105,19 +117,32 @@ Stores your API token + cached registry URL.
 - Calls `/api/v1/search?q=...`.
 - Output includes the skill slug, owner handle, display name, and relevance score.
 - Search favors exact slug/name token matches before download popularity. A standalone slug token such as `map` matches `personal-map` more strongly than the substring inside `amap`.
-- Downloads are a small popularity prior, not a guarantee of top placement.
-- If a skill should appear but does not, run `clawhub inspect <slug>` while logged in to check owner-visible moderation diagnostics before renaming metadata.
+- Popularity is a small ranking prior, not a guarantee of top placement.
+- `--prefix`: lists a deterministic page of matching slugs through `/api/v1/skills`; pass the printed `--cursor` to continue until no cursor remains.
+- `--exact`: restricts relevance search to exact slug matches.
+- `--prefix` and `--exact` are mutually exclusive.
+- `--cursor` is valid only with `--prefix`.
+- If a skill should appear but does not, run `clawhub inspect @owner/slug` while logged in to check owner-visible moderation diagnostics before renaming metadata.
 
 ### `explore`
 
-- Lists newest skills via `/api/v1/skills?limit=...&sort=createdAt` (sorted by `createdAt` desc).
+- Lists public registry skills. Without an owner, the default order is newest first.
 - Flags:
   - `--limit <n>` (1-200, default: 25)
-  - `--sort newest|updated|downloads|rating|installs|installsAllTime|trending` (default: newest)
+  - `--owner <handle>` lists the skills on that publisher's public profile, even when you're logged in as the owner. Handles are case-insensitive and may start with `@`. An unknown publisher and one with no public skills both return an empty list.
+  - `--cursor <cursor>` continues a previous `--owner` page. Keep the same owner and follow the printed cursor (or `nextCursor` in JSON) until none remains.
+  - `--sort newest|updated|rating|downloads|installs|trending` changes the global list order. Owner pages have a fixed order; omit `--sort`. Legacy install sort aliases still work for the global list.
   - `--json` (machine-readable output)
-- Output: `<slug>  v<version>  <age>  <summary>` (summary truncated to 50 chars).
+- Output: `<ownerHandle>/<slug>  v<version>  <age>  <summary>` (summary truncated to 50 chars).
+- In unfiltered results, older custom registries selected with `--registry` may omit `ownerHandle` or `latestVersion` on individual skills. The CLI preserves their slug-only output and displays `v?` for an omitted or null version.
+- A registry that ignores `--owner` cannot confirm the requested owner, so the CLI fails rather than printing global results. Older CLIs can still use unfiltered `explore`, but do not recognize the new flags. `clawhub list` still lists locally installed skills.
 
-### `inspect <slug>`
+```sh
+clawhub explore --owner @openclaw --limit 10
+clawhub explore --owner @openclaw --limit 10 --cursor '<nextCursor>' --json
+```
+
+### `inspect @owner/slug`
 
 - Fetches skill metadata and version files without installing.
 - `--version <version>`: inspect a specific version (default: latest).
@@ -125,42 +150,75 @@ Stores your API token + cached registry URL.
 - `--versions`: list version history (first page).
 - `--limit <n>`: max versions to list (1-200).
 - `--files`: list files for the selected version.
-- `--file <path>`: fetch raw file content (text files only; 200KB limit).
-- `--json`: machine-readable output.
+- `--file <path>`: fetch raw file bytes (10MB limit).
+- `--json`: machine-readable output; `--file` includes exact bytes as base64 and UTF-8 text when available.
 
-### `install <slug>`
+While logged in as the owner, `clawhub inspect @owner/slug --version 2.0.0`
+also reports a retained version's publication status when the public version is
+unavailable. It distinguishes failed checks from missing evidence and identifies
+an older public release separately. Output includes stored-report and support
+guidance; it does not retry checks or release the upload. JSON places the status
+in `publication` and recovery guidance in `nextSteps`. Held content is not returned
+by `--file` or `--files`; these requests exit unsuccessfully after showing status.
 
-- Resolves latest version via `/api/v1/skills/<slug>`.
+### `skill publication <skill>`
+
+- Shows the publication stage of one exact skill version to its owner.
+- Calls `GET /api/v1/skills/{slug}/versions/{version}/publication`.
+- `--version` is required. The public latest version is a different question: a held upload is omitted from the public version list.
+- Prints the stage, whether a retry is already waiting, and the `clawhub scan download` command when a stored report may exist.
+- `published` means publication of that version is complete. It does not mean the skill is currently visible. A moderation hold can still restrict public reads.
+- The text does not include worker errors, findings, attempt ids, or storage ids.
+- `--json` prints the response object unchanged.
+- Log in first. Anonymous and unauthorized callers get the same refusal as the HTTP route.
+
+Example:
+
+```bash
+clawhub skill publication @owner/slug --version 1.2.3
+```
+
+### `install @owner/slug`
+
+- Resolves latest version for the named owner and skill.
 - Downloads zip via `/api/v1/download`.
 - Extracts into `<workdir>/<dir>/<slug>`.
-- Refuses to overwrite pinned skills; run `clawhub unpin <slug>` first.
+- Refuses to overwrite pinned skills; run `clawhub unpin <skill>` first.
 - Writes:
   - `<workdir>/.clawhub/lock.json` (legacy `.clawdhub`)
   - `<skill>/.clawhub/origin.json` (legacy `.clawdhub`)
 
-### `uninstall <slug>`
+A completed replacement stays installed if deleting its old backup fails. The leftover `.backup-` directory can be removed once the file lock is released. Failures before the replacement completes still restore the previous install.
+
+### `uninstall <skill>`
 
 - Removes `<workdir>/<dir>/<slug>` and deletes the lockfile entry.
+- Does not send uninstall telemetry or decrement ClawHub install counts.
+  Running `clawhub sync` does not reconcile removals.
 - Interactive: asks for confirmation.
 - Non-interactive (`--no-input`): requires `--yes`.
 
 ### `list`
 
-- Reads `<workdir>/.clawhub/lock.json` (legacy `.clawdhub`).
-- Shows `pinned` next to skills frozen with `clawhub pin`, including the optional reason.
+- Lists skills tracked in `<workdir>/.clawhub/lock.json` (legacy `.clawdhub`).
+- Shows `pinned` next to tracked skills frozen with `clawhub pin`, including the optional reason.
+- Also lists skill folders in the active install directory, including folders
+  copied by hand, under **Manually installed (not tracked by clawhub)**.
+  Listing them does not add them to the lockfile. `clawhub update --all` skips
+  them, and `clawhub pin` and `clawhub uninstall` require a tracked entry.
 
-### `pin <slug>`
+### `pin <skill>`
 
 - Marks an installed skill as pinned in the lockfile.
 - `--reason <text>` records why the skill is frozen.
-- Pinned skills are skipped by `update --all` and rejected by direct `update <slug>`.
+- Pinned skills are skipped by `update --all` and rejected by direct `update <skill>`.
 - Pinned skills also reject `install --force` so the local bytes cannot be replaced accidentally.
 
-### `unpin <slug>`
+### `unpin <skill>`
 
 - Removes the lockfile pin from an installed skill so future updates can modify it.
 
-### `update [slug]` / `update --all`
+### `update [@owner/slug]` / `update --all`
 
 - Computes fingerprint from local files.
 - If fingerprint matches a known version: no prompt.
@@ -168,17 +226,29 @@ Stores your API token + cached registry URL.
   - refuses by default
   - overwrites with `--force` (or prompt, if interactive)
 - Pinned skills are never updated by `--force`.
-- `update <slug>` fails fast for pinned slugs and tells you to run `clawhub unpin <slug>` first.
+- `update <skill>` fails fast for pinned skills and tells you to run `clawhub unpin <skill>` first.
 - `update --all` skips pinned slugs and prints a summary of what stayed frozen.
 
 ### `skill publish <path>`
 
-- Publishes via `POST /api/v1/skills` (multipart).
-- Requires semver: `--version 1.2.3`.
+- Compares the local bundle fingerprint with ClawHub and exits successfully when
+  the content is already published.
+- New skills default to `1.0.0`; changed skills default to the next patch
+  version.
+- `--version <version>` explicitly selects a version and publishes even when the
+  content matches an existing version.
+- `--dry-run` resolves the publish without uploading; `--json` prints a
+  machine-readable result.
 - `--owner <handle>` publishes under an org/user publisher handle when the
   actor has publisher access.
 - `--migrate-owner` moves an existing skill to `--owner` while publishing a new
   version. Requires admin/owner access on both publishers.
+- `--categories <slugs>` and `--topics <topics>` take comma-separated values and
+  set where the skill appears in browse filters. A skill first published without
+  `--categories` is stored as `other`; a later publish that omits the flag keeps
+  whatever is already stored. Valid category slugs, the limits, and the reserved
+  topic names are listed in
+  [Skill catalog metadata](./publishing.md#skill-catalog-metadata).
 - Owner and review behavior is explained in `docs/publishing.md`.
 - Publishing a skill means it is released under `MIT-0` on ClawHub.
 - Published skills are free to use, modify, and redistribute without attribution.
@@ -186,26 +256,87 @@ Stores your API token + cached registry URL.
 - Legacy alias: `publish <path>`.
 
 ```bash
-clawhub skill publish ./my-skill --version 1.0.0
+clawhub skill publish ./my-skill --dry-run
+clawhub skill publish ./my-skill
+clawhub skill publish ./my-skill --version 2.0.0
 ```
 
-### `scan [path]`
+#### GitHub Actions
+
+ClawHub's reusable
+[`skill-publish.yml`](https://github.com/openclaw/clawhub/blob/main/.github/workflows/skill-publish.yml)
+workflow calls `skill publish` for one `skill_path`, or for each immediate skill
+folder under `root` (default: `skills`). It skips unchanged skills and uses the
+same automatic patch-version behavior.
+
+Set `dry_run: true` to preview without a token. Real publishes require the
+`clawhub_token` secret.
+
+Optional `changelog`, `categories`, and `topics` inputs map to the matching
+`skill publish` flags, and `clear_categories` / `clear_topics` remove metadata a
+skill already carries. A skill first published without `categories` is stored as
+`other`, the same as `sync`. Because catalog metadata applies to every skill the
+run publishes and suspends the unchanged-skill skip described above, see the
+notes under [GitHub Actions](#github-actions-1) before setting it catalog-wide.
+
+### `sync`
+
+- Scans the current workdir, the configured skills directory, and any
+  `--root <dir>` folders for local skill folders containing `SKILL.md` or
+  `skill.md`.
+- Compares each local skill fingerprint with ClawHub and publishes only new or
+  changed skills.
+- New skills publish as `1.0.0`; changed skills publish the next patch version
+  by default. Use `--bump minor|major` for update batches that should move by a
+  larger semver step.
+- `--dry-run` shows the publish plan without uploading; `--json` prints a
+  machine-readable plan.
+- `--all` publishes every new or changed skill without prompting. Without
+  `--all`, interactive terminals let you select the skills to publish.
+- `--owner <handle>` publishes under an org/user publisher handle when the
+  actor has publisher access.
+- `sync` is one-way publish only. It does not install, update, download, or
+  report install/download telemetry.
+- `sync` has no `--categories` or `--topics`. Skills first published through
+  `sync` are stored as `other` until someone sets
+  [skill catalog metadata](./publishing.md#skill-catalog-metadata) on them.
+
+```bash
+clawhub sync --all --dry-run
+clawhub sync --all
+clawhub sync --root ./skills --owner openclaw --bump minor
+```
+
+### `scan --slug <slug>`
 
 - Requires `clawhub login`.
 - Runs ClawHub ClawScan through `POST /api/v1/skills/-/scan`, then polls until the scan is terminal.
 - Scans are asynchronous and may take time to complete. While queued, the terminal spinner shows the current prioritized scan position and how many scans are ahead.
-- Local path scans are always ephemeral. They upload the local skill bundle for scanning, print the security report, and never create or update a published skill/version.
-- Published scans require ownership or publisher management access. Moderators/admins can use the same backend through `clawhub-mod`.
+- Published scans require ownership or publisher management access. Moderators/admins can use the same backend through `clawhub-admin`.
 - `--update` is valid only with `--slug`; it writes successful published scan results back to the selected version.
-- `--output <file.zip>` downloads the full report archive with `manifest.json`, `clawscan.json`, `skillspector.json`, `static-analysis.json`, `virustotal.json`, and `README.md`.
+- `--output <file.zip>` downloads the full report archive with `manifest.json`, `clawscan.json`, `endor.json`, `skillspector.json`, and `README.md`.
 - `--json` prints the full poll response for automation.
+- Local path scans are no longer supported. Upload a new version, then use `scan download` to retrieve the stored scan results for that submitted version.
 
 ```bash
-clawhub scan ./my-skill
-clawhub scan ./my-skill --output report.zip
 clawhub scan --slug gifgrep
 clawhub scan --slug gifgrep --version 1.2.3
 clawhub scan --slug gifgrep --update --output report.zip
+```
+
+### `scan download <name>`
+
+- Requires `clawhub login`.
+- Downloads the stored scan report ZIP for a submitted skill or plugin version, including versions that were blocked or hidden by ClawHub security checks.
+- Skill downloads use the skill slug and default to `--kind skill`.
+- Plugin downloads use the package name and require `--kind plugin`.
+- `--version` is required so authors inspect the exact submitted version that ClawHub blocked.
+- `--output <file.zip>` chooses the destination path.
+- When the publication checks of a skill version stopped before a verdict, the archive holds `manifest.json`, `publication.json`, and a `README.md` that says the scan failed with no safety verdict. It gives the check states, whether a retry is waiting, and what to do next. It does not include worker errors.
+
+```bash
+clawhub scan download gifgrep --version 1.2.3
+clawhub scan download @scope/demo --version 2.0.0 --kind plugin --output report.zip
 ```
 
 #### GitHub Actions
@@ -237,6 +368,9 @@ jobs:
     with:
       owner: nvidia
       dry_run: false
+      changelog: "Describe the changes in this release."
+      categories: "automation"
+      topics: "code-review,linting"
     secrets:
       clawhub_token: ${{ secrets.CLAWHUB_TOKEN }}
 ```
@@ -246,42 +380,95 @@ Notes:
 - `root` defaults to `skills` for catalog repos.
 - Pass `skill_path: skills/review-helper` to process one skill folder.
 - `owner` maps to the CLI `--owner` flag; omit it to publish as the authenticated user.
+- `changelog`, `categories`, and `topics` map to the matching `skill publish`
+  flags and are optional. Omitting them leaves the published metadata untouched.
+- Like `tags`, these three apply to **every** skill the run publishes. Pass
+  `skill_path` when the values describe one skill rather than the whole catalog.
+- **`categories` and `topics` suspend the "skips unchanged skills" behavior
+  described above.** The CLI treats supplied catalog metadata as authoritative
+  and bypasses its already-published short-circuit, so a catalog-wide run
+  publishes a **new patch version of every selected skill**, including skills
+  whose files did not change. The `clear_categories` and `clear_topics` flags
+  count as supplied metadata and do the same. `changelog` does not: a run that
+  passes only `changelog` still reports unchanged skills as `alreadySynced`.
+  Use `skill_path` to keep a metadata edit from releasing a whole catalog.
+- `changelog` reaches the CLI verbatim, the way `skill publish --changelog`
+  stores it, so Markdown indentation and trailing hard-break spaces survive the
+  workflow; a value that is only whitespace counts as omitted. `categories` and
+  `topics` are trimmed instead, being slug lists.
+- Categories and topics are comma-separated and validated server-side, so an
+  unknown category slug or a topic over the per-skill limit fails the publish
+  after the run has already built and validated the skill.
+- To remove categories or topics already on a skill, set `clear_categories: true`
+  or `clear_topics: true`. A workflow input cannot distinguish `categories: ""`
+  from an omitted `categories`, so the empty string keeps meaning "leave them
+  alone" and the boolean is what sends the CLI's `--categories ""`. Setting a
+  non-empty value and its `clear_` flag together fails the run rather than
+  picking one silently. `changelog` has no such flag: the CLI already reads an
+  omitted `--changelog` as empty.
+- The run logs echo the resolved `skill publish` command for each target, so a
+  forwarded flag is visible in CI output. Keep the values non-sensitive.
 - V1 skill publishing uses `clawhub_token`; GitHub OIDC trusted publishing is package-only for now.
 
-### `delete <slug>`
+### `delete <skill>`
 
-- Soft-delete a skill (owner, moderator, or admin).
+- Without `--version`, soft-delete a skill (owner, moderator, or admin).
 - Calls `DELETE /api/v1/skills/{slug}`.
 - Owner-initiated soft deletes reserve the slug for 30 days; the command prints the expiry time.
-- `--reason <text>` records a moderation note on the skill and audit log.
+- `--version <version>` withdraws one owned non-latest version through a fail-closed,
+  version-specific route. The version number remains reserved and cannot be republished with
+  different contents. Publish a replacement before deleting the current latest version. Platform
+  staff do not bypass ownership for this version-only flow.
+- `--reason <text>` records a moderation note on a whole-skill soft-delete and audit log.
 - `--note <text>` is an alias for `--reason`.
 - `--yes` skips confirmation.
+- The legacy `POST /api/cli/skill/delete` endpoint rejects a supplied `version` instead of
+  interpreting it as a whole-skill delete.
 
-### `undelete <slug>`
+### `undelete <skill>`
 
 - Restore a hidden skill (owner, moderator, or admin).
 - Calls `POST /api/v1/skills/{slug}/undelete`.
+- `--version <version>` restores only the exact retained artifact previously withdrawn by the same
+  owner actor. It does not make the restored version latest or recreate removed tags.
+- Version restore calls `POST /api/v1/skills/{slug}/versions/{version}/restore`.
 - `--reason <text>` records a moderation note on the skill and audit log.
 - `--note <text>` is an alias for `--reason`.
 - `--yes` skips confirmation.
 
-### `hide <slug>`
+### `skill tag <skill> <version>`
+
+- Moves an owned skill tag to an existing public version; `latest` is the default.
+- Calls `POST /api/v1/skills/{slug}/tags/{tag}`.
+- Org publishers require owner or admin membership, matching version withdrawal.
+- Use this to roll `latest` back after an accidental higher-version publish; publishing a lower
+  version alone intentionally does not replace the highest-semver latest version.
+- `--tag <tag>` selects another tag.
+- `--yes` skips confirmation.
+
+Example:
+
+```bash
+clawhub skill tag @owner/example 1.2.3 --yes
+```
+
+### `hide <skill>`
 
 - Hide a skill (owner, moderator, or admin).
 - Alias for `delete`.
 
-### `unhide <slug>`
+### `unhide <skill>`
 
 - Unhide a skill (owner, moderator, or admin).
 - Alias for `undelete`.
 
-### `skill rename <slug> <new-slug>`
+### `skill rename <skill> <new-name>`
 
 - Rename an owned skill and keep the previous slug as a redirect alias.
 - Calls `POST /api/v1/skills/{slug}/rename`.
 - `--yes` skips confirmation.
 
-### `skill merge <source-slug> <target-slug>`
+### `skill merge <source> <target>`
 
 - Merge one owned skill into another owned skill.
 - The source slug stops listing publicly and becomes a redirect alias to the target.
@@ -291,15 +478,18 @@ Notes:
 ### `transfer`
 
 - Ownership transfer workflow.
-- Transfers to user handles create a pending request that the recipient accepts.
-- Transfers to org/publisher handles apply immediately only when the actor has
-  admin access to both the current owner and destination publisher.
+- Requests to another user normally create a pending request that the recipient accepts.
+- Requests to an org or your own personal publisher use a direct publisher move.
+  API callers can also select this path explicitly with `toOwner` or `toPublisherHandle`.
+- Direct publisher moves apply immediately and require admin access to both the
+  current owner and destination publisher, unless performed by a platform admin.
+  The destination must be active; moderation restrictions still apply.
 - Subcommands:
-  - `transfer request <slug> <handle> [--message "..."] [--yes]`
+  - `transfer request <skill> <handle> [--message "..."] [--yes]`
   - `transfer list [--outgoing]`
-  - `transfer accept <slug> [--yes]`
-  - `transfer reject <slug> [--yes]`
-  - `transfer cancel <slug> [--yes]`
+  - `transfer accept <skill> [--yes]`
+  - `transfer reject <skill> [--yes]`
+  - `transfer cancel <skill> [--yes]`
 - Endpoints:
   - `POST /api/v1/skills/{slug}/transfer`
   - `POST /api/v1/skills/{slug}/transfer/accept`
@@ -313,7 +503,7 @@ Notes:
 - Browses or searches the unified package catalog via `GET /api/v1/packages` and `GET /api/v1/packages/search`.
 - Use this for plugins and other package-family entries; top-level `search` remains the skill search surface.
 - Flags:
-  - `--family skill|code-plugin|bundle-plugin`
+  - `--family skill|code-plugin|bundle-plugin|template`
   - `--official`
   - `--executes-code`
   - `--target <target>`, `--os <os>`, `--arch <arch>`, `--libc <libc>`
@@ -344,7 +534,7 @@ clawhub package explore episodic-claw --family code-plugin
 - `--versions`: list version history (first page).
 - `--limit <n>`: max versions to list (1-100).
 - `--files`: list files for the selected version.
-- `--file <path>`: fetch raw file content (text files only; 200KB limit).
+- `--file <path>`: fetch a bounded UTF-8 text preview (200KB limit).
 - `--json`: machine-readable output.
 
 ### `package download <name>`
@@ -392,12 +582,45 @@ clawhub package verify ./example-plugin-1.2.3.tgz --package @openclaw/example-pl
 clawhub package verify ./example-plugin-1.2.3.tgz --sha256 <hex>
 ```
 
+### `package validate <source>`
+
+- Requires Node.js 22.13+ on the 22.x line or Node.js 24+; run the installed CLI
+  under Node.js rather than the Bun shortcut for this command.
+- Runs the ClawHub CLI's bundled Plugin Inspector against a local plugin package
+  folder.
+- Defaults to offline/static validation, without locating or importing a local
+  OpenClaw checkout.
+- Hard compatibility errors exit non-zero. Warning-only findings are printed but
+  exit zero.
+- Flags:
+  - `--out <dir>`: write Plugin Inspector reports to this directory.
+  - `--openclaw <path>`: inspect against an explicit local OpenClaw checkout.
+  - `--runtime`: enable runtime capture; imports plugin code.
+  - `--allow-execute`: allow runtime capture in an isolated workspace.
+  - `--no-mock-sdk`: disable mocked OpenClaw SDK during runtime capture.
+  - `--json`: machine-readable output.
+
+Example:
+
+```bash
+clawhub package validate ./example-plugin
+```
+
+If validation reports a package, manifest, SDK import, or artifact finding, see
+[Plugin validation fixes](./plugin-validation-fixes.md), then rerun the command.
+
 ### `package delete <name>`
 
-- Soft-deletes a package and all releases.
-- Requires the package owner, an org publisher owner/admin, platform moderator,
-  or platform admin.
+- Without `--version`, soft-deletes a package and all releases.
+- `--version <version>` withdraws one owned non-latest release through a fail-closed,
+  version-specific route. The version number remains reserved and cannot be republished with
+  different contents. Publish a replacement before deleting the current latest version. This
+  version-only flow requires the package owner or an org publisher admin; platform staff do not
+  bypass package ownership.
+- Whole-package soft-delete requires the package owner, an org publisher owner/admin, platform
+  moderator, or platform admin.
 - Flags:
+  - `--version <version>`: withdraw one non-latest version.
   - `--yes`: skip confirmation.
   - `--json`: machine-readable output.
 
@@ -405,6 +628,7 @@ Example:
 
 ```bash
 clawhub package delete @openclaw/example-plugin --yes
+clawhub package delete @openclaw/example-plugin --version 1.2.3 --yes
 ```
 
 ### `package undelete <name>`
@@ -413,7 +637,11 @@ clawhub package delete @openclaw/example-plugin --yes
 - Requires the package owner, an org publisher owner/admin, platform moderator,
   or platform admin.
 - Calls `POST /api/v1/packages/{name}/undelete`.
+- `--version <version>` restores only the exact retained release previously withdrawn by the same
+  owner actor. It does not make the release latest or recreate removed package tags/dist-tags.
+- Version restore calls `POST /api/v1/packages/{name}/versions/{version}/restore`.
 - Flags:
+  - `--version <version>`: restore one owner-withdrawn release.
   - `--yes`: skip confirmation.
   - `--json`: machine-readable output.
 
@@ -474,9 +702,67 @@ Example:
 clawhub package moderation-status @openclaw/example-plugin
 ```
 
+### `package audit <name>`
+
+- Prints the stored security findings for one exact package version.
+- Calls `GET /api/v1/packages/{name}/versions/{version}`.
+- `--version` is required. The public latest version is a different question.
+- Prints A.I.G, SkillSpector, and the LLM judge when those reports are stored.
+  Each finding shows its rule or issue id, severity, file location, and message.
+  An A.I.G title stays next to the message, with the stored description and
+  remediation. The LLM report includes the stored findings text, guidance,
+  dimension details, and concern explanations. Source snippets and file
+  digests are not printed.
+- Code plugins also show Endor dependency reachability. A completed report
+  shows the total reachable findings and each stored severity and summary;
+  the stored list can be shorter than the total. A failed or skipped report
+  shows its status and public reason. An absent report is marked `not stored`.
+- A scanner that was not stored is printed as `not stored`. That is not a clean
+  scan. This command does not change publication or download checks.
+- Flags:
+  - `--version <version>`: exact version.
+  - `--json`: a closed report. It is not the raw version document.
+
+Example:
+
+```bash
+clawhub package audit @openclaw/example-plugin --version 1.2.3
+```
+
+### `package publication <name>`
+
+- Shows the publication state of one exact package version.
+- Calls `GET /api/v1/packages/{name}/versions/{version}/publication`.
+- `--version` is required. The public latest version is a different question:
+  a pending release is omitted from the public version list.
+- Prints `published`, `absent`, `pending` (`staging`, `checks`, or
+  `finalization`), or `failed`. The text does not include scan findings,
+  report bodies, or digests.
+- A registry that predates this route can answer `404`, or `200` with the
+  version document and no `state`. The command then reads
+  `GET /api/v1/packages/{name}/versions/{version}`. A public version is
+  reported as published. A response that already has `state` but does not
+  match the publication contract still fails.
+- `recoverable: true` means an authorized publisher may recover the attempt.
+  It does not mean the current login can. The text shows
+  `clawhub package recover <attempt-id> --manual-override-reason "<reason>"`.
+- This does not say whether the package is an official migration candidate.
+  Use `package readiness` for that check.
+- Flags:
+  - `--version <version>`: exact version.
+  - `--json`: machine-readable output, the response object unchanged.
+
+Example:
+
+```bash
+clawhub package publication @openclaw/example-plugin --version 1.2.3
+```
+
 ### `package readiness <name>`
 
 - Checks whether a package is ready for future OpenClaw consumption.
+- A community package fails the `official` check here even when its latest
+  version is public. Use `package publication` for an exact version.
 - Calls `GET /api/v1/packages/{name}/readiness`.
 - Reports blockers for official status, ClawPack availability, artifact digest,
   source provenance, OpenClaw compatibility, host targets, environment metadata,
@@ -519,21 +805,35 @@ clawhub publisher create opik --display-name "Opik"
 
 ### `package publish <source>`
 
-- Publishes a code plugin or bundle plugin via `POST /api/v1/packages`.
+- Publishes a code plugin, bundle plugin, or built Template artifact via `POST /api/v1/packages`.
 - `<source>` accepts:
   - Local folder path: `./my-plugin`
   - Local ClawPack npm-pack tarball: `./my-plugin-1.2.3.tgz`
   - GitHub repo: `owner/repo` or `owner/repo@ref`
   - GitHub URL: `https://github.com/owner/repo`
-- Metadata is auto-detected from `package.json`, `openclaw.plugin.json`, and
+- Template family detection uses `package.json.openclaw.template`; use
+  `--family template` to select it explicitly. The retired family name is not an alias.
+- Plugin metadata is auto-detected from `package.json`, `openclaw.plugin.json`, and
   real OpenClaw bundle markers such as `.codex-plugin/plugin.json`,
   `.claude-plugin/plugin.json`, and `.cursor-plugin/plugin.json`.
 - `.tgz` sources are treated as ClawPack. The CLI uploads the exact npm-pack
   bytes and uses the extracted `package/` contents only for validation and
   metadata prefill.
+- Experimental Templates must be published from an already-built `.tgz`. Template
+  source folders and GitHub sources are rejected; use `openclaw templates build`
+  first. The publish request binds the local SHA-256, and ClawHub returns that
+  digest after accepting the exact bytes.
 - Code-plugin folders are packed into a ClawPack npm tarball before upload so
   OpenClaw installs can verify the exact artifact. Bundle-plugin folders still
   use the extracted-file publish path.
+- A bundle can contain manifests for several hosts. ClawHub selects the first
+  present in OpenClaw's order: Codex, Cursor, then Claude. The selected manifest
+  must declare a non-empty `name`, which determines the canonical runtime identity.
+  No added `openclaw.plugin.json` envelope is required. If supplied,
+  `--bundle-format` must match the selected manifest. Explicit
+  native entrypoints take precedence during family detection; use the matching
+  family rather than rewriting a manifest. All original files remain uploaded
+  and inspected, including companion skill and native manifests.
 - For GitHub sources, source attribution is auto-populated from the repo, resolved commit, ref, and subpath.
 - For local folders, source attribution is auto-detected from local git when the origin remote points at GitHub.
 - External code plugins must declare `openclaw.compat.pluginApi` and
@@ -541,7 +841,27 @@ clawhub publisher create opik --display-name "Opik"
   Top-level `package.json.version` is not used as a fallback for publish validation.
 - `--dry-run` previews the resolved publish payload without uploading.
 - `--json` emits machine-readable output for CI.
+- `--wait` waits for pre-publication security checks and returns only after the
+  release is published or reaches a terminal failure state.
+- `--wait-timeout <seconds>` sets the `--wait` deadline (default: 1800).
 - `--owner <handle>` publishes under a user or org publisher handle when the actor has publisher access.
+- Code-plugin and bundle-plugin categories come from `openclaw.plugin.json`.
+  Declare exactly one category, for example `"categories": ["agent-runtimes"]`.
+  An explicit manifest declaration takes priority. If the field is omitted,
+  ClawHub generates one category from bounded package metadata and documentation
+  using its configured model (default: GPT-5.6 Luna), with `other` as the fallback
+  when classification is unavailable. Omission does not preserve a category
+  supplied on an earlier publish. See [Plugin catalog metadata](./publishing.md#plugin-catalog-metadata).
+- `--categories <slugs>` remains accepted for compatibility, but is ignored for
+  plugin publishes, including `--categories ""`. The CLI prints a deprecation
+  warning to stderr, including with `--json` and `--dry-run`. Move declarations
+  into the manifest; remove the field to request automatic classification.
+  Experimental [`--family template`](./templates.md) publishes still store categories
+  passed through this flag as-is.
+- `--topics <topics>` is separate from categories and still accepts comma-separated
+  values. Omit it to preserve existing topics; pass `--topics ""` to clear them.
+  The [topic rules](./publishing.md#skill-catalog-metadata) apply to every family,
+  including `template`.
 - Scoped package names must match the selected owner. See `docs/publishing.md`.
 - Existing flags (`--family`, `--name`, `--version`, `--source-repo`, `--source-commit`, `--source-ref`, `--source-path`) still work as overrides.
 - Private GitHub repos require `GITHUB_TOKEN`.
@@ -558,13 +878,13 @@ source attribution before creating a live release:
 ```bash
 npm pack
 clawhub package publish ./my-plugin-1.2.3.tgz --family code-plugin --dry-run
-clawhub package publish ./my-plugin-1.2.3.tgz --family code-plugin
+clawhub package publish ./my-plugin-1.2.3.tgz --family code-plugin --wait
 ```
 
 #### Local folder flow
 
 For code plugins, folder publish builds and uploads a ClawPack artifact from
-the package folder:
+the package folder. This convenience does not apply to Templates:
 
 ```bash
 clawhub package publish ./my-plugin --family code-plugin --dry-run
@@ -609,6 +929,8 @@ Notes:
   more detailed compatibility metadata.
 - If you are using an older `clawhub` CLI release, upgrade before publishing so
   the local preflight checks run before upload.
+- If validation reports a remediation code, see
+  [Plugin validation fixes](./plugin-validation-fixes.md).
 
 #### GitHub Actions
 
@@ -647,41 +969,118 @@ jobs:
       clawhub_token: ${{ secrets.CLAWHUB_TOKEN }}
 ```
 
+To attach release and catalog metadata, add the matching CLI values to the
+job's existing `with` block. Keep `dry_run: true` on pull-request jobs; use
+`dry_run: false` only on the trusted publish job shown above.
+
+```yaml
+with:
+  changelog: "Describe the changes in this release."
+  topics: "automation,productivity"
+```
+
 Notes:
 
 - The reusable workflow defaults `source` to the caller repo.
 - For monorepos, pass `source_path` so the workflow publishes the plugin
   package folder, for example `source_path: extensions/codex`.
+- `name` sets the registry package name (for example, `"@obsidian/obsidian"`);
+  `display_name` sets its human-readable title (for example, `Obsidian`). For
+  bundles without a `package.json`, set `name`, `display_name`, and `version`
+  explicitly rather than relying on inferred metadata. Pin a workflow revision
+  that declares these inputs; the `v0.12.0` example above predates them.
+- `changelog` and `topics` are optional and map to the matching CLI flags.
+  Topics use comma-separated values. Omit `topics` to preserve existing topics,
+  or set `clear_topics: true` to remove them. Do not combine `topics` with
+  `clear_topics: true`.
+- For plugins, declare exactly one category in `openclaw.plugin.json` as described
+  in [Plugin catalog metadata](./publishing.md#plugin-catalog-metadata). Omit that
+  field to let ClawHub classify the release automatically using its configured
+  model (default: GPT-5.6 Luna).
+- The legacy `categories` and `clear_categories` inputs still forward
+  `--categories` for compatibility. Plugin publishes ignore both and print a
+  deprecation warning; they cannot set, preserve, or clear a plugin's category.
+  Remove these workflow inputs when migrating the declaration into the manifest.
+  Experimental Template publishes retain their existing category behavior.
 - Pin the reusable workflow to a stable tag or full commit SHA. Do not run release publishing from `@main`.
 - `pull_request` should use `dry_run: true` so CI stays non-polluting.
 - Real publishes should be limited to trusted events such as `workflow_dispatch` or tag pushes.
 - Trusted publishing without a secret only works on `workflow_dispatch`; tag pushes still need `clawhub_token`.
 - Keep `clawhub_token` available for first publish, untrusted packages, or break-glass publishes.
+- Real publishes wait for definitive publication by default. Set
+  `wait_for_publication: false` only when a caller intentionally wants the
+  legacy submit-and-return behavior.
+- `publication_timeout_minutes` controls the publication wait deadline and
+  defaults to 30 minutes (maximum: 40).
 - The workflow uploads the JSON result as an artifact and exposes it as workflow outputs.
 
-### `sync`
+### `package trusted-publisher get <name>`
 
-- Scans for local skill folders and publishes new/changed ones.
-- Roots can be any folder: a skills directory or a single skill folder with `SKILL.md`.
-- Auto-adds Clawdbot skill roots when `~/.clawdbot/clawdbot.json` is present:
-  - `agent.workspace/skills` (main agent)
-  - `routing.agents.*.workspace/skills` (per-agent)
-  - `~/.clawdbot/skills` (shared)
-  - `skills.load.extraDirs` (shared packs)
-- Respects `CLAWDBOT_CONFIG_PATH` / `CLAWDBOT_STATE_DIR` and `OPENCLAW_CONFIG_PATH` / `OPENCLAW_STATE_DIR`.
+- Shows the GitHub Actions trusted publisher config for a package.
+- Use this after setting config to confirm the repository, workflow filename,
+  and optional environment pin.
 - Flags:
-  - `--root <dir...>` extra scan roots
-  - `--all` upload without prompting
-  - `--dry-run` show plan only
-  - `--json` machine-readable summary for CI
-  - `--owner <handle>` publish under a user or org publisher
-  - `--bump patch|minor|major` (default: patch)
-  - `--changelog <text>` (non-interactive)
-  - `--tags a,b,c` (default: latest)
-  - `--concurrency <n>` (default: 4)
-  - `--source-repo <repo>`, `--source-commit <sha>`, `--source-ref <ref>` for GitHub provenance
+  - `--json`: machine-readable output.
 
-Telemetry:
+Example:
 
-- Sent during `sync` when logged in, unless `CLAWHUB_DISABLE_TELEMETRY=1` (legacy `CLAWDHUB_DISABLE_TELEMETRY=1`).
+```bash
+clawhub package trusted-publisher get @openclaw/example-plugin
+```
+
+### `package trusted-publisher set <name>`
+
+- Attaches or replaces GitHub Actions trusted publisher config for an existing
+  package.
+- The package must be created first through normal manual or token-authenticated
+  `clawhub package publish`.
+- After config is set, future supported GitHub Actions publishes can use
+  OIDC/trusted publishing without a long-lived ClawHub token.
+- `--repository <repo>` must be `owner/repo`.
+- `--workflow-filename <file>` must match the workflow file name in
+  `.github/workflows/`.
+- `--environment <name>` is optional. When configured, the GitHub Actions
+  environment in the OIDC claim must match exactly.
+- ClawHub verifies the configured GitHub repository when this command runs.
+  Public repositories can be verified through public GitHub metadata. Private
+  repositories require ClawHub to have GitHub access to that repository, for
+  example through a future ClawHub GitHub App installation or another authorized
+  GitHub integration.
+- Flags:
+  - `--repository <repo>`: GitHub repository, for example `openclaw/example-plugin`.
+  - `--workflow-filename <file>`: workflow file name, for example `package-publish.yml`.
+  - `--environment <name>`: optional exact-match GitHub Actions environment.
+  - `--json`: machine-readable output.
+
+Example:
+
+```bash
+clawhub package trusted-publisher set @openclaw/example-plugin \
+  --repository openclaw/example-plugin \
+  --workflow-filename package-publish.yml \
+  --environment release
+```
+
+### `package trusted-publisher delete <name>`
+
+- Removes trusted publisher config from a package.
+- Use this as rollback if the workflow, repository, or environment pin needs to
+  be disabled or re-created.
+- Future real publishes must use normal authenticated publishing until config is
+  set again.
+- Flags:
+  - `--json`: machine-readable output.
+
+Example:
+
+```bash
+clawhub package trusted-publisher delete @openclaw/example-plugin
+```
+
+### Install telemetry
+
+- Sent after `clawhub install <slug>` when logged in, unless
+  `CLAWHUB_DISABLE_TELEMETRY=1` is set.
+- Reporting is best-effort. Install commands do not fail if telemetry is
+  unavailable.
 - Details: `docs/telemetry.md`.

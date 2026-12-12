@@ -1,14 +1,14 @@
 /* @vitest-environment node */
 
-import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAuthTokenModuleMocks,
   createHttpModuleMocks,
   createRegistryModuleMocks,
   createUiModuleMocks,
-  makeGlobalOpts,
+  makeGlobalOpts as makeOpts,
 } from "../../../test/cliCommandTestKit.js";
+import type { SkillOrigin } from "../../skills.js";
 
 const mockIntro = vi.fn();
 const mockOutro = vi.fn();
@@ -19,11 +19,11 @@ const mocked = <T>(value: T) =>
   value as T & { mockImplementation: (...args: unknown[]) => unknown };
 
 const defaultFindSkillFolders = async (root: string) => {
-  if (!root.endsWith(resolve("/scan"))) return [];
+  if (!root.endsWith("/scan")) return [];
   return [
-    { folder: resolve("/scan/new-skill"), slug: "new-skill", displayName: "New Skill" },
-    { folder: resolve("/scan/synced-skill"), slug: "synced-skill", displayName: "Synced Skill" },
-    { folder: resolve("/scan/update-skill"), slug: "update-skill", displayName: "Update Skill" },
+    { folder: `${root}/new-skill`, slug: "new-skill", displayName: "New Skill" },
+    { folder: `${root}/synced-skill`, slug: "synced-skill", displayName: "Synced Skill" },
+    { folder: `${root}/update-skill`, slug: "update-skill", displayName: "Update Skill" },
   ];
 };
 
@@ -31,7 +31,6 @@ vi.mock("@clack/prompts", () => ({
   intro: (value: string) => mockIntro(value),
   outro: (value: string) => mockOutro(value),
   multiselect: (args: unknown) => mockMultiselect(args),
-  text: vi.fn(async () => ""),
   isCancel: () => false,
 }));
 
@@ -39,9 +38,6 @@ const authTokenMocks = createAuthTokenModuleMocks();
 const registryMocks = createRegistryModuleMocks();
 const httpMocks = createHttpModuleMocks();
 const uiMocks = createUiModuleMocks();
-httpMocks.downloadZip.mockImplementation(
-  async (_registry?: unknown, _args?: unknown) => new Uint8Array([1, 2, 3]),
-);
 const mockApiRequest = httpMocks.apiRequest;
 const mockFail = uiMocks.fail;
 const mockSpinner = uiMocks.spinner;
@@ -49,27 +45,15 @@ vi.mock("../authToken.js", () => authTokenMocks.moduleFactory());
 vi.mock("../registry.js", () => registryMocks.moduleFactory());
 vi.mock("../../http.js", () => httpMocks.moduleFactory());
 vi.mock("../ui.js", () => ({
-  createSpinner: vi.fn(() => mockSpinner),
+  createCrabLoader: vi.fn(() => mockSpinner),
   fail: (message: string) => mockFail(message),
   formatError: (error: unknown) => (error instanceof Error ? error.message : String(error)),
   isInteractive: () => interactive,
-  promptConfirm: uiMocks.promptConfirm,
 }));
 
 vi.mock("../scanSkills.js", () => ({
   findSkillFolders: vi.fn(defaultFindSkillFolders),
   getFallbackSkillRoots: vi.fn(() => []),
-}));
-
-const mockResolveClawdbotSkillRoots = vi.fn(
-  async () =>
-    ({
-      roots: [] as string[],
-      labels: {} as Record<string, string>,
-    }) as const,
-);
-vi.mock("../clawdbotConfig.js", () => ({
-  resolveClawdbotSkillRoots: () => mockResolveClawdbotSkillRoots(),
 }));
 
 const mockListTextFiles = vi.fn(async (folder: string) => [
@@ -81,109 +65,75 @@ const mockHashSkillFiles = vi.fn((files: Array<{ relPath: string; bytes: Uint8Ar
     .join("|"),
   files: [],
 }));
-const mockHashSkillZip = vi.fn((_zip?: Uint8Array) => ({
-  fingerprint: "remote-fingerprint",
-  files: [],
-}));
-const mockReadSkillOrigin = vi.fn(async (_folder?: string) => null);
+const mockReadSkillOrigin = vi.fn(async (_folder?: string): Promise<SkillOrigin | null> => null);
 vi.mock("../../skills.js", () => ({
-  listTextFiles: (folder: string) => mockListTextFiles(folder),
+  listSkillFiles: (folder: string) => mockListTextFiles(folder),
   hashSkillFiles: (files: Array<{ relPath: string; bytes: Uint8Array }>) =>
     mockHashSkillFiles(files),
-  hashSkillZip: (zip: Uint8Array) => mockHashSkillZip(zip),
   readSkillOrigin: (folder: string) => mockReadSkillOrigin(folder),
 }));
 
 const mockCmdPublish = vi.fn();
+const mockPrepareSkillFilesForPublish = vi.fn(async (folder: string) => mockListTextFiles(folder));
 vi.mock("./publish.js", () => ({
   cmdPublish: (opts: unknown, folder: unknown, options?: unknown) =>
     mockCmdPublish(opts, folder, options),
+  prepareSkillFilesForPublish: (folder: string) => mockPrepareSkillFilesForPublish(folder),
+  resolveDefaultOwnerHandle: async (_registry: string, _token: string) => "steipete",
 }));
 
 const { cmdSync } = await import("./sync");
 
-function makeOpts() {
-  return makeGlobalOpts();
+function mockDefaultSkillResolution() {
+  mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
+    if (args.path?.startsWith("/api/v1/resolve?")) {
+      const u = new URL(`https://x.test${args.path}`);
+      const slug = u.searchParams.get("slug");
+      if (slug === "new-skill") throw new Error("Skill not found");
+      if (slug === "synced-skill") {
+        return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
+      }
+      if (slug === "update-skill") {
+        return { match: null, latestVersion: { version: "1.0.0" } };
+      }
+    }
+    throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
+  });
 }
 
 afterEach(async () => {
   vi.clearAllMocks();
   mockCmdPublish.mockReset();
+  mockPrepareSkillFilesForPublish.mockImplementation(async (folder: string) =>
+    mockListTextFiles(folder),
+  );
+  mockReadSkillOrigin.mockImplementation(async (_folder?: string) => null);
   process.exitCode = undefined;
-  const { findSkillFolders } = await import("../scanSkills.js");
+  const { findSkillFolders, getFallbackSkillRoots } = await import("../scanSkills.js");
   mocked(findSkillFolders).mockImplementation(defaultFindSkillFolders);
+  mocked(getFallbackSkillRoots).mockImplementation(() => []);
 });
 
 vi.spyOn(console, "log").mockImplementation((...args) => {
   mockLog(args.map(String).join(" "));
 });
+
 describe("cmdSync", () => {
-  it("classifies skills as new/update/synced (dry-run, mocked HTTP)", async () => {
-    interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-
-    await cmdSync(makeOpts(), { root: [resolve("/scan")], all: true, dryRun: true }, true);
-
-    expect(mockCmdPublish).not.toHaveBeenCalled();
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Already synced/);
-    expect(output).toMatch(/synced-skill/);
-
-    const dryRunOutro = mockOutro.mock.calls.at(-1)?.[0];
-    expect(String(dryRunOutro)).toMatch(/Dry run: would upload 2 skill/);
-  });
-
   it("emits CI JSON dry-run without requiring auth", async () => {
     interactive = false;
     const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
+    mockDefaultSkillResolution();
 
     let output = "";
     try {
       await cmdSync(
         makeOpts(),
         {
-          root: [resolve("/scan")],
+          root: ["/scan"],
           all: true,
           dryRun: true,
           json: true,
           owner: "nvidia",
-          sourceRepo: "NVIDIA/skills",
-          sourceCommit: "abc123",
-          sourceRef: "refs/heads/main",
         },
         false,
       );
@@ -194,6 +144,13 @@ describe("cmdSync", () => {
 
     expect(authTokenMocks.requireAuthToken).not.toHaveBeenCalled();
     expect(mockCmdPublish).not.toHaveBeenCalled();
+    expect(mockPrepareSkillFilesForPublish).toHaveBeenCalledTimes(3);
+    for (const call of mockApiRequest.mock.calls) {
+      const path = String(call[1]?.path ?? "");
+      if (path.startsWith("/api/v1/resolve?")) {
+        expect(new URL(`https://x.test${path}`).searchParams.get("ownerHandle")).toBe("nvidia");
+      }
+    }
     expect(mockLog).not.toHaveBeenCalled();
     expect(mockIntro).not.toHaveBeenCalled();
     expect(mockOutro).not.toHaveBeenCalled();
@@ -203,12 +160,7 @@ describe("cmdSync", () => {
       dryRun: boolean;
       owner?: string;
       summary: { wouldPublish: number; alreadySynced: number; failed: number };
-      wouldPublish: Array<{
-        slug: string;
-        version: string;
-        status: string;
-        source?: { repo: string };
-      }>;
+      wouldPublish: Array<{ slug: string; version: string; status: string }>;
       alreadySynced: Array<{ slug: string; version: string }>;
       published: unknown[];
       failed: unknown[];
@@ -221,7 +173,6 @@ describe("cmdSync", () => {
       ["new-skill", "1.0.0", "new"],
       ["update-skill", "1.0.1", "update"],
     ]);
-    expect(parsed.wouldPublish[0]?.source?.repo).toBe("NVIDIA/skills");
     expect(parsed.alreadySynced).toEqual([
       expect.objectContaining({ slug: "synced-skill", version: "1.2.3" }),
     ]);
@@ -229,167 +180,14 @@ describe("cmdSync", () => {
     expect(parsed.failed).toEqual([]);
   });
 
-  it("prints bullet lists and selects all actionable by default", async () => {
-    interactive = true;
-    mockMultiselect.mockImplementation(async (args?: unknown) => {
-      const { initialValues } = args as { initialValues: string[] };
-      return initialValues;
-    });
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-
-    await cmdSync(
-      makeOpts(),
-      { root: [resolve("/scan")], all: false, dryRun: false, bump: "patch" },
-      true,
-    );
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/To sync/);
-    expect(output).toMatch(/- new-skill/);
-    expect(output).toMatch(/- update-skill/);
-    expect(output).toMatch(/Already synced/);
-    expect(output).toMatch(/- synced-skill/);
-
-    const lastCall = mockMultiselect.mock.calls.at(-1);
-    const promptArgs = lastCall ? (lastCall[0] as { initialValues: string[] }) : undefined;
-    expect(promptArgs?.initialValues.length).toBe(2);
-    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
-  });
-
-  it("passes owner and source provenance into real bulk publishes", async () => {
+  it("publishes selected skills without reporting install telemetry", async () => {
     interactive = false;
-    const opts = makeGlobalOpts(resolve("/repo"));
-    const { findSkillFolders } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async (root: string) => {
-      if (root !== resolve("/repo/skills")) return [];
-      return [
-        { folder: resolve("/repo/skills/new-skill"), slug: "new-skill", displayName: "New Skill" },
-        {
-          folder: resolve("/repo/skills/update-skill"),
-          slug: "update-skill",
-          displayName: "Update Skill",
-        },
-      ];
-    });
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "mikehollinger" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
+    mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
+      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
+      if (args.path?.startsWith("/api/v1/resolve?")) {
         const u = new URL(`https://x.test${args.path}`);
         const slug = u.searchParams.get("slug");
         if (slug === "new-skill") throw new Error("Skill not found");
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-
-    await cmdSync(
-      opts,
-      {
-        root: [resolve("/repo/skills")],
-        all: true,
-        dryRun: false,
-        owner: "nvidia",
-        tags: "latest,catalog",
-        sourceRepo: "https://github.com/NVIDIA/skills",
-        sourceCommit: "abc123",
-        sourceRef: "refs/heads/main",
-      },
-      false,
-    );
-
-    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
-    expect(mockCmdPublish.mock.calls.map((call) => call[2])).toEqual([
-      expect.objectContaining({
-        slug: "new-skill",
-        owner: "nvidia",
-        version: "1.0.0",
-        tags: "latest,catalog",
-        sourceRepo: "https://github.com/NVIDIA/skills",
-        sourceCommit: "abc123",
-        sourceRef: "refs/heads/main",
-        sourcePath: "skills/new-skill",
-      }),
-      expect.objectContaining({
-        slug: "update-skill",
-        owner: "nvidia",
-        version: "1.0.1",
-        tags: "latest,catalog",
-        sourceRepo: "https://github.com/NVIDIA/skills",
-        sourceCommit: "abc123",
-        sourceRef: "refs/heads/main",
-        sourcePath: "skills/update-skill",
-      }),
-    ]);
-  });
-
-  it("uses dot source path for a root skill publish", async () => {
-    interactive = false;
-    const opts = makeGlobalOpts(resolve("/repo"));
-    const { findSkillFolders } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async (root: string) => {
-      if (root !== resolve("/repo")) return [];
-      return [{ folder: resolve("/repo"), slug: "root-skill", displayName: "Root Skill" }];
-    });
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "mikehollinger" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        throw new Error("Skill not found");
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-
-    await cmdSync(
-      opts,
-      {
-        all: true,
-        dryRun: false,
-        sourceRepo: "NVIDIA/root-skill",
-        sourceCommit: "abc123",
-      },
-      false,
-    );
-
-    expect(mockCmdPublish).toHaveBeenCalledTimes(1);
-    expect(mockCmdPublish.mock.calls[0]?.[2]).toEqual(
-      expect.objectContaining({
-        slug: "root-skill",
-        sourcePath: ".",
-      }),
-    );
-  });
-
-  it("labels unmatched local content as proposed publish versions, not registry updates", async () => {
-    interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
         if (slug === "synced-skill") {
           return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
         }
@@ -397,440 +195,426 @@ describe("cmdSync", () => {
           return { match: null, latestVersion: { version: "1.0.0" } };
         }
       }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
+      throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
     });
 
-    await cmdSync(makeOpts(), { root: [resolve("/scan")], all: true, dryRun: true }, true);
+    await cmdSync(makeOpts(), { root: ["/scan"], all: true, dryRun: false }, true);
 
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/update-skill\s+LOCAL CHANGES latest 1\.0\.0; publish 1\.0\.1/);
-    expect(output).toMatch(/new-skill\s+NEW \(publish 1\.0\.0\)/);
-    expect(output).not.toMatch(/UPDATE 1\.0\.0/);
+    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
+    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { slug: string }).slug)).toEqual([
+      "new-skill",
+      "update-skill",
+    ]);
+    for (const call of mockApiRequest.mock.calls) {
+      const path = String(call[1]?.path ?? "");
+      if (path.startsWith("/api/v1/resolve?")) {
+        expect(new URL(`https://x.test${path}`).searchParams.get("ownerHandle")).toBe("steipete");
+      }
+    }
+    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { owner: string }).owner)).toEqual([
+      "steipete",
+      "steipete",
+    ]);
+    expect(
+      mockApiRequest.mock.calls.some((call) => call[1]?.path === "/api/cli/telemetry/install"),
+    ).toBe(false);
   });
 
-  it("shows condensed synced list when nothing to sync", async () => {
+  it("owner-qualifies fork provenance from installed origins", async () => {
     interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
+    mockReadSkillOrigin.mockImplementation(async (folder?: string) =>
+      folder?.endsWith("/new-skill")
+        ? {
+            version: 1,
+            registry: "https://clawhub.ai",
+            slug: "new-skill",
+            ownerHandle: "openclaw",
+            installedVersion: "1.2.3",
+            installedAt: 1,
+          }
+        : null,
+    );
+    mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
       if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        return { match: { version: "1.0.0" }, latestVersion: { version: "1.0.0" } };
+      if (args.path?.startsWith("/api/v1/resolve?")) {
+        const u = new URL(`https://x.test${args.path}`);
+        const slug = u.searchParams.get("slug");
+        if (slug === "new-skill") throw new Error("Skill not found");
+        return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
       }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
+      throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
     });
 
-    await cmdSync(makeOpts(), { root: [resolve("/scan")], all: true, dryRun: false }, true);
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Already synced/);
-    expect(output).toMatch(/new-skill@1.0.0/);
-    expect(output).toMatch(/synced-skill@1.0.0/);
-    expect(output).not.toMatch(/\n-/);
-
-    const outro = mockOutro.mock.calls.at(-1)?.[0];
-    expect(String(outro)).toMatch(/Nothing to sync/);
-  });
-
-  it("dedupes duplicate slugs before publishing", async () => {
-    interactive = false;
-    const { findSkillFolders } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async (root: string) => {
-      if (!root.endsWith(resolve("/scan"))) return [];
-      return [
-        { folder: resolve("/scan/dup-skill"), slug: "dup-skill", displayName: "Dup Skill" },
-        { folder: resolve("/scan/dup-skill-copy"), slug: "dup-skill", displayName: "Dup Skill" },
-      ];
-    });
-
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        return { match: null, latestVersion: null };
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-
-    await cmdSync(makeOpts(), { root: [resolve("/scan")], all: true, dryRun: false }, true);
+    await cmdSync(makeOpts(), { root: ["/scan"], all: true, dryRun: false }, false);
 
     expect(mockCmdPublish).toHaveBeenCalledTimes(1);
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Skipped duplicate slugs/);
-    expect(output).toMatch(/dup-skill/);
+    expect(mockCmdPublish.mock.calls[0]?.[2]).toMatchObject({
+      slug: "new-skill",
+      forkOf: "@openclaw/new-skill@1.2.3",
+    });
   });
 
-  it("prints labeled roots when clawdbot roots are detected", async () => {
+  it("resolves relative roots against --workdir and keeps source paths relative", async () => {
     interactive = false;
-    mockResolveClawdbotSkillRoots.mockResolvedValueOnce({
-      roots: [resolve("/auto")],
-      labels: { [resolve("/auto")]: "Agent: Work" },
-    });
+    const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue("/workspace/scan");
     const { findSkillFolders } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async (root: string) => {
-      if (root === resolve("/auto")) {
-        return [{ folder: resolve("/auto/alpha"), slug: "alpha", displayName: "Alpha" }];
-      }
-      return [];
-    });
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
+    mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
+      if (args.path?.startsWith("/api/v1/resolve?")) {
+        const u = new URL(`https://x.test${args.path}`);
+        const slug = u.searchParams.get("slug");
+        if (slug === "synced-skill") {
+          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
+        }
         throw new Error("Skill not found");
       }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
+      throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
     });
 
-    await cmdSync(makeOpts(), { all: true, dryRun: true }, true);
+    try {
+      await cmdSync(
+        makeOpts("/workspace"),
+        {
+          root: ["scan"],
+          all: true,
+          dryRun: false,
+          sourceRepo: "example/tools",
+          sourceCommit: "1234567890abcdef",
+        },
+        false,
+      );
+    } finally {
+      cwdSpy.mockRestore();
+    }
 
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Roots with skills/);
-    expect(output).toMatch(/Agent: Work/);
+    expect(findSkillFolders).toHaveBeenCalledWith("/workspace/scan");
+    expect(
+      mockCmdPublish.mock.calls.map((call) => (call[2] as { sourcePath?: string }).sourcePath),
+    ).toEqual(["scan/new-skill", "scan/update-skill"]);
   });
 
-  it("can disable auto-discovered clawdbot roots for CI exact scans", async () => {
+  it("uses scan-root-relative source paths for skills outside --workdir", async () => {
+    interactive = false;
+    mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
+      if (args.path?.startsWith("/api/v1/resolve?")) {
+        const u = new URL(`https://x.test${args.path}`);
+        const slug = u.searchParams.get("slug");
+        if (slug === "synced-skill") {
+          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
+        }
+        throw new Error("Skill not found");
+      }
+      throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
+    });
+
+    await cmdSync(
+      makeOpts("/workspace"),
+      {
+        root: ["/external/scan"],
+        all: true,
+        dryRun: false,
+        sourceRepo: "example/tools",
+        sourceCommit: "1234567890abcdef",
+      },
+      false,
+    );
+
+    expect(
+      mockCmdPublish.mock.calls.map((call) => (call[2] as { sourcePath?: string }).sourcePath),
+    ).toEqual(["new-skill", "update-skill"]);
+  });
+
+  it("keeps real sync JSON output owned by sync", async () => {
     interactive = false;
     const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    const scannedRoots: string[] = [];
-    const { findSkillFolders } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async (root: string) => {
-      scannedRoots.push(root);
-      if (root === resolve("/scan")) {
-        return [{ folder: resolve("/scan/ci-skill"), slug: "ci-skill", displayName: "CI Skill" }];
+    mockDefaultSkillResolution();
+    mockCmdPublish.mockImplementation((_opts: unknown, _folder: unknown, options?: unknown) => {
+      if (!(options as { quiet?: boolean } | undefined)?.quiet) {
+        process.stdout.write("child publish output\n");
       }
-      if (root === resolve("/auto")) {
-        return [
-          { folder: resolve("/auto/auto-skill"), slug: "auto-skill", displayName: "Auto Skill" },
-        ];
-      }
-      return [];
-    });
-    mockResolveClawdbotSkillRoots.mockResolvedValueOnce({
-      roots: [resolve("/auto")],
-      labels: { [resolve("/auto")]: "Agent: Work" },
-    });
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        throw new Error("Skill not found");
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
+      return {
+        status: "published",
+        version: (options as { version?: string } | undefined)?.version ?? "1.0.0",
+        publicationStatus: "published",
+      };
     });
 
     let output = "";
     try {
-      await cmdSync(
-        makeOpts(),
-        { root: [resolve("/scan")], all: true, dryRun: true, json: true, clawdbotRoots: false },
-        false,
-      );
-      output = String(stdoutWrite.mock.calls.at(-1)?.[0] ?? "").trim();
+      await cmdSync(makeOpts(), { root: ["/scan"], all: true, dryRun: false, json: true }, false);
+      expect(stdoutWrite).toHaveBeenCalledTimes(1);
+      output = String(stdoutWrite.mock.calls[0]?.[0] ?? "");
     } finally {
       stdoutWrite.mockRestore();
     }
 
-    expect(mockResolveClawdbotSkillRoots).not.toHaveBeenCalled();
-    expect(scannedRoots).not.toContain(resolve("/auto"));
-    const parsed = JSON.parse(output) as {
-      roots: string[];
-      wouldPublish: Array<{ slug: string }>;
-    };
-    expect(parsed.roots).toEqual([resolve("/work"), resolve("/work/skills"), resolve("/scan")]);
-    expect(parsed.wouldPublish.map((entry) => entry.slug)).toEqual(["ci-skill"]);
+    const parsed = JSON.parse(output);
+    expect(parsed).toMatchObject({
+      ok: true,
+      summary: { published: 2, failed: 0 },
+    });
+    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { quiet?: boolean }).quiet)).toEqual(
+      [true, true],
+    );
   });
 
-  it("does not fall back to ambient roots when exact CI scans find no skills", async () => {
+  it("keeps pending sync submissions out of the published json summary", async () => {
     interactive = false;
-    const { findSkillFolders, getFallbackSkillRoots } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async () => []);
-
-    await expect(
-      cmdSync(
-        makeOpts(),
-        { root: [resolve("/scan")], all: true, dryRun: true, json: true, clawdbotRoots: false },
-        false,
-      ),
-    ).rejects.toThrow("No skills found (checked configured roots)");
-
-    expect(mockResolveClawdbotSkillRoots).not.toHaveBeenCalled();
-    expect(getFallbackSkillRoots).not.toHaveBeenCalled();
-  });
-
-  it("allows empty changelog for updates (interactive)", async () => {
-    interactive = true;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-
-    await cmdSync(
-      makeOpts(),
-      { root: [resolve("/scan")], all: true, dryRun: false, bump: "patch" },
-      true,
+    const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mockDefaultSkillResolution();
+    mockCmdPublish.mockImplementation(
+      (_opts: unknown, _folder: unknown, options?: { slug?: string; version?: string }) =>
+        options?.slug === "new-skill"
+          ? {
+              status: "pending-publication",
+              version: options.version,
+              publicationStatus: "pending",
+            }
+          : {
+              status: "published",
+              version: options?.version,
+              publicationStatus: "published",
+            },
     );
 
-    const calls = mockCmdPublish.mock.calls.map(
-      (call) => call[2] as { slug: string; changelog: string },
-    );
-    const update = calls.find((c) => c.slug === "update-skill");
-    if (!update) throw new Error("Missing update-skill publish");
-    expect(update.changelog).toBe("");
-  });
+    let output = "";
+    try {
+      await cmdSync(makeOpts(), { root: ["/scan"], all: true, json: true }, false);
+      output = String(stdoutWrite.mock.calls[0]?.[0] ?? "");
+    } finally {
+      stdoutWrite.mockRestore();
+    }
 
-  it("continues uploading after a publish failure", async () => {
-    interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-    mockCmdPublish.mockImplementation(async (_opts, _folder, options?: unknown) => {
-      const { slug } = options as { slug: string };
-      if (slug === "new-skill") {
-        throw new Error("Registry rejected upload");
-      }
-    });
-
-    await cmdSync(
-      makeOpts(),
-      { root: [resolve("/scan")], all: true, dryRun: false, bump: "patch" },
-      true,
-    );
-
-    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
-    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { slug: string }).slug)).toEqual([
-      "new-skill",
-      "update-skill",
+    const parsed = JSON.parse(output);
+    expect(parsed.summary).toMatchObject({ published: 1, submitted: 1, failed: 0 });
+    expect(parsed.published).toEqual([
+      expect.objectContaining({ slug: "update-skill", version: "1.0.1" }),
     ]);
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Failed to upload/);
-    expect(output).toMatch(/new-skill/);
-    expect(output).toMatch(/Registry rejected upload/);
-
-    const outro = mockOutro.mock.calls.at(-1)?.[0];
-    expect(String(outro)).toMatch(/Uploaded 1 of 2 skill\(s\). 1 failed/);
-    expect(process.exitCode).toBe(1);
-  });
-
-  it("continues uploading after an alias slug conflict publish failure", async () => {
-    interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-    mockCmdPublish.mockImplementation(async (_opts, _folder, options?: unknown) => {
-      const { slug } = options as { slug: string };
-      if (slug === "new-skill") {
-        throw new Error(
-          "Slug redirects to an existing skill. Choose a different slug. Existing skill: /alice/demo",
-        );
-      }
-    });
-
-    await cmdSync(
-      makeOpts(),
-      { root: [resolve("/scan")], all: true, dryRun: false, bump: "patch" },
-      true,
-    );
-
-    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
-    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { slug: string }).slug)).toEqual([
-      "new-skill",
-      "update-skill",
+    expect(parsed.submitted).toEqual([
+      expect.objectContaining({
+        slug: "new-skill",
+        version: "1.0.0",
+        status: "pending-publication",
+        publicationStatus: "pending",
+      }),
     ]);
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Failed to upload/);
-    expect(output).toMatch(/Slug redirects to an existing skill/);
-    expect(output).toMatch(/Existing skill: \/alice\/demo/);
-
-    const outro = mockOutro.mock.calls.at(-1)?.[0];
-    expect(String(outro)).toMatch(/Uploaded 1 of 2 skill\(s\). 1 failed/);
-    expect(process.exitCode).toBe(1);
   });
 
-  it("continues uploading after a locked slug publish failure", async () => {
+  it("writes one ordered JSON result for mixed publish outcomes before setting the exit code", async () => {
     interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-    mockCmdPublish.mockImplementation(async (_opts, _folder, options?: unknown) => {
-      const { slug } = options as { slug: string };
-      if (slug === "new-skill") {
-        throw new Error(
-          "This slug is locked to a deleted or banned account. If you believe you are the rightful owner, open a GitHub issue to reclaim it: https://github.com/openclaw/clawhub/issues/new.",
-        );
-      }
-    });
-
-    await cmdSync(
-      makeOpts(),
-      { root: [resolve("/scan")], all: true, dryRun: false, bump: "patch" },
-      true,
-    );
-
-    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
-    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { slug: string }).slug)).toEqual([
-      "new-skill",
-      "update-skill",
-    ]);
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Failed to upload/);
-    expect(output).toMatch(/This slug is locked to a deleted or banned account/);
-
-    const outro = mockOutro.mock.calls.at(-1)?.[0];
-    expect(String(outro)).toMatch(/Uploaded 1 of 2 skill\(s\). 1 failed/);
-    expect(process.exitCode).toBe(1);
-  });
-
-  it("records unrelated publish failures as per-skill failures", async () => {
-    interactive = false;
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        const u = new URL(`https://x.test${args.path}`);
-        const slug = u.searchParams.get("slug");
-        if (slug === "new-skill") {
-          throw new Error("Skill not found");
-        }
-        if (slug === "synced-skill") {
-          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
-        }
-        if (slug === "update-skill") {
-          return { match: null, latestVersion: { version: "1.0.0" } };
-        }
-      }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
-    });
-    mockCmdPublish.mockRejectedValueOnce(new Error("HTTP 500"));
-
-    await cmdSync(
-      makeOpts(),
-      { root: [resolve("/scan")], all: true, dryRun: false, bump: "patch" },
-      true,
-    );
-
-    expect(mockCmdPublish).toHaveBeenCalledTimes(2);
-    expect(mockCmdPublish.mock.calls.map((call) => (call[2] as { slug: string }).slug)).toEqual([
-      "new-skill",
-      "update-skill",
-    ]);
-
-    const output = mockLog.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(output).toMatch(/Failed to upload/);
-    expect(output).toMatch(/new-skill: HTTP 500/);
-
-    const outro = mockOutro.mock.calls.at(-1)?.[0];
-    expect(String(outro)).toMatch(/Uploaded 1 of 2 skill\(s\). 1 failed/);
-    expect(process.exitCode).toBe(1);
-  });
-
-  it("aborts command-level failures before publishing", async () => {
-    interactive = false;
+    const slugs = ["published", "pending", "unchanged", "rejected", "nonzero"];
     const { findSkillFolders } = await import("../scanSkills.js");
-    mocked(findSkillFolders).mockImplementation(async (root: string) => {
-      if (!root.endsWith(resolve("/scan"))) return [];
-      return [
-        {
-          folder: resolve("/scan/update-skill"),
-          slug: "update-skill",
-          displayName: "Update Skill",
-        },
-      ];
+    mocked(findSkillFolders).mockImplementation(async (root: string) =>
+      root === "/scan"
+        ? slugs.map((slug) => ({ folder: `/scan/${slug}`, slug, displayName: slug }))
+        : [],
+    );
+    mockApiRequest.mockResolvedValue({ match: null, latestVersion: { version: "1.0.0" } });
+    mockCmdPublish.mockImplementation(
+      (_opts: unknown, _folder: unknown, options: { slug: string; version: string }) => {
+        if (options.slug === "rejected") throw new Error("Publish rejected");
+        if (options.slug === "nonzero") process.exitCode = 7;
+        return {
+          status:
+            options.slug === "pending"
+              ? "pending-publication"
+              : options.slug === "unchanged"
+                ? "unchanged"
+                : "published",
+          version: options.version,
+          ...(options.slug === "pending" ? { publicationStatus: "pending" } : {}),
+        };
+      },
+    );
+    const exitCodesAtWrite: Array<typeof process.exitCode> = [];
+    const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => {
+      exitCodesAtWrite.push(process.exitCode);
+      return true;
     });
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path === "/api/cli/telemetry/install") return { ok: true };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        return { match: null, latestVersion: { version: "1.0.0" } };
+    try {
+      await cmdSync(makeOpts(), { root: ["/scan"], all: true, json: true }, false);
+      expect(stdoutWrite).toHaveBeenCalledExactlyOnceWith(
+        `${JSON.stringify(
+          {
+            ok: false,
+            dryRun: false,
+            registry: "https://clawhub.ai",
+            roots: ["/work", "/work/skills", "/scan"],
+            owner: "steipete",
+            summary: {
+              wouldPublish: 0,
+              published: 1,
+              submitted: 1,
+              alreadySynced: 1,
+              skipped: 0,
+              failed: 2,
+            },
+            wouldPublish: [],
+            published: [{ slug: "published", folder: "/scan/published", version: "1.0.1" }],
+            submitted: [
+              {
+                slug: "pending",
+                folder: "/scan/pending",
+                version: "1.0.1",
+                status: "pending-publication",
+                publicationStatus: "pending",
+              },
+            ],
+            alreadySynced: [{ slug: "unchanged", folder: "/scan/unchanged", version: "1.0.1" }],
+            skipped: [],
+            failed: [
+              { slug: "rejected", message: "Publish rejected" },
+              { slug: "nonzero", message: "Publish command exited with code 7" },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      expect(exitCodesAtWrite).toEqual([undefined]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it("does not set the failure exit code when writing the JSON result throws", async () => {
+    interactive = false;
+    mockDefaultSkillResolution();
+    mockCmdPublish.mockRejectedValue(new Error("Publish rejected"));
+    const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => {
+      throw new Error("Cannot write JSON");
+    });
+    try {
+      await expect(
+        cmdSync(makeOpts(), { root: ["/scan"], all: true, json: true }, false),
+      ).rejects.toThrow("Cannot write JSON");
+      expect(stdoutWrite).toHaveBeenCalledTimes(1);
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it("omits an unresolved owner from dry-run JSON", async () => {
+    interactive = false;
+    mockDefaultSkillResolution();
+    const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await cmdSync(makeOpts(), { root: ["/scan"], all: true, dryRun: true, json: true }, false);
+      const output = String(stdoutWrite.mock.calls[0]?.[0]);
+      expect(JSON.parse(output)).not.toHaveProperty("owner");
+      expect(stdoutWrite).toHaveBeenCalledTimes(1);
+      expect(output.endsWith("\n")).toBe(true);
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it("does not call pending sync submissions published in human summaries", async () => {
+    interactive = false;
+    mockDefaultSkillResolution();
+    mockCmdPublish.mockImplementation(
+      (_opts: unknown, _folder: unknown, options?: { slug?: string; version?: string }) =>
+        options?.slug === "new-skill"
+          ? {
+              status: "pending-publication",
+              version: options.version,
+              publicationStatus: "pending",
+            }
+          : {
+              status: "published",
+              version: options?.version,
+              publicationStatus: "published",
+            },
+    );
+
+    await cmdSync(makeOpts(), { root: ["/scan"], all: true }, false);
+
+    expect(mockOutro).toHaveBeenCalledWith("Published 1 skill(s). Submitted 1 update(s).");
+  });
+
+  it("does not report a raced unchanged publish as uploaded", async () => {
+    interactive = false;
+    const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mockDefaultSkillResolution();
+    mockCmdPublish.mockImplementation(
+      (_opts: unknown, _folder: unknown, options?: { slug?: string; version?: string }) =>
+        options?.slug === "new-skill"
+          ? { status: "unchanged", version: options.version }
+          : { status: "published", version: options?.version },
+    );
+
+    let output = "";
+    try {
+      await cmdSync(makeOpts(), { root: ["/scan"], all: true, json: true }, false);
+      output = String(stdoutWrite.mock.calls[0]?.[0] ?? "");
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+
+    const parsed = JSON.parse(output);
+    expect(parsed.summary).toMatchObject({ published: 1, alreadySynced: 2, failed: 0 });
+    expect(parsed.published).toEqual([
+      expect.objectContaining({ slug: "update-skill", version: "1.0.1" }),
+    ]);
+    expect(parsed.alreadySynced).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ slug: "synced-skill", version: "1.2.3" }),
+        expect.objectContaining({ slug: "new-skill", version: "1.0.0" }),
+      ]),
+    );
+  });
+
+  it("requires --all for non-interactive publish mode", async () => {
+    interactive = false;
+    mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
+      if (args.path?.startsWith("/api/v1/resolve?")) {
+        const u = new URL(`https://x.test${args.path}`);
+        const slug = u.searchParams.get("slug");
+        if (slug === "synced-skill") {
+          return { match: { version: "1.2.3" }, latestVersion: { version: "1.2.3" } };
+        }
+        throw new Error("Skill not found");
       }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
+      throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
     });
 
-    await expect(
-      cmdSync(
-        makeOpts(),
-        { root: [resolve("/scan")], all: true, dryRun: false, bump: "not-semver" as never },
-        true,
-      ),
-    ).rejects.toThrow("Could not bump version for update-skill");
+    await expect(cmdSync(makeOpts(), { root: ["/scan"], dryRun: false }, false)).rejects.toThrow(
+      "Pass --all",
+    );
 
+    expect(mockMultiselect).not.toHaveBeenCalled();
     expect(mockCmdPublish).not.toHaveBeenCalled();
   });
 
-  it("skips telemetry when CLAWHUB_DISABLE_TELEMETRY is set", async () => {
+  it("refuses real --all publishes from fallback roots", async () => {
     interactive = false;
-    process.env.CLAWHUB_DISABLE_TELEMETRY = "1";
-    mockApiRequest.mockImplementation(async (_registry: string, args: { path: string }) => {
-      if (args.path === "/api/v1/whoami") return { user: { handle: "steipete" } };
-      if (args.path.startsWith("/api/v1/resolve?")) {
-        return { match: { version: "1.0.0" }, latestVersion: { version: "1.0.0" } };
+    const { findSkillFolders, getFallbackSkillRoots } = await import("../scanSkills.js");
+    mocked(findSkillFolders).mockImplementation(async (root: string) => {
+      if (root === "/work" || root === "/work/skills") return [];
+      if (root === "/fallback/skills") {
+        return [
+          {
+            folder: "/fallback/skills/private-skill",
+            slug: "private-skill",
+            displayName: "Private Skill",
+          },
+        ];
       }
-      throw new Error(`Unexpected apiRequest: ${args.path}`);
+      return [];
+    });
+    mocked(getFallbackSkillRoots).mockImplementation(() => ["/fallback/skills"]);
+    mockApiRequest.mockImplementation(async (_registry: string, args: { path?: string }) => {
+      if (args.path?.startsWith("/api/v1/resolve?")) throw new Error("Skill not found");
+      throw new Error(`Unexpected apiRequest: ${String(args.path)}`);
     });
 
-    await cmdSync(makeOpts(), { root: [resolve("/scan")], all: true, dryRun: true }, true);
-    expect(
-      mockApiRequest.mock.calls.some((call) => call[1]?.path === "/api/cli/telemetry/install"),
-    ).toBe(false);
-    delete process.env.CLAWHUB_DISABLE_TELEMETRY;
+    await expect(cmdSync(makeOpts(), { all: true, dryRun: false }, false)).rejects.toThrow(
+      "Refusing to publish fallback skill roots with --all",
+    );
+
+    expect(mockCmdPublish).not.toHaveBeenCalled();
+    expect(mockPrepareSkillFilesForPublish).not.toHaveBeenCalled();
+    expect(mockApiRequest).not.toHaveBeenCalled();
   });
 });

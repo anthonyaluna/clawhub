@@ -1,8 +1,15 @@
 name: Security Scan Codex Worker
 
 on:
+  repository_dispatch:
+    types: [clawhub-security-scan]
   workflow_dispatch:
     inputs:
+      environment:
+        description: "Deployment to scan"
+        type: choice
+        options: [Production, Test]
+        default: Production
       limit:
         description: "Deprecated alias for batch-limit"
         required: false
@@ -10,95 +17,259 @@ on:
       batch-limit:
         description: "Maximum Codex scans to run in parallel per worker shard"
         required: true
-        default: "6"
+        default: "4"
+      assigned-jobs:
+        description: "Optional JSON of disjoint bulk skill job ID arrays, one per shared worker"
+        required: false
+        default: ""
+      shared-workers:
+        description: "Shared machines for assigned jobs; drain the old pool before changing"
+        type: choice
+        options: ["9", "18"]
+        default: "9"
       max-jobs:
         description: "Optional total jobs cap per worker shard"
         required: false
         default: ""
       max-runtime-minutes:
-        description: "Stop claiming new batches after this many minutes"
+        description: "Stop claiming new jobs after this many minutes"
         required: true
-        default: "40"
-  schedule:
-    - cron: "*/5 * * * *"
-
+        default: "12"
 permissions:
   contents: read
+  packages: read
 
 jobs:
+  dispatch-staging:
+    if: >-
+      github.repository == 'openclaw/clawhub' &&
+      github.event_name == 'repository_dispatch' &&
+      github.event.client_payload.environment == 'staging'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch staging worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BATCH_LIMIT: ${{ github.event.client_payload.batch_limit || '2' }}
+          MAX_RUNTIME_MINUTES: ${{ github.event.client_payload.max_runtime_minutes || '12' }}
+        run: |
+          set -euo pipefail
+          gh workflow run security-scan-codex.yml --repo openclaw/clawhub --ref staging \
+            -f batch-limit="$BATCH_LIMIT" \
+            -f max-runtime-minutes="$MAX_RUNTIME_MINUTES"
+
   codex-security-scan:
-    name: Codex security scan shard ${{ matrix.shard }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 60
-    environment: Production
+    if: >-
+      github.repository == 'openclaw/clawhub' &&
+      ((github.event_name == 'repository_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        (!github.event.client_payload.environment || github.event.client_payload.environment == 'Production' ||
+         github.event.client_payload.environment == 'test')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        (inputs.environment == 'Test' || inputs.environment == 'Production')))
+    name: Codex security scan ${{ matrix.lane }} shard ${{ matrix.shard }}
+    # Match the qualified recovery image; Ubuntu24.04 AppArmor blocks judge bwrap setup.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 125
+    environment: ${{ (inputs.environment == 'Test' || github.event.client_payload.environment == 'test') && 'Test' || 'Production' }}
+    concurrency:
+      # Bulk assignments must not wait behind ordinary queue workers on the same shard.
+      # Priority remains one reserved lane shared by every dispatch mode.
+      group: ${{ (inputs.environment == 'Test' || github.event.client_payload.environment == 'test') && 'test-' || '' }}${{ format('clawhub-security-scan-{0}{1}', matrix.lane == 'shared' && inputs['assigned-jobs'] && 'assigned-' || '', matrix.shard) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
+      max-parallel: 19
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        lane: [shared]
+        shard: ${{ fromJSON((inputs.environment == 'Test' || github.event.client_payload.environment == 'test') && '["shared-0"]' || inputs['assigned-jobs'] && inputs['shared-workers'] == '18' && '["shared-0","shared-1","shared-2","shared-3","shared-4","shared-5","shared-6","shared-7","shared-8","shared-9","shared-10","shared-11","shared-12","shared-13","shared-14","shared-15","shared-16","shared-17"]' || '["shared-0","shared-1","shared-2","shared-3","shared-4","shared-5","shared-6","shared-7","shared-8"]') }}
+        include: ${{ fromJSON((inputs.environment == 'Test' || github.event.client_payload.environment == 'test') && '[]' || '[{"lane":"priority","shard":"priority-0"}]') }}
     env:
-      CONVEX_URL: ${{ vars.CONVEX_URL || vars.VITE_CONVEX_URL || 'https://wry-manatee-359.convex.cloud' }}
-      SECURITY_SCAN_WORKER_TOKEN: ${{ secrets.SECURITY_SCAN_WORKER_TOKEN }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      CODEX_SECURITY_SCAN_LIMIT: ${{ inputs.limit || inputs['batch-limit'] || '6' }}
-      CODEX_SECURITY_SCAN_MAX_JOBS: ${{ inputs['max-jobs'] || '' }}
-      CODEX_SECURITY_SCAN_MAX_RUNTIME_MINUTES: ${{ inputs['max-runtime-minutes'] || '40' }}
+      CONVEX_URL: ${{ (inputs.environment == 'Test' || github.event.client_payload.environment == 'test') && 'https://academic-chihuahua-392.convex.cloud' || vars.CONVEX_URL || vars.VITE_CONVEX_URL || 'https://wry-manatee-359.convex.cloud' }}
+      CODEX_SECURITY_SCAN_LIMIT: ${{ github.event.client_payload.batch_limit || inputs.limit || inputs['batch-limit'] || '4' }}
+      CODEX_SECURITY_SCAN_MAX_JOBS: ${{ github.event.client_payload.max_jobs || inputs['max-jobs'] || '' }}
+      CODEX_SECURITY_SCAN_MAX_RUNTIME_MINUTES: ${{ github.event.client_payload.max_runtime_minutes || inputs['max-runtime-minutes'] || '12' }}
+      CODEX_SECURITY_SCAN_SHARED_WORKERS: ${{ inputs['shared-workers'] || '9' }}
+      CODEX_SECURITY_SCAN_ASSIGNED_JOBS: ${{ inputs['assigned-jobs'] || '' }}
+      CODEX_SECURITY_SCAN_LANE: ${{ matrix.lane }}
+      CODEX_SECURITY_SCAN_CLAWSCAN_TIMEOUT_MS: ${{ vars.CODEX_SECURITY_SCAN_CLAWSCAN_TIMEOUT_MS || '900000' }}
+      # Staged ClawScan judge delivery stays rejected until a real-model qualification.
+      CLAWHUB_CLAWSCAN_ALLOW_STAGED_JUDGE: ${{ vars.CLAWHUB_CLAWSCAN_ALLOW_STAGED_JUDGE || 'false' }}
+      # Report-only Endor analysis for code-plugin releases; set to 0 to stop it.
+      CODEX_SECURITY_SCAN_ENDOR_ENABLED: ${{ vars.CODEX_SECURITY_SCAN_ENDOR_ENABLED || '0' }}
+      CODEX_SECURITY_SCAN_ENDOR_IMAGE: ${{ vars.CODEX_SECURITY_SCAN_ENDOR_IMAGE }}
+      # The runner is disposable and installs the reviewed, source-pinned host scanners below.
+      CODEX_SECURITY_SCAN_CLAWSCAN_SANDBOX: "off"
+      # Only plugins use Docker; skill-specific host settings remain intact.
+      CODEX_SECURITY_SCAN_CLAWSCAN_PLUGIN_SANDBOX: "docker"
       CODEX_SECURITY_SCAN_LEASE_MINUTES: "60"
       CODEX_SECURITY_SCAN_DIAGNOSTICS_DIR: codex-security-scan-diagnostics-${{ matrix.shard }}
       CODEX_SECURITY_SCAN_SHARD: ${{ matrix.shard }}
       CODEX_SECURITY_SCAN_WORKER_ID: "github-actions:${{ github.run_id }}:${{ github.run_attempt }}:${{ matrix.shard }}"
       SKILLSPECTOR_PROVIDER: openai
     steps:
-      - uses: actions/checkout@v6
+      - name: Reserve hosted worker drain deadline
+        run: echo "SECURITY_SCAN_WORKER_HOST_DEADLINE_MS=$(( $(date +%s) * 1000 + 125 * 60000 - 120000 ))" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7.0.1
+
+      - name: Check Test scan target
+        if: inputs.environment == 'Test' || github.event.client_payload.environment == 'test'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main ||
+                "$CONVEX_URL" != https://academic-chihuahua-392.convex.cloud ||
+                "$CONVEX_DEPLOY_KEY" != prod:academic-chihuahua-392\|* ]]; then
+            echo '::error::Test security workers must use academic-chihuahua-392 from main'
+            exit 1
+          fi
 
       - uses: ./.github/actions/setup-bun
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Check configuration
+      - name: Prepare Test scan authentication
+        id: test-auth
+        if: inputs.environment == 'Test' || github.event.client_payload.environment == 'test'
+        env:
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          if [[ -z "$SECURITY_SCAN_WORKER_TOKEN" ]]; then
-            echo "::error::SECURITY_SCAN_WORKER_TOKEN is required"
+          [[ "$(bunx convex env get CLAWHUB_ENV --prod)" == test ]] || {
+            echo '::error::Target Convex deployment is not marked Test'
             exit 1
-          fi
-          if [[ -z "$OPENAI_API_KEY" ]]; then
-            echo "::error::OPENAI_API_KEY is required"
-            exit 1
-          fi
+          }
+          worker_token="$(bunx convex env get SECURITY_SCAN_WORKER_TOKEN --prod)"
+          [[ -n "$worker_token" ]] || { echo '::error::Test SECURITY_SCAN_WORKER_TOKEN is missing'; exit 1; }
+          printf '::add-mask::%s\n' "$worker_token"
+          printf 'token=%s\n' "$worker_token" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12.16"
 
       - name: Install Codex CLI
+        uses: ./.github/actions/setup-codex
+
+      - name: Install ClawScan CLI
         run: |
           set -euo pipefail
-          if ! command -v codex >/dev/null 2>&1; then
-            npm install -g @openai/codex@latest
+          sh scripts/security/install-clawscan.sh
+
+      - name: Prepare Endor scanner
+        if: env.CODEX_SECURITY_SCAN_ENDOR_ENABLED == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CODEX_SECURITY_SCAN_ENDOR_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] || { echo 'Endor requires a Docker image pinned by SHA-256 digest'; exit 1; }
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull "$CODEX_SECURITY_SCAN_ENDOR_IMAGE"
+          docker run --rm --network none "$CODEX_SECURITY_SCAN_ENDOR_IMAGE" test -x /usr/local/bin/clawhub-endor-scan
+
+      - name: Install A.I.G scanner
+        run: |
+          set -euo pipefail
+          sh scripts/security/install-clawscan-scanners.sh aig
+
+      - name: Prepare qualified plugin Docker runtime
+        run: |
+          set -eu
+          . scripts/security/clawscan-install-source.sh
+          if [ "$(cat scripts/security/clawscan-source-commit.txt)" != "$qualified_source_commit" ]; then
+            echo 'Default source has no qualified plugin Docker runtime; retaining legacy setup.'
+            exit 0
           fi
-          codex --version
+          sh scripts/security/install-clawscan-scanners.sh aig-mcp
 
       - name: Install SkillSpector
         run: |
           set -euo pipefail
-          python -m venv "$RUNNER_TEMP/skillspector-venv"
-          source "$RUNNER_TEMP/skillspector-venv/bin/activate"
-          python -m pip install --upgrade pip
-          python -m pip install 'git+https://github.com/NVIDIA/skillspector.git'
-          echo "$RUNNER_TEMP/skillspector-venv/bin" >> "$GITHUB_PATH"
-          skillspector --help >/dev/null
+          sh scripts/security/install-clawscan-scanners.sh skillspector
 
       - name: Authenticate Codex CLI
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: printf '%s' "$OPENAI_API_KEY" | codex login --with-api-key
 
       - name: Run Codex security worker
+        timeout-minutes: 100
+        env:
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}
+          DEFAULT_BASE_URL: https://api.openai.com/v1
+          DEFAULT_MODEL: ${{ vars.DEFAULT_MODEL || 'gpt-6.1-sol' }}
+          REASONING_EFFORT: ${{ vars.REASONING_EFFORT || 'medium' }}
+          SKILLSPECTOR_MODEL: ${{ vars.SKILLSPECTOR_MODEL || 'gpt-6.1-sol' }}
+          SKILLSPECTOR_REASONING_EFFORT: ${{ vars.SKILLSPECTOR_REASONING_EFFORT || 'medium' }}
+          LLM_API_KEY: ${{ secrets.OPENAI_API_KEY || secrets.CODEX_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SECURITY_SCAN_WORKER_TOKEN: ${{ (inputs.environment != 'Test' && github.event.client_payload.environment != 'test') && secrets.SECURITY_SCAN_WORKER_TOKEN || steps.test-auth.outputs.token }}
+          ENDOR_NAMESPACE: ${{ vars.ENDOR_NAMESPACE }}
+          ENDOR_API: ${{ vars.ENDOR_API }}
+          ENDOR_API_CREDENTIALS_KEY: ${{ secrets.ENDOR_API_CREDENTIALS_KEY }}
+          ENDOR_API_CREDENTIALS_SECRET: ${{ secrets.ENDOR_API_CREDENTIALS_SECRET }}
         run: |
+          # Sample memory, disk and OOM kills inside the worker step, because a
+          # shard killed for memory never runs later steps. This cannot help a
+          # lost runner, which keeps no log; it covers killed (137/143) and
+          # surviving shards. `free` counts tmpfs as shared/cache, so report
+          # available and shared memory rather than used.
+          oom_seen=0
+          sample() {
+            mem=$(free -m | awk '/^Mem:/ {printf "mem_available_mb=%s mem_shared_mb=%s mem_total_mb=%s", $7, $5, $2} /^Swap:/ {printf " swap_used_mb=%s", $3}')
+            disk=$(df --output=pcent / | tail -1 | tr -d ' ')
+            echo "runner-resources $(date -u +%T) $mem root_disk_used=$disk"
+            # Print only OOM kills this shell hasn't printed yet.
+            kills=$(sudo -n dmesg -T 2>/dev/null | grep -i 'killed process' || true)
+            if [ -n "$kills" ]; then
+              printf '%s\n' "$kills" | tail -n "+$((oom_seen + 1))" | sed 's/^/runner-resources   oom: /'
+              oom_seen=$(printf '%s\n' "$kills" | wc -l)
+            fi
+          }
+          (
+            while sleep 60; do
+              sample
+              timeout 20 docker stats --no-stream --format 'runner-resources   container={{.Name}} mem={{.MemUsage}}' 2>/dev/null || true
+            done
+          ) 2>/dev/null &
+          sampler=$!
+          # Take a last sample (listing every OOM kill so far), then stop the
+          # sampler and its pending sleep. Under -e, a failing trap command
+          # replaces the worker's exit status, so the whole cleanup is best effort.
+          trap '{ sample; pkill -P "$sampler"; kill "$sampler"; } 2>/dev/null || true' EXIT
           bun scripts/security/run-codex-scan-worker.ts \
             --batch-limit "$CODEX_SECURITY_SCAN_LIMIT" \
+            --lane "$CODEX_SECURITY_SCAN_LANE" \
             --max-jobs "$CODEX_SECURITY_SCAN_MAX_JOBS" \
             --max-runtime-minutes "$CODEX_SECURITY_SCAN_MAX_RUNTIME_MINUTES" \
             --lease-minutes "$CODEX_SECURITY_SCAN_LEASE_MINUTES"
 
-      - name: Upload Codex security diagnostics
+      - name: Prepare Codex security diagnostics scan
         if: ${{ !cancelled() }}
+        run: mkdir -p "$CODEX_SECURITY_SCAN_DIAGNOSTICS_DIR"
+
+      - name: Scan Codex security diagnostics for verified secrets
+        id: diagnostics_secret_scan
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm \
+            -v "$PWD/$CODEX_SECURITY_SCAN_DIAGNOSTICS_DIR:/scan:ro" \
+            ghcr.io/trufflesecurity/trufflehog:3.95.5@sha256:56c25710275c4b8d74c4f1346a5e7c606fa7ff4afe996f680b288d0fae3fcd9c \
+            filesystem /scan \
+            --only-verified \
+            --fail \
+            --no-update \
+            --github-actions
+
+      - name: Upload Codex security diagnostics
+        if: ${{ !cancelled() && steps.diagnostics_secret_scan.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: codex-security-scan-diagnostics-${{ github.run_id }}-${{ matrix.shard }}

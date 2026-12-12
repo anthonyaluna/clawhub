@@ -1,6 +1,11 @@
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
+import { ADMIN_ONE_OFF_TEMPLATE, buildAdminOneOffEmail } from "../lib/emails";
+import {
+  runMutationRef as runUsersV1MutationRef,
+  runQueryRef as runUsersV1QueryRef,
+} from "../lib/functionRefs";
 import { applyRateLimit } from "../lib/httpRateLimit";
 import {
   getPathSegments,
@@ -12,36 +17,39 @@ import {
   toOptionalNumber,
 } from "./shared";
 
+const DEFAULT_CLAWHUB_NOREPLY_FROM = "ClawHub <noreply@notifications.openclaw.ai>";
+
 const usersV1InternalRefs = internal as unknown as {
   publishers: {
     addOfficialPublisherInternal: unknown;
+    deleteEmptyOrgPublisherInternal: unknown;
     listOfficialPublishersInternal: unknown;
+    reclaimDeletedOrgHandleInternal: unknown;
     removeOrgPublisherMemberInternal: unknown;
     removeOfficialPublisherInternal: unknown;
+    recoverPersonalPublisherInternal: unknown;
+    updateOrgPublisherProfileInternal: unknown;
   };
   users: {
     getBanAppealContextByGitHubProviderAccountIdInternal: unknown;
     getByHandleInternal: unknown;
-    remediateAutobansInternal: unknown;
+    liftModerationHoldInternal: unknown;
+    recordStaffEmailAttemptAuditInternal: unknown;
+    recordStaffEmailSentAuditInternal: unknown;
     reclassifyBanInternal: unknown;
     unbanUserForBanAppealServiceInternal: unknown;
   };
 };
 
-async function runUsersV1QueryRef<T>(
-  ctx: Pick<ActionCtx, "runQuery">,
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runQuery(ref as never, args as never)) as T;
-}
-
-async function runUsersV1MutationRef<T>(
-  ctx: Pick<ActionCtx, "runMutation">,
-  ref: unknown,
-  args: unknown,
-): Promise<T> {
-  return (await ctx.runMutation(ref as never, args as never)) as T;
+function userOperationErrorResponse(error: unknown, fallbackMessage: string, headers: HeadersInit) {
+  const message = error instanceof Error ? error.message : fallbackMessage;
+  if (message.toLowerCase().includes("forbidden")) {
+    return text("Forbidden", 403, headers);
+  }
+  if (message.toLowerCase().includes("not found")) {
+    return text(message, 404, headers);
+  }
+  return text(message, 400, headers);
 }
 
 function getBanAppealsServiceToken() {
@@ -67,6 +75,19 @@ function requireBanAppealsServiceOrResponse(request: Request, headers: HeadersIn
   return { ok: true as const };
 }
 
+const adminJsonHandlers = new Map<string, typeof handleAdminReserve>([
+  ["reclassify-ban", handleAdminReclassifyBan],
+  ["reclaim", handleAdminReclaim],
+  ["reserve", handleAdminReserve],
+  ["email", handleAdminStaffEmail],
+  ["publisher", handleAdminEnsurePublisher],
+  ["publisher-delete", handleAdminDeletePublisher],
+  ["publisher-official", handleAdminOfficialPublisherPost],
+  ["publisher-member", handleAdminRemovePublisherMember],
+  ["publisher-reclaim", handleAdminReclaimDeletedOrgHandle],
+  ["publisher-recovery", handleAdminRecoverPersonalPublisher],
+]);
+
 export async function usersPostRouterV1Handler(ctx: ActionCtx, request: Request) {
   const rate = await applyRateLimit(ctx, request, "write");
   if (!rate.ok) return rate.response;
@@ -76,21 +97,27 @@ export async function usersPostRouterV1Handler(ctx: ActionCtx, request: Request)
     return text("Not found", 404, rate.headers);
   }
   const action = segments[0];
+  const adminJsonHandler = adminJsonHandlers.get(action);
   if (
-    action !== "ban" &&
-    action !== "unban" &&
-    action !== "role" &&
-    action !== "restore" &&
-    action !== "remediate-autobans" &&
-    action !== "reclassify-ban" &&
-    action !== "ban-appeal-unban" &&
-    action !== "reclaim" &&
-    action !== "reserve" &&
-    action !== "publisher" &&
-    action !== "publisher-official" &&
-    action !== "publisher-member"
+    !adminJsonHandler &&
+    ![
+      "ban",
+      "unban",
+      "lift-moderation-hold",
+      "role",
+      "ban-appeal-unban",
+      "publisher-profile",
+    ].includes(action)
   ) {
     return text("Not found", 404, rate.headers);
+  }
+
+  if (action === "publisher-profile") {
+    const authResult = await requireApiTokenUserOrResponse(ctx, request, rate.headers);
+    if (!authResult.ok) return authResult.response;
+    const admin = requireAdminOrResponse(authResult.user, rate.headers);
+    if (!admin.ok) return admin.response;
+    return handleAdminUpdatePublisherProfile(ctx, request, authResult.userId, rate.headers);
   }
 
   const payloadResult = await parseJsonPayload(request, rate.headers);
@@ -106,53 +133,15 @@ export async function usersPostRouterV1Handler(ctx: ActionCtx, request: Request)
   const actorUserId = authResult.userId;
   const actorUser = authResult.user;
 
-  // Restore and reclaim have different parameter shapes, handle them separately
-  if (action === "restore") {
+  if (adminJsonHandler) {
     const admin = requireAdminOrResponse(actorUser, rate.headers);
     if (!admin.ok) return admin.response;
-    return handleAdminRestore(ctx, request, payload, actorUserId, rate.headers);
+    return adminJsonHandler(ctx, payload, actorUserId, rate.headers);
   }
 
-  if (action === "remediate-autobans") {
+  if (action === "lift-moderation-hold") {
     const admin = requireAdminOrResponse(actorUser, rate.headers);
     if (!admin.ok) return admin.response;
-    return handleAdminRemediateAutobans(ctx, payload, actorUserId, rate.headers);
-  }
-
-  if (action === "reclassify-ban") {
-    const admin = requireAdminOrResponse(actorUser, rate.headers);
-    if (!admin.ok) return admin.response;
-    return handleAdminReclassifyBan(ctx, payload, actorUserId, rate.headers);
-  }
-
-  if (action === "reclaim") {
-    const admin = requireAdminOrResponse(actorUser, rate.headers);
-    if (!admin.ok) return admin.response;
-    return handleAdminReclaim(ctx, request, payload, actorUserId, rate.headers);
-  }
-
-  if (action === "reserve") {
-    const admin = requireAdminOrResponse(actorUser, rate.headers);
-    if (!admin.ok) return admin.response;
-    return handleAdminReserve(ctx, payload, actorUserId, rate.headers);
-  }
-
-  if (action === "publisher") {
-    const admin = requireAdminOrResponse(actorUser, rate.headers);
-    if (!admin.ok) return admin.response;
-    return handleAdminEnsurePublisher(ctx, payload, actorUserId, rate.headers);
-  }
-
-  if (action === "publisher-official") {
-    const admin = requireAdminOrResponse(actorUser, rate.headers);
-    if (!admin.ok) return admin.response;
-    return handleAdminOfficialPublisherPost(ctx, payload, actorUserId, rate.headers);
-  }
-
-  if (action === "publisher-member") {
-    const admin = requireAdminOrResponse(actorUser, rate.headers);
-    if (!admin.ok) return admin.response;
-    return handleAdminRemovePublisherMember(ctx, payload, actorUserId, rate.headers);
   }
 
   const handleRaw = typeof payload.handle === "string" ? payload.handle.trim() : "";
@@ -193,14 +182,7 @@ export async function usersPostRouterV1Handler(ctx: ActionCtx, request: Request)
       });
       return json(result, 200, rate.headers);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Ban failed";
-      if (message.toLowerCase().includes("forbidden")) {
-        return text("Forbidden", 403, rate.headers);
-      }
-      if (message.toLowerCase().includes("not found")) {
-        return text(message, 404, rate.headers);
-      }
-      return text(message, 400, rate.headers);
+      return userOperationErrorResponse(error, "Ban failed", rate.headers);
     }
   }
 
@@ -217,14 +199,32 @@ export async function usersPostRouterV1Handler(ctx: ActionCtx, request: Request)
       });
       return json(result, 200, rate.headers);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unban failed";
-      if (message.toLowerCase().includes("forbidden")) {
-        return text("Forbidden", 403, rate.headers);
-      }
-      if (message.toLowerCase().includes("not found")) {
-        return text(message, 404, rate.headers);
-      }
-      return text(message, 400, rate.headers);
+      return userOperationErrorResponse(error, "Unban failed", rate.headers);
+    }
+  }
+
+  if (action === "lift-moderation-hold") {
+    const reason = reasonRaw.length > 0 ? reasonRaw : undefined;
+    if (!reason) {
+      return text("Missing reason", 400, rate.headers);
+    }
+    if (reason.length > 500) {
+      return text("Reason too long (max 500 chars)", 400, rate.headers);
+    }
+    try {
+      const result = await runUsersV1MutationRef<{
+        ok: true;
+        alreadyCleared: boolean;
+        restoredSkills: number;
+        scheduledSkills: boolean;
+      }>(ctx, usersV1InternalRefs.users.liftModerationHoldInternal, {
+        actorUserId,
+        targetUserId,
+        reason,
+      });
+      return json(result, 200, rate.headers);
+    } catch (error) {
+      return userOperationErrorResponse(error, "Moderation hold lift failed", rate.headers);
     }
   }
 
@@ -240,15 +240,244 @@ export async function usersPostRouterV1Handler(ctx: ActionCtx, request: Request)
     });
     return json({ ok: true, role: result.role ?? role }, 200, rate.headers);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Role change failed";
+    return userOperationErrorResponse(error, "Role change failed", rate.headers);
+  }
+}
+
+async function handleAdminDeletePublisher(
+  ctx: ActionCtx,
+  payload: Record<string, unknown>,
+  actorUserId: Id<"users">,
+  headers: HeadersInit,
+) {
+  const handle = typeof payload.handle === "string" ? payload.handle.trim().toLowerCase() : "";
+  const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
+  const dryRun = payload.dryRun !== false;
+  if (!handle) return text("Missing handle", 400, headers);
+  if (!reason) return text("Missing reason", 400, headers);
+  if (reason.length > 500) return text("Reason too long (max 500 chars)", 400, headers);
+
+  try {
+    const result = await runUsersV1MutationRef(
+      ctx,
+      usersV1InternalRefs.publishers.deleteEmptyOrgPublisherInternal,
+      {
+        actorUserId,
+        handle,
+        reason,
+        dryRun,
+      },
+    );
+    return json(result, 200, headers);
+  } catch (error) {
+    return userOperationErrorResponse(error, "Publisher delete failed", headers);
+  }
+}
+
+async function handleAdminReclaimDeletedOrgHandle(
+  ctx: ActionCtx,
+  payload: Record<string, unknown>,
+  actorUserId: Id<"users">,
+  headers: HeadersInit,
+) {
+  const handle = typeof payload.handle === "string" ? payload.handle.trim().toLowerCase() : "";
+  const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
+  const dryRun = payload.dryRun !== false;
+  const confirmationToken =
+    typeof payload.confirmationToken === "string" ? payload.confirmationToken.trim() : undefined;
+  if (!handle) return text("Missing handle", 400, headers);
+  if (!reason) return text("Missing reason", 400, headers);
+  if (reason.length > 500) return text("Reason too long (max 500 chars)", 400, headers);
+
+  try {
+    const result = await runUsersV1MutationRef(
+      ctx,
+      usersV1InternalRefs.publishers.reclaimDeletedOrgHandleInternal,
+      {
+        actorUserId,
+        handle,
+        reason,
+        dryRun,
+        confirmationToken,
+      },
+    );
+    return json(result, 200, headers);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Publisher reclaim failed";
     if (message.toLowerCase().includes("forbidden")) {
-      return text("Forbidden", 403, rate.headers);
+      return text("Forbidden", 403, headers);
+    }
+    if (message.toLowerCase().includes("unauthorized")) {
+      return text("Unauthorized", 401, headers);
     }
     if (message.toLowerCase().includes("not found")) {
-      return text(message, 404, rate.headers);
+      return text(message, 404, headers);
     }
-    return text(message, 400, rate.headers);
+    return text(message, 400, headers);
   }
+}
+
+async function handleAdminStaffEmail(
+  ctx: ActionCtx,
+  payload: Record<string, unknown>,
+  actorUserId: Id<"users">,
+  headers: HeadersInit,
+) {
+  const toEmail = typeof payload.toEmail === "string" ? payload.toEmail.trim().toLowerCase() : "";
+  const userHandle =
+    typeof payload.userHandle === "string"
+      ? payload.userHandle.trim().replace(/^@+/, "").toLowerCase()
+      : "";
+  const suppliedRecipientHandle =
+    typeof payload.recipientHandle === "string"
+      ? payload.recipientHandle.trim().replace(/^@+/, "").toLowerCase()
+      : "";
+  const subject = typeof payload.subject === "string" ? payload.subject.trim() : "";
+  const title = typeof payload.title === "string" ? payload.title.trim() : "";
+  const body = typeof payload.body === "string" ? payload.body.trim() : "";
+  const template =
+    typeof payload.template === "string" && payload.template.trim()
+      ? payload.template.trim()
+      : ADMIN_ONE_OFF_TEMPLATE;
+  const primaryActionLabel =
+    typeof payload.primaryActionLabel === "string" ? payload.primaryActionLabel.trim() : "";
+  const primaryActionUrl =
+    typeof payload.primaryActionUrl === "string" ? payload.primaryActionUrl.trim() : "";
+  const confirmUserRequest = payload.confirmUserRequest === true;
+  const confirmUserSignoff = payload.confirmUserSignoff === true;
+
+  if (template !== ADMIN_ONE_OFF_TEMPLATE) {
+    return text(`Unsupported staff email template: ${template || "missing"}`, 400, headers);
+  }
+  if (toEmail && userHandle) return text("Pass toEmail or userHandle, not both", 400, headers);
+  if (!toEmail && !userHandle) return text("Missing toEmail or userHandle", 400, headers);
+  if (toEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(toEmail)) {
+    return text("Invalid toEmail", 400, headers);
+  }
+  if (!subject) return text("Missing subject", 400, headers);
+  if (subject.length > 200) return text("Subject too long (max 200 chars)", 400, headers);
+  if (title.length > 160) return text("Title too long (max 160 chars)", 400, headers);
+  if (suppliedRecipientHandle.length > 80) {
+    return text("Recipient handle too long (max 80 chars)", 400, headers);
+  }
+  if (!body) return text("Missing body", 400, headers);
+  if (body.length > 20_000) return text("Body too long (max 20000 chars)", 400, headers);
+  if ((primaryActionLabel && !primaryActionUrl) || (!primaryActionLabel && primaryActionUrl)) {
+    return text("Pass primaryActionLabel and primaryActionUrl together", 400, headers);
+  }
+  if (primaryActionLabel.length > 80) {
+    return text("Primary action label too long (max 80 chars)", 400, headers);
+  }
+  if (primaryActionUrl.length > 2_000) {
+    return text("Primary action URL too long (max 2000 chars)", 400, headers);
+  }
+  if (primaryActionUrl) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(primaryActionUrl);
+    } catch {
+      return text("Primary action URL must be an http(s) URL", 400, headers);
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      return text("Primary action URL must be an http(s) URL", 400, headers);
+    }
+  }
+  if (!confirmUserRequest || !confirmUserSignoff) {
+    return text(
+      "Staff email requires explicit user request and user sign-off on final recipient, subject, and body.",
+      400,
+      headers,
+    );
+  }
+
+  let recipientEmail = toEmail;
+  let recipientUserId: Id<"users"> | undefined;
+  let recipientHandle: string | null | undefined = suppliedRecipientHandle || undefined;
+  if (userHandle) {
+    const user = await runUsersV1QueryRef<{
+      _id?: Id<"users">;
+      handle?: string | null;
+      email?: string | null;
+    } | null>(ctx, usersV1InternalRefs.users.getByHandleInternal, { handle: userHandle });
+    if (!user?._id) return text("User not found", 404, headers);
+    if (!user.email?.trim()) return text("User has no email address", 400, headers);
+    recipientEmail = user.email.trim().toLowerCase();
+    recipientUserId = user._id;
+    recipientHandle = user.handle ?? userHandle;
+  }
+
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  if (!apiKey) return text("RESEND_API_KEY is not configured", 500, headers);
+  const from = process.env.CLAWHUB_NOREPLY_FROM?.trim() || DEFAULT_CLAWHUB_NOREPLY_FROM;
+
+  const emailAudit = await runUsersV1MutationRef<{ auditLogId: Id<"auditLogs"> }>(
+    ctx,
+    usersV1InternalRefs.users.recordStaffEmailAttemptAuditInternal,
+    {
+      actorUserId,
+      toEmail: recipientEmail,
+      ...(recipientUserId ? { recipientUserId } : {}),
+      ...(recipientHandle ? { recipientHandle } : {}),
+      subject,
+      template,
+    },
+  );
+  const email = await buildAdminOneOffEmail({
+    recipientHandle: recipientHandle ?? (userHandle || undefined),
+    subject,
+    ...(title ? { title } : {}),
+    body,
+    ...(primaryActionLabel && primaryActionUrl ? { primaryActionLabel, primaryActionUrl } : {}),
+  });
+
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from,
+      to: [recipientEmail],
+      subject: email.subject,
+      text: email.text,
+      html: email.html,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    return text(
+      `Email provider failed (${response.status})${errorText ? `: ${errorText}` : ""}`,
+      502,
+      headers,
+    );
+  }
+  const providerJson = (await response.json().catch(() => null)) as { id?: unknown } | null;
+  const providerId = typeof providerJson?.id === "string" ? providerJson.id : null;
+
+  await runUsersV1MutationRef(ctx, usersV1InternalRefs.users.recordStaffEmailSentAuditInternal, {
+    actorUserId,
+    auditLogId: emailAudit.auditLogId,
+    providerId,
+  });
+
+  return json(
+    {
+      ok: true,
+      sent: true,
+      recipient: {
+        email: recipientEmail,
+        ...(recipientUserId ? { userId: recipientUserId } : {}),
+        ...(recipientHandle ? { handle: recipientHandle } : {}),
+      },
+      subject,
+      template,
+      providerId,
+    },
+    200,
+    headers,
+  );
 }
 
 async function handleAdminReclassifyBan(
@@ -292,73 +521,7 @@ async function handleAdminReclassifyBan(
     );
     return json(result, 200, headers);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Ban reclassification failed";
-    if (message.toLowerCase().includes("forbidden")) {
-      return text("Forbidden", 403, headers);
-    }
-    if (message.toLowerCase().includes("not found")) {
-      return text(message, 404, headers);
-    }
-    return text(message, 400, headers);
-  }
-}
-
-async function handleAdminRemediateAutobans(
-  ctx: ActionCtx,
-  payload: unknown,
-  actorUserId: Id<"users">,
-  headers: HeadersInit,
-) {
-  const body = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
-  const handle = typeof body.handle === "string" ? body.handle.trim() : "";
-  const userId = typeof body.userId === "string" ? body.userId.trim() : "";
-  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
-  const since = typeof body.since === "string" ? body.since.trim() : "";
-  const cursor = typeof body.cursor === "string" ? body.cursor.trim() : "";
-  const dryRun = body.dryRun !== false;
-  const limit =
-    typeof body.limit === "number"
-      ? body.limit
-      : typeof body.limit === "string" || body.limit === null
-        ? toOptionalNumber(body.limit)
-        : undefined;
-
-  if (handle && userId) return text("Pass handle or userId, not both", 400, headers);
-  if (reason && reason.length > 500) {
-    return text("Reason too long (max 500 chars)", 400, headers);
-  }
-  if (since && Number.isNaN(Date.parse(since))) {
-    return text("Invalid since date", 400, headers);
-  }
-  if (limit !== undefined && (!Number.isFinite(limit) || limit < 1)) {
-    return text("Invalid limit", 400, headers);
-  }
-
-  try {
-    const result = await runUsersV1MutationRef(
-      ctx,
-      usersV1InternalRefs.users.remediateAutobansInternal,
-      {
-        actorUserId,
-        ...(userId ? { targetUserId: userId as Id<"users"> } : {}),
-        ...(handle ? { handle } : {}),
-        dryRun,
-        ...(reason ? { reason } : {}),
-        ...(since ? { since } : {}),
-        ...(cursor ? { cursor } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-      },
-    );
-    return json(result, 200, headers);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Autoban remediation failed";
-    if (message.toLowerCase().includes("forbidden")) {
-      return text("Forbidden", 403, headers);
-    }
-    if (message.toLowerCase().includes("not found")) {
-      return text(message, 404, headers);
-    }
-    return text(message, 400, headers);
+    return userOperationErrorResponse(error, "Ban reclassification failed", headers);
   }
 }
 
@@ -394,50 +557,6 @@ export async function usersGetRouterV1Handler(ctx: ActionCtx, request: Request) 
 }
 
 /**
- * POST /api/v1/users/restore
- * Admin-only: restore skills from GitHub backup for a user.
- * Body: { handle: string, slugs: string[], forceOverwriteSquatter?: boolean }
- */
-async function handleAdminRestore(
-  ctx: ActionCtx,
-  _request: Request,
-  payload: Record<string, unknown>,
-  actorUserId: Id<"users">,
-  headers: HeadersInit,
-) {
-  const handle = typeof payload.handle === "string" ? payload.handle.trim().toLowerCase() : "";
-  if (!handle) return text("Missing handle", 400, headers);
-
-  const slugs = Array.isArray(payload.slugs)
-    ? payload.slugs.filter((s): s is string => typeof s === "string")
-    : [];
-  if (slugs.length === 0) return text("Missing slugs array", 400, headers);
-  if (slugs.length > 100) return text("Too many slugs (max 100)", 400, headers);
-
-  const forceOverwriteSquatter = Boolean(payload.forceOverwriteSquatter);
-
-  const targetUser = await ctx.runQuery(api.users.getByHandle, { handle });
-  if (!targetUser?._id) return text("User not found", 404, headers);
-
-  try {
-    const result = await ctx.runAction(internal.githubRestore.restoreUserSkillsFromBackup, {
-      actorUserId,
-      ownerHandle: handle,
-      ownerUserId: targetUser._id,
-      slugs,
-      forceOverwriteSquatter,
-    });
-    return json(result, 200, headers);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Restore failed";
-    if (message.toLowerCase().includes("forbidden")) {
-      return text("Forbidden", 403, headers);
-    }
-    return text(message, 400, headers);
-  }
-}
-
-/**
  * POST /api/v1/users/reclaim
  * Admin-only: reclaim root slugs for the rightful owner.
  * Default behavior is non-destructive owner transfer for existing skills
@@ -446,7 +565,6 @@ async function handleAdminRestore(
  */
 async function handleAdminReclaim(
   ctx: ActionCtx,
-  _request: Request,
   payload: Record<string, unknown>,
   actorUserId: Id<"users">,
   headers: HeadersInit,
@@ -609,6 +727,82 @@ async function handleAdminOfficialPublisherPost(
   }
 }
 
+async function handleAdminRecoverPersonalPublisher(
+  ctx: ActionCtx,
+  payload: Record<string, unknown>,
+  actorUserId: Id<"users">,
+  headers: HeadersInit,
+) {
+  const publisherHandle =
+    typeof payload.handle === "string"
+      ? payload.handle.trim().replace(/^@+/, "").toLowerCase()
+      : "";
+  const nextUserHandle =
+    typeof payload.nextUserHandle === "string"
+      ? payload.nextUserHandle.trim().replace(/^@+/, "").toLowerCase()
+      : "";
+  const previousGitHubProviderAccountId =
+    typeof payload.previousGitHubProviderAccountId === "string"
+      ? payload.previousGitHubProviderAccountId.trim()
+      : "";
+  const nextGitHubProviderAccountId =
+    typeof payload.nextGitHubProviderAccountId === "string"
+      ? payload.nextGitHubProviderAccountId.trim()
+      : "";
+  const retiredUserHandle =
+    typeof payload.retiredUserHandle === "string"
+      ? payload.retiredUserHandle.trim().replace(/^@+/, "").toLowerCase()
+      : "";
+  const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
+  const dryRun = payload.dryRun !== false;
+  const confirmIdentityVerified = payload.confirmIdentityVerified === true;
+
+  if (!publisherHandle) return text("Missing handle", 400, headers);
+  if (!nextUserHandle) return text("Missing nextUserHandle", 400, headers);
+  if (!previousGitHubProviderAccountId) {
+    return text("Missing previousGitHubProviderAccountId", 400, headers);
+  }
+  if (!nextGitHubProviderAccountId) {
+    return text("Missing nextGitHubProviderAccountId", 400, headers);
+  }
+  if (!/^\d+$/.test(previousGitHubProviderAccountId)) {
+    return text("previousGitHubProviderAccountId must be numeric", 400, headers);
+  }
+  if (!/^\d+$/.test(nextGitHubProviderAccountId)) {
+    return text("nextGitHubProviderAccountId must be numeric", 400, headers);
+  }
+  if (!reason) return text("Missing reason", 400, headers);
+  if (reason.length > 500) return text("Reason too long (max 500 chars)", 400, headers);
+  if (!dryRun && !confirmIdentityVerified) {
+    return text("confirmIdentityVerified is required when dryRun is false", 400, headers);
+  }
+
+  try {
+    const result = await runUsersV1MutationRef(
+      ctx,
+      usersV1InternalRefs.publishers.recoverPersonalPublisherInternal,
+      {
+        actorUserId,
+        publisherHandle,
+        previousGitHubProviderAccountId,
+        nextGitHubProviderAccountId,
+        ...(nextUserHandle ? { nextUserHandle } : {}),
+        ...(retiredUserHandle ? { retiredUserHandle } : {}),
+        reason,
+        confirmIdentityVerified,
+        dryRun,
+      },
+    );
+    return json(result, 200, headers);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Publisher recovery failed";
+    if (message.toLowerCase().includes("forbidden")) return text("Forbidden", 403, headers);
+    if (message.toLowerCase().includes("unauthorized")) return text("Unauthorized", 401, headers);
+    if (message.toLowerCase().includes("not found")) return text(message, 404, headers);
+    return text(message, 400, headers);
+  }
+}
+
 async function handleAdminEnsurePublisher(
   ctx: ActionCtx,
   payload: Record<string, unknown>,
@@ -644,13 +838,85 @@ async function handleAdminEnsurePublisher(
     });
     return json(result, 200, headers);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Publisher ensure failed";
-    if (message.toLowerCase().includes("forbidden")) {
-      return text("Forbidden", 403, headers);
+    return userOperationErrorResponse(error, "Publisher ensure failed", headers);
+  }
+}
+
+const PUBLISHER_PROFILE_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+const PUBLISHER_PROFILE_IMAGE_CONTENT_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+async function handleAdminUpdatePublisherProfile(
+  ctx: ActionCtx,
+  request: Request,
+  actorUserId: Id<"users">,
+  headers: HeadersInit,
+) {
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return text("Invalid multipart form", 400, headers);
+  }
+  const payloadRaw = form.get("payload");
+  if (typeof payloadRaw !== "string") return text("Missing payload", 400, headers);
+  let payload: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(payloadRaw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return text("JSON payload must be an object", 400, headers);
     }
-    if (message.toLowerCase().includes("not found")) {
-      return text(message, 404, headers);
-    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return text("Invalid JSON payload", 400, headers);
+  }
+
+  const handle = typeof payload.handle === "string" ? payload.handle.trim().toLowerCase() : "";
+  const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
+  const hasBio = Object.prototype.hasOwnProperty.call(payload, "bio");
+  const bio = typeof payload.bio === "string" ? payload.bio.trim() : undefined;
+  if (!handle) return text("Missing handle", 400, headers);
+  if (!reason) return text("Missing reason", 400, headers);
+  if (reason.length > 500) return text("Reason too long (max 500 chars)", 400, headers);
+  if (hasBio && typeof payload.bio !== "string") return text("bio must be a string", 400, headers);
+
+  const logoParts = form.getAll("logo");
+  if (logoParts.length > 1) return text("Upload one logo", 400, headers);
+  const logo = logoParts[0];
+  if (typeof logo === "string") return text("logo must be a file", 400, headers);
+  if (!hasBio && !logo) return text("bio or logo required", 400, headers);
+  if (
+    logo &&
+    (logo.size <= 0 ||
+      logo.size > PUBLISHER_PROFILE_IMAGE_MAX_BYTES ||
+      !PUBLISHER_PROFILE_IMAGE_CONTENT_TYPES.has(logo.type))
+  ) {
+    return text("Logo must be a PNG, JPEG, or WebP image smaller than 2 MB", 400, headers);
+  }
+
+  let imageStorageId: Id<"_storage"> | undefined;
+  try {
+    if (logo) imageStorageId = await ctx.storage.store(logo);
+    const result = await runUsersV1MutationRef<{
+      ok: true;
+      publisherId: Id<"publishers">;
+      handle: string;
+      bio: string | null;
+      image: string | null;
+      bioUpdated: boolean;
+      logoUpdated: boolean;
+    }>(ctx, usersV1InternalRefs.publishers.updateOrgPublisherProfileInternal, {
+      actorUserId,
+      handle,
+      ...(hasBio ? { bio: bio ?? "" } : {}),
+      ...(imageStorageId ? { imageStorageId } : {}),
+      reason,
+    });
+    return json(result, 200, headers);
+  } catch (error) {
+    if (imageStorageId) await ctx.storage.delete(imageStorageId);
+    const message = error instanceof Error ? error.message : "Publisher profile update failed";
+    if (/not found/i.test(message)) return text(message, 404, headers);
+    if (/unauthorized|forbidden/i.test(message)) return text("Forbidden", 403, headers);
     return text(message, 400, headers);
   }
 }
@@ -686,10 +952,7 @@ async function handleBanAppealUnban(
     );
     return json(result, 200, headers);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Ban appeal unban failed";
-    if (message.toLowerCase().includes("forbidden")) return text("Forbidden", 403, headers);
-    if (message.toLowerCase().includes("not found")) return text(message, 404, headers);
-    return text(message, 400, headers);
+    return userOperationErrorResponse(error, "Ban appeal unban failed", headers);
   }
 }
 
@@ -742,14 +1005,7 @@ async function handleAdminRemovePublisherMember(
     );
     return json(result, 200, headers);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Publisher member removal failed";
-    if (message.toLowerCase().includes("forbidden")) {
-      return text("Forbidden", 403, headers);
-    }
-    if (message.toLowerCase().includes("not found")) {
-      return text(message, 404, headers);
-    }
-    return text(message, 400, headers);
+    return userOperationErrorResponse(error, "Publisher member removal failed", headers);
   }
 }
 

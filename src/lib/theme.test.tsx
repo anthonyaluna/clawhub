@@ -1,12 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  applyTheme,
-  getStoredTheme,
-  getStoredThemeName,
-  getStoredThemeSelection,
-  useThemeMode,
-} from "./theme";
+import { applyTheme, getStoredThemeSelection, useThemeMode } from "./theme";
+import { THEME_MODE_COOKIE } from "./themeCookie";
 
 describe("theme", () => {
   let store: Record<string, string>;
@@ -50,12 +45,13 @@ describe("theme", () => {
     delete document.documentElement.dataset.themeFamily;
     delete document.documentElement.dataset.themeMode;
     window.localStorage.clear();
+    document.cookie = `${THEME_MODE_COOKIE}=; Max-Age=0; path=/`;
     vi.unstubAllGlobals();
   });
 
   it("reads stored selection with legacy fallback", () => {
-    expect(getStoredTheme()).toBe("system");
-    expect(getStoredThemeName()).toBe("claw");
+    expect(getStoredThemeSelection().mode).toBe("system");
+    expect(getStoredThemeSelection().theme).toBe("claw");
 
     window.localStorage.setItem(
       "clawhub-theme-selection",
@@ -65,7 +61,7 @@ describe("theme", () => {
 
     window.localStorage.clear();
     window.localStorage.setItem("clawhub-theme", "dark");
-    expect(getStoredTheme()).toBe("dark");
+    expect(getStoredThemeSelection().mode).toBe("dark");
 
     window.localStorage.clear();
     window.localStorage.setItem("clawdhub-theme", "dark");
@@ -74,6 +70,11 @@ describe("theme", () => {
     window.localStorage.clear();
     window.localStorage.setItem("clawdhub-theme", "openknot");
     expect(getStoredThemeSelection()).toEqual({ theme: "claw", mode: "system" });
+  });
+
+  it("falls back to the server-readable theme cookie when local storage has no preference", () => {
+    document.cookie = `${THEME_MODE_COOKIE}=dark; path=/`;
+    expect(getStoredThemeSelection()).toEqual({ theme: "claw", mode: "dark" });
   });
 
   it("clears custom overlay state and resets stale visual settings to system defaults", () => {
@@ -166,5 +167,6 @@ describe("theme", () => {
 
     expect(window.localStorage.getItem("clawhub-theme")).toBe("dark");
     expect(window.localStorage.getItem("clawhub-theme-name")).toBe("claw");
+    expect(document.cookie).toContain(`${THEME_MODE_COOKIE}=dark`);
   });
 });

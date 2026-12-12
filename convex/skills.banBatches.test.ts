@@ -1,34 +1,38 @@
+/* @vitest-environment node */
 import { describe, expect, it, vi } from "vitest";
+import { getTestHandler } from "../src/__tests__/helpers/convexHandler";
 import {
   applyBanToOwnedSkillsBatchInternal,
   applyPublisherDeletionToOwnedSkillsBatchInternal,
+  hardDeleteInternal,
   restoreOwnedSkillsForUnbanBatchInternal,
 } from "./skills";
 
-type WrappedHandler<TArgs, TResult> = {
-  _handler: (ctx: unknown, args: TArgs) => Promise<TResult>;
-};
+const restoreUnbanHandler = getTestHandler<
+  { ownerUserId: string; bannedAt: number; cursor?: string },
+  { restoredCount: number; scheduled: boolean; aborted?: boolean }
+>(restoreOwnedSkillsForUnbanBatchInternal);
 
-const restoreUnbanHandler = (
-  restoreOwnedSkillsForUnbanBatchInternal as unknown as WrappedHandler<
-    { ownerUserId: string; bannedAt: number; cursor?: string },
-    { restoredCount: number; scheduled: boolean; aborted?: boolean }
-  >
-)._handler;
+const applyBanHandler = getTestHandler<
+  { ownerUserId: string; bannedAt: number; hiddenBy?: string; cursor?: string },
+  { hiddenCount: number; scheduled: boolean; aborted?: boolean }
+>(applyBanToOwnedSkillsBatchInternal);
 
-const applyBanHandler = (
-  applyBanToOwnedSkillsBatchInternal as unknown as WrappedHandler<
-    { ownerUserId: string; bannedAt: number; hiddenBy?: string; cursor?: string },
-    { hiddenCount: number; scheduled: boolean; aborted?: boolean }
-  >
-)._handler;
+const applyPublisherDeletionHandler = getTestHandler<
+  { ownerPublisherId: string; actorUserId: string; deletedAt: number; cursor?: string },
+  { hiddenCount: number; scheduled: boolean; stale?: boolean }
+>(applyPublisherDeletionToOwnedSkillsBatchInternal);
 
-const applyPublisherDeletionHandler = (
-  applyPublisherDeletionToOwnedSkillsBatchInternal as unknown as WrappedHandler<
-    { ownerPublisherId: string; actorUserId: string; deletedAt: number; cursor?: string },
-    { hiddenCount: number; scheduled: boolean; stale?: boolean }
-  >
-)._handler;
+const hardDeleteHandler = getTestHandler<
+  {
+    skillId: string;
+    actorUserId: string;
+    phase?: string;
+    source?: "admin" | "account.delete" | "publisher.delete";
+    ownerPublisherId?: string;
+  },
+  void
+>(hardDeleteInternal);
 
 function makeCtx({
   user,
@@ -48,10 +52,25 @@ function makeCtx({
         }),
       };
     }
+    if (table === "skillVersions") {
+      return {
+        withIndex: () => ({
+          take: async () => [],
+        }),
+      };
+    }
     if (table === "skillEmbeddings") {
       return {
         withIndex: () => ({
           collect: async () => [],
+          take: async () => [],
+        }),
+      };
+    }
+    if (table === "skillReports") {
+      return {
+        withIndex: () => ({
+          take: async () => [],
         }),
       };
     }
@@ -64,6 +83,8 @@ function makeCtx({
         get: vi.fn(async (id: string) => {
           if (id === "users:owner") return user;
           if (id === "publishers:org") return { _id: id, kind: "org", deletedAt: 3_000 };
+          const skill = skills.find((row) => row._id === id);
+          if (skill) return skill;
           return null;
         }),
         insert: vi.fn(),
@@ -82,8 +103,8 @@ function makeCtx({
 }
 
 describe("skills ban/unban batches", () => {
-  it("soft-deletes active skills for a deleted publisher", async () => {
-    const { ctx, patch } = makeCtx({
+  it("starts hard-delete cleanup for active skills owned by a deleted publisher", async () => {
+    const { ctx, patch, scheduler } = makeCtx({
       user: { _id: "users:owner", deletedAt: undefined, deactivatedAt: undefined },
       skills: [
         {
@@ -91,6 +112,7 @@ describe("skills ban/unban batches", () => {
           ownerUserId: "users:owner",
           ownerPublisherId: "publishers:org",
           softDeletedAt: undefined,
+          hiddenAt: undefined,
           moderationStatus: "active",
           moderationFlags: undefined,
           stats: {
@@ -120,10 +142,257 @@ describe("skills ban/unban batches", () => {
     expect(patch).toHaveBeenCalledWith(
       "skills:org-skill",
       expect.objectContaining({
-        softDeletedAt: 3_000,
-        moderationStatus: "hidden",
-        moderationReason: "publisher.deleted",
+        softDeletedAt: expect.any(Number),
+        hiddenAt: expect.any(Number),
+        moderationStatus: "removed",
         hiddenBy: "users:owner",
+      }),
+    );
+    expect(scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        skillId: "skills:org-skill",
+        actorUserId: "users:owner",
+        phase: "fingerprints",
+        source: "publisher.delete",
+        ownerPublisherId: "publishers:org",
+      }),
+    );
+  });
+
+  it("removes install telemetry dedupe rows during skill hard delete", async () => {
+    const skill = {
+      _id: "skills:deleted",
+      ownerUserId: "users:owner",
+      softDeletedAt: 1_000,
+      hiddenAt: 1_000,
+      hiddenBy: "users:admin",
+      moderationStatus: "removed",
+      stats: {
+        downloads: 0,
+        stars: 0,
+        comments: 0,
+        versions: 1,
+        installsCurrent: 0,
+        installsAllTime: 0,
+      },
+    };
+    const dedupeRows = [
+      { _id: "installTelemetryDedupes:one" },
+      { _id: "installTelemetryDedupes:two" },
+    ];
+    const delete_ = vi.fn();
+    const query = vi.fn((table: string) => {
+      if (table === "installTelemetryDedupes") {
+        return {
+          withIndex: (indexName: string) => {
+            expect(indexName).toBe("by_skill");
+            return { take: async () => dedupeRows };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+    const scheduler = { runAfter: vi.fn() };
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "users:admin") {
+            return {
+              _id: "users:admin",
+              role: "admin",
+              deletedAt: undefined,
+              deactivatedAt: undefined,
+            };
+          }
+          if (id === "skills:deleted") return skill;
+          return null;
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: delete_,
+        query,
+        normalizeId: vi.fn(),
+      },
+      scheduler,
+    } as never;
+
+    await expect(
+      hardDeleteHandler(ctx, {
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "installTelemetryDedupes",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(delete_).toHaveBeenCalledWith("installTelemetryDedupes:one");
+    expect(delete_).toHaveBeenCalledWith("installTelemetryDedupes:two");
+    expect(scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "leaderboards",
+      }),
+    );
+  });
+
+  it("forwards an already-scheduled legacy root install phase to dedupe cleanup", async () => {
+    const skill = {
+      _id: "skills:deleted",
+      ownerUserId: "users:owner",
+      softDeletedAt: 1_000,
+      hiddenAt: 1_000,
+      hiddenBy: "users:admin",
+      moderationStatus: "removed",
+      stats: {
+        downloads: 0,
+        stars: 0,
+        comments: 0,
+        versions: 1,
+        installsCurrent: 0,
+        installsAllTime: 0,
+      },
+    };
+    const query = vi.fn((table: string) => {
+      expect(table).toBe("installTelemetryDedupes");
+      return {
+        withIndex: (indexName: string) => {
+          expect(indexName).toBe("by_skill");
+          return { take: async () => [] };
+        },
+      };
+    });
+    const scheduler = { runAfter: vi.fn() };
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "users:admin") {
+            return {
+              _id: "users:admin",
+              role: "admin",
+              deletedAt: undefined,
+              deactivatedAt: undefined,
+            };
+          }
+          if (id === "skills:deleted") return skill;
+          return null;
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: vi.fn(),
+        query,
+        normalizeId: vi.fn(),
+      },
+      scheduler,
+    } as never;
+
+    await expect(
+      hardDeleteHandler(ctx, {
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "rootInstalls",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(query).toHaveBeenCalledOnce();
+    expect(scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "leaderboards",
+      }),
+    );
+  });
+
+  it("reschedules install telemetry dedupe cleanup when a hard-delete batch fills", async () => {
+    const skill = {
+      _id: "skills:deleted",
+      ownerUserId: "users:owner",
+      softDeletedAt: 1_000,
+      hiddenAt: 1_000,
+      hiddenBy: "users:admin",
+      moderationStatus: "removed",
+      stats: {
+        downloads: 0,
+        stars: 0,
+        comments: 0,
+        versions: 1,
+        installsCurrent: 0,
+        installsAllTime: 0,
+      },
+    };
+    const dedupeRows = Array.from({ length: 100 }, (_, index) => ({
+      _id: `installTelemetryDedupes:${index}`,
+    }));
+    const delete_ = vi.fn();
+    const query = vi.fn((table: string) => {
+      if (table === "installTelemetryDedupes") {
+        return {
+          withIndex: (indexName: string) => {
+            expect(indexName).toBe("by_skill");
+            return { take: async () => dedupeRows };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+    const scheduler = { runAfter: vi.fn() };
+    const ctx = {
+      db: {
+        get: vi.fn(async (id: string) => {
+          if (id === "users:admin") {
+            return {
+              _id: "users:admin",
+              role: "admin",
+              deletedAt: undefined,
+              deactivatedAt: undefined,
+            };
+          }
+          if (id === "skills:deleted") return skill;
+          return null;
+        }),
+        insert: vi.fn(),
+        patch: vi.fn(),
+        replace: vi.fn(),
+        delete: delete_,
+        query,
+        normalizeId: vi.fn(),
+      },
+      scheduler,
+    } as never;
+
+    await expect(
+      hardDeleteHandler(ctx, {
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "installTelemetryDedupes",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(delete_).toHaveBeenCalledTimes(100);
+    expect(scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "installTelemetryDedupes",
+      }),
+    );
+    expect(scheduler.runAfter).not.toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        skillId: "skills:deleted",
+        actorUserId: "users:admin",
+        phase: "leaderboards",
       }),
     );
   });
@@ -441,5 +710,76 @@ describe("skills ban/unban batches", () => {
     });
 
     expect(patch).not.toHaveBeenCalledWith("skills:removed", expect.anything());
+  });
+
+  it("does not restore an independent exact-version revocation hold", async () => {
+    const { ctx, patch } = makeCtx({
+      user: { _id: "users:owner", deletedAt: undefined, deactivatedAt: undefined },
+      skills: [
+        {
+          _id: "skills:revoked",
+          ownerUserId: "users:owner",
+          softDeletedAt: 2_000,
+          moderationStatus: "hidden",
+          moderationReason: "manual.version_revoked",
+          latestVersionId: undefined,
+          tags: {},
+        },
+      ],
+    });
+
+    await expect(
+      restoreUnbanHandler(ctx, { ownerUserId: "users:owner", bannedAt: 1_000 }),
+    ).resolves.toMatchObject({
+      restoredCount: 0,
+      scheduled: false,
+    });
+
+    expect(patch).not.toHaveBeenCalledWith("skills:revoked", expect.anything());
+  });
+
+  it("continues stale retired comment cleanup phases at skill reports", async () => {
+    const { ctx, query, scheduler } = makeCtx({
+      user: { _id: "users:owner", role: "admin" },
+      skills: [
+        {
+          _id: "skills:legacy",
+          slug: "legacy",
+          ownerUserId: "users:owner",
+          softDeletedAt: 1_000,
+          moderationStatus: "removed",
+          hiddenAt: 1_000,
+          hiddenBy: "users:owner",
+          stats: {
+            downloads: 0,
+            stars: 0,
+            comments: 0,
+            versions: 1,
+            installsCurrent: 0,
+            installsAllTime: 0,
+          },
+        },
+      ],
+    });
+
+    await hardDeleteHandler(ctx, {
+      skillId: "skills:legacy",
+      actorUserId: "users:owner",
+      phase: "comments",
+    });
+
+    expect(query).not.toHaveBeenCalledWith("comments");
+    expect(query).not.toHaveBeenCalledWith("commentReports");
+    expect(query).toHaveBeenCalledWith("skillReports");
+    expect(scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      expect.anything(),
+      expect.objectContaining({
+        skillId: "skills:legacy",
+        actorUserId: "users:owner",
+        phase: "stars",
+        source: "admin",
+      }),
+    );
   });
 });

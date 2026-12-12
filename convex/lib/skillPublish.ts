@@ -1,10 +1,20 @@
-import { normalizeTextContentType } from "clawhub-schema";
+import { sha256Hex } from "./hash";
+import { buildSkillPublishAttemptIdempotencyKey } from "./skillPublishAttemptKey";
+export { buildSkillPublishAttemptIdempotencyKey } from "./skillPublishAttemptKey";
+import type { PublishSource } from "clawhub-schema";
+import {
+  normalizeCatalogTopics,
+  normalizeSkillCategories,
+  resolveSkillCategories,
+} from "clawhub-schema/catalogMetadata";
+import { normalizeContentType } from "clawhub-schema/textFiles";
+import { decodeUtf8Text } from "clawhub-schema/textFiles";
 import { ConvexError } from "convex/values";
 import semver from "semver";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import type { ActionCtx, MutationCtx } from "../_generated/server";
-import { getSkillBadgeMap, isSkillHighlighted } from "./badges";
+import type { ActionCtx } from "../_generated/server";
+import { isSkillHighlighted } from "./badges";
 import { generateChangelogForPublish } from "./changelog";
 import { generateEmbedding } from "./embeddings";
 import { requireGitHubAccountAge } from "./githubAccount";
@@ -15,9 +25,20 @@ import {
   getPublishTotalSizeError,
   MAX_PUBLISH_TOTAL_BYTES,
 } from "./publishLimits";
-import { verifyPublishFiles } from "./publishStorage";
-import { deriveSkillCapabilityTags } from "./skillCapabilityTags";
+import { stripUndefinedForStoredPublish } from "./publishStorage";
 import { isSkillCardPath } from "./skillCards";
+import {
+  MAX_SKILL_PRESENTATION_YAML_BYTES,
+  OPENAI_SKILL_PRESENTATION_PATH,
+  parseOpenAiSkillPresentation,
+  resolveSkillPresentation,
+  stripPresentationEmoji,
+  validateSkillPresentationIcon,
+} from "./skillPresentation";
+import {
+  isDecodableSkillPresentationRaster,
+  storeSkillPresentationAsset,
+} from "./skillPresentationAssetStorage";
 import {
   computeQualitySignals,
   evaluateQuality,
@@ -25,53 +46,85 @@ import {
   type QualityAssessment,
   toStructuralFingerprint,
 } from "./skillQuality";
+import { hashSkillFiles } from "./skills/fileHash";
+import { getFrontmatterValue } from "./skills/frontmatterValue";
 import {
   buildEmbeddingText,
   getFrontmatterMetadata,
-  getFrontmatterValue,
-  hashSkillFiles,
   isMacJunkPath,
-  isTextFile,
-  parseClawdisMetadata,
   parseFrontmatter,
   sanitizePath,
-} from "./skills";
+} from "./skills/skillMarkdown";
 import { assertValidSkillSlug, normalizeSkillSlug } from "./skillSlugValidator";
 import { generateSkillSummary } from "./skillSummary";
-import { runStaticPublishScan } from "./staticPublishScan";
-import type { WebhookSkillPayload } from "./webhooks";
+import { normalizeSkillTags } from "./skillTags";
+import { fetchText } from "./storageText";
+import { getWebhookConfig, type WebhookSkillPayload } from "./webhooks";
 
 const MAX_FILES_FOR_EMBEDDING = 40;
+const MAX_ANALYZED_FILE_BYTES = 256 * 1024;
 const QUALITY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const QUALITY_ACTIVITY_LIMIT = 60;
 const PLATFORM_SKILL_LICENSE = "MIT-0" as const;
+const MAX_PUBLISH_SUMMARY_LENGTH = 300;
 
 type FingerprintFile = { path: string; sha256: string };
+type SafePublishFile = PublishVersionArgs["files"][number] & { path: string };
+type PublishFileBlob = { file: SafePublishFile; blob: Blob };
+type DeferredAiEnrichment = {
+  summary: {
+    mode: "generate" | "literal";
+    literal?: string;
+    currentSummary?: string;
+  };
+  changelog: {
+    source: "auto" | "user";
+    supplied: string;
+  };
+};
+
+function normalizeStoredSkillCategoryOverride(categories: readonly string[] | undefined) {
+  if (categories === undefined) return undefined;
+  try {
+    return normalizeSkillCategories(categories);
+  } catch {
+    return undefined;
+  }
+}
 
 export type PublishResult = {
   skillId: Id<"skills">;
   versionId: Id<"skillVersions">;
-  embeddingId: Id<"skillEmbeddings">;
+  embeddingId?: Id<"skillEmbeddings">;
+  status?: "pending" | "published";
+  slug?: string;
+  version?: string;
+  publicationStatus?: "pending" | "published";
+  attemptId?: Id<"publishAttempts">;
+  createdNewParent?: boolean;
 };
+
+type SkillPublishFollowup = {
+  skipWebhook?: boolean;
+  ownerHandle?: string;
+  slug: string;
+  version: string;
+  displayName: string;
+};
+
+export type SkillPublishResult = PublishResult;
 
 export type PublishVersionArgs = {
   slug: string;
   displayName: string;
-  /** Optional icon hint (e.g. `lucide:Plug`). Server validates the format. */
-  icon?: string;
   version: string;
   changelog: string;
   tags?: string[];
-  forkOf?: { slug: string; version?: string };
-  source?: {
-    kind: "github";
-    url: string;
-    repo: string;
-    ref: string;
-    commit: string;
-    path: string;
-    importedAt: number;
-  };
+  categories?: string[];
+  topics?: string[];
+  summary?: string;
+  forkOf?: { slug: string; ownerHandle?: string; version?: string };
+  source?: PublishSource;
   files: Array<{
     path: string;
     size: number;
@@ -85,23 +138,31 @@ export type PublishOptions = {
   bypassGitHubAccountAge?: boolean;
   bypassNewSkillRateLimit?: boolean;
   bypassQualityGate?: boolean;
-  skipBackup?: boolean;
   skipWebhook?: boolean;
+  ownerHandle?: string;
   ownerPublisherId?: Id<"publishers">;
+  sourceOwnerPublisherId?: Id<"publishers">;
   sourceProvenance?: PublishVersionArgs["source"];
   // Explicit opt-in to owner migration. The `insertVersion` mutation refuses
   // to rewrite a skill's `ownerPublisherId` unless this is `true`, so default
   // publishes (including older CLIs that never pass this flag) can never
   // accidentally transfer ownership.
   migrateOwner?: boolean;
+  skillPublishUploadTickets?: Id<"skillPublishUploadTickets">[];
+  // Called synchronously once a pending or published version owns the files.
+  // Later failures belong to publication compensation, not request upload cleanup.
+  onFilesPersisted?: () => void;
 };
 
+// Every skill publish stages a pending version and a publish attempt. The version becomes
+// public only after the pre-publication checks pass on this exact artifact; scanner failures
+// and timeouts leave it pending or failed, never published.
 export async function publishVersionForUser(
   ctx: ActionCtx,
   userId: Id<"users">,
   args: PublishVersionArgs,
   options: PublishOptions = {},
-): Promise<PublishResult> {
+): Promise<SkillPublishResult> {
   const version = args.version.trim();
   // Normalize first so we can look up the existing skill before deciding
   // how strictly to validate. The reserved-word blocklist and length floor
@@ -111,7 +172,7 @@ export async function publishVersionForUser(
   const normalizedSlug = normalizeSkillSlug(args.slug);
   if (!normalizedSlug) throw new ConvexError("Slug is required.");
 
-  const displayName = args.displayName.trim();
+  let displayName = stripPresentationEmoji(args.displayName.trim());
   if (!displayName) throw new ConvexError("Display name required");
   if (!semver.valid(version)) {
     throw new ConvexError("Version must be valid semver");
@@ -120,9 +181,42 @@ export async function publishVersionForUser(
   if (!options.bypassGitHubAccountAge) {
     await requireGitHubAccountAge(ctx, userId);
   }
-  const existingSkill = (await ctx.runQuery(internal.skills.getSkillBySlugInternal, {
+  const existingSkill = (await ctx.runQuery(internal.skills.getSkillForPublishPreflightInternal, {
+    userId,
     slug: normalizedSlug,
+    ownerPublisherId: options.ownerPublisherId,
+    sourceOwnerPublisherId: options.sourceOwnerPublisherId,
+    migrateOwner: options.migrateOwner,
   })) as Doc<"skills"> | null;
+  if (existingSkill && !existingSkill.softDeletedAt) {
+    const existingVersion = (await ctx.runQuery(
+      internal.skills.getVersionBySkillAndVersionInternal,
+      {
+        skillId: existingSkill._id,
+        version,
+      },
+    )) as Doc<"skillVersions"> | null;
+    if (existingVersion) {
+      throw new ConvexError(
+        `Version ${version} already exists. Increment the version number and try again.`,
+      );
+    }
+  }
+  const existingAttempt = (await ctx.runQuery(
+    internal.publishAttempts.findExistingPublishAttemptForArtifactInternal,
+    {
+      kind: "skill",
+      slug: normalizedSlug,
+      version,
+      userId,
+      ownerPublisherId: options.ownerPublisherId,
+    },
+  )) as { attemptId: Id<"publishAttempts"> } | null;
+  if (existingAttempt) {
+    throw new ConvexError(
+      `Version ${version} already exists. Increment the version number and try again.`,
+    );
+  }
   const isNewSkill = !existingSkill;
 
   // For new skills, enforce the full write-path rules (length, pattern,
@@ -140,7 +234,7 @@ export async function publishVersionForUser(
   const sanitizedFiles = args.files.map((file) => ({
     ...file,
     path: sanitizePath(file.path),
-    contentType: normalizeTextContentType(file.path, file.contentType),
+    contentType: normalizeContentType(file.contentType),
   }));
   if (sanitizedFiles.some((file) => !file.path)) {
     throw new ConvexError("Invalid file paths");
@@ -149,24 +243,12 @@ export async function publishVersionForUser(
     ...file,
     path: file.path as string,
   }));
-  const sourceFiles = safeFiles.filter((file) => !isMacJunkPath(file.path));
-  if (sourceFiles.some((file) => !isTextFile(file.path, file.contentType ?? undefined))) {
-    throw new ConvexError("Only text-based files are allowed");
-  }
-  if (sourceFiles.some((file) => isSkillCardPath(file.path))) {
+  const publishFilesWithCallerMetadata = safeFiles.filter((file) => !isMacJunkPath(file.path));
+  if (publishFilesWithCallerMetadata.some((file) => isSkillCardPath(file.path))) {
     throw new ConvexError("skill-card.md is generated by ClawHub and cannot be published directly");
   }
 
-  const publishFiles = await verifyPublishFiles(ctx, sourceFiles);
-  const oversizedFile = findOversizedPublishFile(publishFiles);
-  if (oversizedFile) {
-    throw new ConvexError(getPublishFileSizeError(oversizedFile.path));
-  }
-
-  const totalBytes = publishFiles.reduce((sum, file) => sum + file.size, 0);
-  if (totalBytes > MAX_PUBLISH_TOTAL_BYTES) {
-    throw new ConvexError(getPublishTotalSizeError("skill bundle"));
-  }
+  const publishFiles = await derivePublishFilesFromStorage(ctx, publishFilesWithCallerMetadata);
 
   const readmeFile = publishFiles.find(
     (file) => file.path?.toLowerCase() === "skill.md" || file.path?.toLowerCase() === "skills.md",
@@ -175,6 +257,9 @@ export async function publishVersionForUser(
 
   const readmeText = await fetchText(ctx, readmeFile.storageId);
   const frontmatter = parseFrontmatter(readmeText);
+  // Only publication validates declared metadata with the schema library; loading it here
+  // keeps skill reads in modules that import this file from evaluating it.
+  const { parseClawdisMetadata } = await import("./skills");
   const clawdis = parseClawdisMetadata(frontmatter);
   const owner = (await ctx.runQuery(internal.users.getByIdInternal, {
     userId,
@@ -194,12 +279,60 @@ export async function publishVersionForUser(
   // Prioritize the new description from frontmatter over the existing skill summary
   // This ensures updates to the description are reflected on subsequent publishes (#301)
   const summaryFromFrontmatter = metadataDescription ?? directDescription;
-  const summary = await generateSkillSummary({
+  const explicitSummary = args.summary?.trim();
+  if (explicitSummary && explicitSummary.length > MAX_PUBLISH_SUMMARY_LENGTH) {
+    throw new ConvexError(`Summary must be ${MAX_PUBLISH_SUMMARY_LENGTH} characters or less`);
+  }
+  const openAiFile = publishFiles.find(
+    (file) => file.path.toLowerCase() === OPENAI_SKILL_PRESENTATION_PATH,
+  );
+  const openAiPresentation =
+    openAiFile && openAiFile.size <= MAX_SKILL_PRESENTATION_YAML_BYTES
+      ? await fetchText(ctx, openAiFile.storageId)
+          .then(parseOpenAiSkillPresentation)
+          .catch(() => null)
+      : null;
+  const existingLatestVersion = existingSkill?.latestVersionId
+    ? ((await ctx.runQuery(internal.skills.getVersionByIdInternal, {
+        versionId: existingSkill.latestVersionId,
+      })) as Doc<"skillVersions"> | null)
+    : null;
+  const existingPresentation = existingLatestVersion?.parsed.presentation;
+  const skillDisplayName = getFrontmatterValue(frontmatter, "name")?.trim();
+  const defaultDisplayName = resolveSkillPresentation({ slug }).displayName;
+  const reusesDerivedDisplayName =
+    existingPresentation?.displayNameSource !== undefined &&
+    existingPresentation.displayNameSource !== "publisher" &&
+    existingPresentation.displayName === displayName &&
+    existingSkill?.displayName === displayName;
+  const publisherDisplayName =
+    reusesDerivedDisplayName ||
+    [skillDisplayName, defaultDisplayName].some(
+      (candidate) => candidate && stripPresentationEmoji(candidate) === displayName,
+    )
+      ? undefined
+      : displayName;
+  const reusesDerivedSummary =
+    explicitSummary !== undefined &&
+    existingPresentation?.summarySource !== undefined &&
+    existingPresentation.summarySource !== "publisher" &&
+    existingPresentation.summary === explicitSummary &&
+    existingSkill?.summary === explicitSummary;
+  const publisherSummary =
+    explicitSummary && explicitSummary !== summaryFromFrontmatter && !reusesDerivedSummary
+      ? explicitSummary
+      : undefined;
+  const presentation = resolveSkillPresentation({
+    publisherDisplayName,
+    publisherSummary,
+    openAi: openAiPresentation,
+    skillDisplayName,
+    skillDescription: summaryFromFrontmatter,
     slug,
-    displayName,
-    readmeText,
-    currentSummary: summaryFromFrontmatter ?? existingSkill?.summary ?? undefined,
   });
+  displayName = presentation.displayName;
+  // AI summary, changelog, and embedding generation run at finalization, after the checks pass.
+  const summary = publisherSummary || (presentation.summary ?? existingSkill?.summary ?? "");
 
   let qualityAssessment: QualityAssessment | null = null;
   if (isNewSkill && !options.bypassQualityGate) {
@@ -251,83 +384,42 @@ export async function publishVersionForUser(
 
   const metadata = mergeSourceIntoMetadata(frontmatterMetadata, args.source, qualityAssessment);
 
-  const fileContents: Array<{ path: string; content: string }> = [
-    { path: readmeFile.path, content: readmeText },
-  ];
-  for (const file of publishFiles) {
-    if (!file.path || file.storageId === readmeFile.storageId) continue;
-    if (!isTextFile(file.path, file.contentType ?? undefined)) continue;
-    const content = await fetchText(ctx, file.storageId);
-    fileContents.push({ path: file.path, content });
+  let categories: string[];
+  let topics: string[];
+  try {
+    categories = resolveSkillCategories({
+      declared: args.categories ?? normalizeStoredSkillCategoryOverride(existingSkill?.categories),
+    });
+    topics = normalizeCatalogTopics(args.topics ?? existingSkill?.topics);
+  } catch (error) {
+    throw new ConvexError(error instanceof Error ? error.message : "Invalid catalog metadata");
   }
 
-  const otherFiles = fileContents
-    .filter((file) => !file.path.toLowerCase().endsWith(".md"))
-    .slice(0, MAX_FILES_FOR_EMBEDDING);
-
-  const staticScan = await runStaticPublishScan(ctx, {
-    slug,
-    displayName,
-    summary,
-    frontmatter,
-    metadata,
-    files: publishFiles,
-  });
-
-  const embeddingText = buildEmbeddingText({
-    frontmatter,
-    readme: readmeText,
-    otherFiles,
-  });
-  const capabilityTags = deriveSkillCapabilityTags({
-    slug,
-    displayName,
-    summary,
-    frontmatter,
-    readmeText,
-    fileContents,
-  });
-
-  const fingerprintPromise = buildPublishSourceFingerprint(
+  const fingerprint = await buildPublishSourceFingerprint(
     publishFiles.map((file) => ({ path: file.path, sha256: file.sha256 })),
   );
+  const icon = await hostDirectSkillPresentationIcon(ctx, publishFiles, presentation.iconPaths);
 
-  const changelogPromise =
-    changelogSource === "user"
-      ? Promise.resolve(suppliedChangelog)
-      : generateChangelogForPublish(ctx, {
-          slug,
-          version,
-          readmeText,
-          files: publishFiles.map((file) => ({ path: file.path, sha256: file.sha256 })),
-        });
-
-  const embeddingPromise = generateEmbedding(embeddingText);
-
-  const [fingerprint, changelogText, embedding] = await Promise.all([
-    fingerprintPromise,
-    changelogPromise,
-    embeddingPromise.catch((error) => {
-      throw new ConvexError(formatEmbeddingError(error));
-    }),
-  ]);
-
-  const publishResult = (await ctx.runMutation(internal.skills.insertVersion, {
+  const skillInsertArgs = {
     userId,
+    skillPublishUploadTickets: options.skillPublishUploadTickets,
     ownerPublisherId: options.ownerPublisherId,
+    sourceOwnerPublisherId: options.sourceOwnerPublisherId,
     migrateOwner: options.migrateOwner,
     slug,
     displayName,
-    icon: args.icon,
     version,
-    changelog: changelogText,
+    changelog: suppliedChangelog,
     changelogSource,
     sourceProvenance: options.sourceProvenance,
-    tags: args.tags?.map((tag) => tag.trim()).filter(Boolean),
+    tags: normalizeSkillTags(args.tags),
+    categories,
+    topics: topics.length ? topics : undefined,
     fingerprint,
     forkOf: args.forkOf
       ? {
           slug: args.forkOf.slug.trim().toLowerCase(),
+          ownerHandle: args.forkOf.ownerHandle?.trim().replace(/^@+/, "") || undefined,
           version: args.forkOf.version?.trim() || undefined,
         }
       : undefined,
@@ -341,11 +433,30 @@ export async function publishVersionForUser(
       metadata,
       clawdis,
       license: PLATFORM_SKILL_LICENSE,
+      presentation: {
+        displayName,
+        displayNameSource: presentation.displayNameSource,
+        ...(summary ? { summary } : {}),
+        ...(summary ? { summarySource: presentation.summarySource ?? ("generated" as const) } : {}),
+        ...(icon ? { icon } : {}),
+      },
     },
-    capabilityTags,
     summary,
-    staticScan,
-    embedding,
+    icon,
+    embedding: [] as number[],
+    deferredAiEnrichment: {
+      summary:
+        publisherSummary || presentation.summary
+          ? { mode: "literal", literal: publisherSummary ?? presentation.summary }
+          : {
+              mode: "generate",
+              currentSummary: existingSkill?.summary ?? undefined,
+            },
+      changelog: {
+        source: changelogSource,
+        supplied: suppliedChangelog,
+      },
+    } satisfies DeferredAiEnrichment,
     qualityAssessment: qualityAssessment
       ? {
           decision: qualityAssessment.decision,
@@ -356,67 +467,315 @@ export async function publishVersionForUser(
           signals: qualityAssessment.signals,
         }
       : undefined,
-  })) as PublishResult;
+  };
 
-  await ctx.scheduler.runAfter(0, internal.vt.scanWithVirusTotal, {
-    versionId: publishResult.versionId,
-  });
+  let ownerHandle = options.ownerHandle;
+  if (!ownerHandle && options.ownerPublisherId !== undefined) {
+    const targetPublisher = (await ctx.runQuery(internal.publishers.getByIdInternal, {
+      publisherId: options.ownerPublisherId,
+    })) as Doc<"publishers"> | null;
+    ownerHandle = targetPublisher?.handle;
+  }
+  ownerHandle ??= owner?.handle ?? owner?.displayName ?? owner?.name;
 
-  await ctx.runMutation(internal.securityScan.enqueueSkillVersionScanInternal, {
-    versionId: publishResult.versionId,
-    source: "publish",
-  });
+  const pendingInsertArgs = {
+    ...skillInsertArgs,
+    publicationStatus: "pending" as const,
+  };
+  const pendingResult = (await ctx.runMutation(
+    internal.skills.insertVersion,
+    pendingInsertArgs,
+  )) as PublishResult;
+  options.onFilesPersisted?.();
 
-  await ctx.scheduler.runAfter(0, internal.depRegistryScan.checkDependencyRegistries, {
-    versionId: publishResult.versionId,
-  });
-
-  // Schedule the async "API key required?" analyser; non-fatal on failure
-  // (UI treats `apiKeyRequired === undefined` as "no badge"). Mirrors the
-  // `backupSkillForPublishInternal` pattern below: `void runAfter(...).catch(...)`
-  // so that scheduler-table contention or transient Convex errors never break
-  // a user-visible publish for a best-effort badge job.
-  void ctx.scheduler
-    .runAfter(0, internal.llmEval.evaluateApiKeyRequirement, {
-      versionId: publishResult.versionId,
-    })
-    .catch((error) => {
-      console.error("evaluateApiKeyRequirement scheduling failed", error);
-    });
-
-  const targetPublisher =
-    options.ownerPublisherId !== undefined
-      ? ((await ctx.runQuery(internal.publishers.getByIdInternal, {
-          publisherId: options.ownerPublisherId,
-        })) as Doc<"publishers"> | null)
-      : null;
-  const ownerHandle =
-    targetPublisher?.handle ?? owner?.handle ?? owner?.displayName ?? owner?.name ?? "unknown";
-
-  if (!options.skipBackup) {
-    void ctx.scheduler
-      .runAfter(0, internal.githubBackupsNode.backupSkillForPublishInternal, {
+  const staged = (await ctx
+    .runMutation(internal.publishAttempts.createSkillPublishAttemptInternal, {
+      userId,
+      ownerPublisherId: options.ownerPublisherId,
+      sourceOwnerPublisherId: options.sourceOwnerPublisherId,
+      skillId: pendingResult.skillId,
+      skillVersionId: pendingResult.versionId,
+      createdNewParent: pendingResult.createdNewParent,
+      slug,
+      displayName,
+      version,
+      idempotencyKey: buildSkillPublishAttemptIdempotencyKey({
+        userId,
+        ownerPublisherId: options.ownerPublisherId,
         slug,
         version,
-        displayName,
+        fingerprint,
+      }),
+      artifactFingerprint: fingerprint,
+      files: publishFiles.map((file) => ({
+        ...file,
+        path: file.path,
+      })),
+      scanContext: buildSkillPublishAttemptScanContext(skillInsertArgs),
+      followup: {
+        skipWebhook: options.skipWebhook || undefined,
         ownerHandle,
-        files: publishFiles,
-        publishedAt: Date.now(),
-      })
-      .catch((error) => {
-        console.error("GitHub backup scheduling failed", error);
+      },
+    })
+    .catch(async (error) => {
+      await ctx.runMutation(internal.skills.discardPendingPublicationInternal, {
+        skillId: pendingResult.skillId,
+        versionId: pendingResult.versionId,
+        createdNewParent: pendingResult.createdNewParent,
       });
-  }
+      throw error;
+    })) as {
+    attemptId: Id<"publishAttempts">;
+    status: string;
+    result?: PublishResult;
+  };
 
-  if (!options.skipWebhook) {
-    void schedulePublishWebhook(ctx, {
+  if (staged.status === "finalized" && staged.result) {
+    return {
+      ...staged.result,
+      status: "published",
       slug,
       version,
-      displayName,
-    });
+      publicationStatus: "published",
+    };
   }
 
+  return {
+    skillId: pendingResult.skillId,
+    versionId: pendingResult.versionId,
+    status: "pending",
+    slug,
+    version,
+    publicationStatus: "pending",
+    attemptId: staged.attemptId,
+  };
+}
+
+export async function finalizeSkillPublishAttempt(
+  ctx: ActionCtx,
+  attemptId: Id<"publishAttempts">,
+): Promise<PublishResult> {
+  const claimId = buildFinalizationClaimId();
+  const claim = (await ctx.runMutation(
+    internal.publishAttempts.claimSkillPublishAttemptForFinalizationInternal,
+    { attemptId, claimId },
+  )) as
+    | {
+        status: "claimed";
+        attemptId: Id<"publishAttempts">;
+        createdAt: number;
+        skillId?: Id<"skills">;
+        versionId?: Id<"skillVersions">;
+        skillInsertArgs?: unknown;
+        followup: SkillPublishFollowup;
+      }
+    | {
+        status: "finalized";
+        attemptId: Id<"publishAttempts">;
+        result: PublishResult;
+        followup: SkillPublishFollowup;
+      };
+
+  if (claim.status === "finalized") {
+    return claim.result;
+  }
+
+  let publishResult: PublishResult;
+  try {
+    if (claim.versionId) {
+      const rawPublishArgs = await ctx.runQuery(
+        internal.skills.getPendingVersionPublishArgsInternal,
+        {
+          versionId: claim.versionId,
+        },
+      );
+      const skillInsertArgs = await prepareSkillInsertArgsForFinalization(ctx, rawPublishArgs);
+      publishResult = (await ctx.runMutation(internal.skills.publishPendingVersionInternal, {
+        versionId: claim.versionId,
+        publishArgs: skillInsertArgs,
+        publishAttemptId: claim.attemptId,
+        finalizationClaimId: claimId,
+      })) as PublishResult;
+    } else {
+      const skillInsertArgs = await prepareSkillInsertArgsForFinalization(
+        ctx,
+        claim.skillInsertArgs,
+      );
+      publishResult = (await ctx.runMutation(
+        internal.skills.insertVersion,
+        skillInsertArgs as never,
+      )) as PublishResult;
+    }
+  } catch (error) {
+    const existingResult = (await ctx.runQuery(
+      internal.publishAttempts.findSkillPublishAttemptPublicResultInternal,
+      { attemptId: claim.attemptId },
+    )) as PublishResult | null;
+    if (!existingResult) {
+      await releaseSkillPublishAttemptFinalizationClaim(ctx, claim.attemptId, claimId, error);
+      throw error;
+    }
+    publishResult = existingResult;
+  }
+
+  try {
+    await ctx.runMutation(internal.publishAttempts.recordSkillPublishAttemptFinalizedInternal, {
+      attemptId: claim.attemptId,
+      claimId,
+      result: publishResult,
+    });
+  } catch (error) {
+    await releaseSkillPublishAttemptFinalizationClaim(ctx, claim.attemptId, claimId, error);
+    throw error;
+  }
+
+  await scheduleSkillPublishWebhook(ctx, claim.followup);
   return publishResult;
+}
+
+async function prepareSkillInsertArgsForFinalization(
+  ctx: ActionCtx,
+  rawInsertArgs: unknown,
+): Promise<unknown> {
+  if (!rawInsertArgs || typeof rawInsertArgs !== "object" || Array.isArray(rawInsertArgs)) {
+    return rawInsertArgs;
+  }
+  const insertArgs = rawInsertArgs as Record<string, unknown>;
+  const tags = Array.isArray(insertArgs.tags)
+    ? normalizeSkillTags(insertArgs.tags.filter((tag): tag is string => typeof tag === "string"))
+    : undefined;
+  const deferred = insertArgs.deferredAiEnrichment as DeferredAiEnrichment | undefined;
+  if (!deferred) {
+    return {
+      ...insertArgs,
+      ...(insertArgs.tags !== undefined ? { tags } : {}),
+    };
+  }
+
+  const { deferredAiEnrichment: _deferredAiEnrichment, ...prepared } = insertArgs;
+  const files = Array.isArray(prepared.files)
+    ? (prepared.files as Array<{
+        path?: unknown;
+        storageId?: unknown;
+        contentType?: unknown;
+        sha256?: unknown;
+      }>)
+    : [];
+  const readmeFile = files.find((file) => {
+    const path = typeof file.path === "string" ? file.path.toLowerCase() : "";
+    return path === "skill.md" || path === "skills.md";
+  });
+  if (!readmeFile?.storageId || typeof readmeFile.storageId !== "string") {
+    throw new ConvexError("SKILL.md is required");
+  }
+
+  const readmeText = await fetchText(ctx, readmeFile.storageId as Id<"_storage">);
+  const frontmatter = parseFrontmatter(readmeText);
+  const otherFiles: Array<{ path: string; content: string }> = [];
+  for (const file of files) {
+    if (file === readmeFile || typeof file.path !== "string") continue;
+    if (!file.storageId || typeof file.storageId !== "string") continue;
+    const content = await fetchPreviewText(ctx, file.storageId as Id<"_storage">);
+    if (content === null) continue;
+    otherFiles.push({ path: file.path, content });
+    if (otherFiles.length >= MAX_FILES_FOR_EMBEDDING) break;
+  }
+
+  const summary =
+    deferred.summary.mode === "literal"
+      ? (deferred.summary.literal ?? "")
+      : await generateSkillSummary({
+          slug: stringField(prepared, "slug"),
+          displayName: stringField(prepared, "displayName"),
+          readmeText,
+          currentSummary: deferred.summary.currentSummary,
+        });
+  const changelog =
+    deferred.changelog.source === "user"
+      ? deferred.changelog.supplied
+      : await generateChangelogForPublish(ctx, {
+          slug: stringField(prepared, "slug"),
+          version: stringField(prepared, "version"),
+          readmeText,
+          files: files
+            .filter(
+              (file): file is { path: string; sha256: string } =>
+                typeof file.path === "string" && typeof file.sha256 === "string",
+            )
+            .map((file) => ({ path: file.path, sha256: file.sha256 })),
+        });
+  const embeddingText = buildEmbeddingText({
+    frontmatter,
+    readme: readmeText,
+    otherFiles,
+  });
+  const embedding = await generateEmbedding(embeddingText).catch((error) => {
+    throw new ConvexError(formatEmbeddingError(error));
+  });
+
+  return {
+    ...prepared,
+    ...(prepared.tags !== undefined ? { tags } : {}),
+    summary,
+    changelog,
+    embedding,
+  };
+}
+
+function stringField(record: Record<string, unknown>, field: string) {
+  const value = record[field];
+  return typeof value === "string" ? value : "";
+}
+
+function buildSkillPublishAttemptScanContext(insertArgs: unknown) {
+  const record =
+    insertArgs && typeof insertArgs === "object" ? (insertArgs as Record<string, unknown>) : {};
+  const parsed =
+    record.parsed && typeof record.parsed === "object"
+      ? (record.parsed as Record<string, unknown>)
+      : {};
+  return stripUndefinedForStoredPublish({
+    version: {
+      parsed: {
+        metadata: parsed.metadata,
+        clawdis: parsed.clawdis,
+        license: parsed.license,
+      },
+      qualityAssessment: record.qualityAssessment,
+      sourceProvenance: record.sourceProvenance,
+    },
+  });
+}
+
+async function releaseSkillPublishAttemptFinalizationClaim(
+  ctx: ActionCtx,
+  attemptId: Id<"publishAttempts">,
+  claimId: string,
+  error: unknown,
+) {
+  await ctx.runMutation(
+    internal.publishAttempts.releaseSkillPublishAttemptFinalizationClaimInternal,
+    {
+      attemptId,
+      claimId,
+      error: formatPublishAttemptFinalizationError(error),
+    },
+  );
+}
+
+async function scheduleSkillPublishWebhook(ctx: ActionCtx, followup: SkillPublishFollowup) {
+  if (!followup.skipWebhook && getWebhookConfig().url) {
+    try {
+      await schedulePublishWebhook(ctx, {
+        slug: followup.slug,
+        version: followup.version,
+        displayName: followup.displayName,
+        ownerHandle: followup.ownerHandle,
+      });
+    } catch {
+      // Publication has committed; the Discord notification is best-effort.
+    }
+  }
 }
 
 function mergeSourceIntoMetadata(
@@ -456,6 +815,12 @@ function mergeSourceIntoMetadata(
   return Object.keys(base).length ? base : undefined;
 }
 
+function buildFinalizationClaimId() {
+  return typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}:${Math.random().toString(16).slice(2)}`;
+}
+
 async function buildPublishSourceFingerprint(files: FingerprintFile[]) {
   return await hashSkillFiles(files.filter((file) => !isSkillCardPath(file.path)));
 }
@@ -466,38 +831,119 @@ export const __test = {
   computeQualitySignals,
   evaluateQuality,
   toStructuralFingerprint,
+  derivePublishFilesFromStorage,
+  buildSkillPublishAttemptIdempotencyKey,
+  hostDirectSkillPresentationIcon,
 };
 
-export async function queueHighlightedWebhook(ctx: MutationCtx, skillId: Id<"skills">) {
-  const skill = await ctx.db.get(skillId);
-  if (!skill) return;
-  const owner = await ctx.db.get(skill.ownerUserId);
-  const latestVersion = skill.latestVersionId ? await ctx.db.get(skill.latestVersionId) : null;
-
-  const badges = await getSkillBadgeMap(ctx, skillId);
-  const payload: WebhookSkillPayload = {
-    slug: skill.slug,
-    displayName: skill.displayName,
-    summary: skill.summary ?? undefined,
-    version: latestVersion?.version ?? undefined,
-    ownerHandle: owner?.handle ?? owner?.name ?? undefined,
-    highlighted: isSkillHighlighted({ badges }),
-    tags: Object.keys(skill.tags ?? {}),
-  };
-
-  await ctx.scheduler.runAfter(0, internal.webhooks.sendDiscordWebhook, {
-    event: "skill.highlighted",
-    skill: payload,
-  });
+async function hostDirectSkillPresentationIcon(
+  ctx: Pick<ActionCtx, "runAction" | "runMutation" | "runQuery" | "storage">,
+  files: SafePublishFile[],
+  iconPaths: string[] | undefined,
+) {
+  for (const iconPath of iconPaths ?? []) {
+    const file = files.find((candidate) => candidate.path === iconPath);
+    if (!file) continue;
+    const blob = await ctx.storage.get(file.storageId);
+    if (!blob) {
+      throw new ConvexError("Skill presentation icon could not be read. Please retry.");
+    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let validated: ReturnType<typeof validateSkillPresentationIcon>;
+    try {
+      validated = validateSkillPresentationIcon({
+        path: file.path,
+        bytes,
+        contentType: file.contentType ?? blob.type,
+      });
+    } catch {
+      continue;
+    }
+    if (
+      validated.contentType !== "image/svg+xml" &&
+      !(await isDecodableSkillPresentationRaster(ctx, {
+        bytes,
+        contentType: validated.contentType,
+      }))
+    ) {
+      continue;
+    }
+    const sha256 = await sha256Hex(bytes);
+    if (sha256 !== file.sha256.toLowerCase()) {
+      throw new ConvexError("Skill presentation icon changed during upload. Please retry.");
+    }
+    return await storeSkillPresentationAsset(ctx, {
+      bytes,
+      sha256,
+      contentType: validated.contentType,
+    });
+  }
+  return undefined;
 }
 
-export async function fetchText(
+async function fetchPreviewText(
   ctx: { storage: { get: (id: Id<"_storage">) => Promise<Blob | null> } },
   storageId: Id<"_storage">,
 ) {
   const blob = await ctx.storage.get(storageId);
-  if (!blob) throw new Error("File missing in storage");
-  return blob.text();
+  if (!blob) throw new ConvexError("File missing in storage");
+  if (blob.size > MAX_ANALYZED_FILE_BYTES) return null;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return decodeUtf8Text(bytes);
+}
+
+async function loadPublishFileBlobs(
+  ctx: Pick<ActionCtx, "storage">,
+  files: SafePublishFile[],
+): Promise<PublishFileBlob[]> {
+  const filesWithBlobs: PublishFileBlob[] = [];
+  for (const file of files) {
+    const blob = await ctx.storage.get(file.storageId);
+    if (!blob) throw new ConvexError("File missing in storage");
+    const storedContentType = blob.type || file.contentType || "application/octet-stream";
+    const contentType = normalizeContentType(storedContentType);
+    filesWithBlobs.push({
+      blob,
+      file: {
+        ...file,
+        size: blob.size,
+        contentType,
+      },
+    });
+  }
+  return filesWithBlobs;
+}
+
+async function derivePublishFilesFromStorage(
+  ctx: Pick<ActionCtx, "storage">,
+  files: SafePublishFile[],
+) {
+  const publishFileBlobs = await loadPublishFileBlobs(ctx, files);
+  const publishFilesWithStorageMetadata = publishFileBlobs.map(({ file }) => file);
+
+  const oversizedFile = findOversizedPublishFile(publishFilesWithStorageMetadata);
+  if (oversizedFile) {
+    throw new ConvexError(getPublishFileSizeError(oversizedFile.path));
+  }
+
+  const totalBytes = publishFilesWithStorageMetadata.reduce((sum, file) => sum + file.size, 0);
+  if (totalBytes > MAX_PUBLISH_TOTAL_BYTES) {
+    throw new ConvexError(getPublishTotalSizeError("skill bundle"));
+  }
+
+  return await hashStoredPublishFiles(publishFileBlobs);
+}
+
+async function hashStoredPublishFiles(filesWithBlobs: PublishFileBlob[]) {
+  const publishFiles: SafePublishFile[] = [];
+  for (const { file, blob } of filesWithBlobs) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    publishFiles.push({
+      ...file,
+      sha256: await sha256Hex(bytes),
+    });
+  }
+  return publishFiles;
 }
 
 function formatEmbeddingError(error: unknown) {
@@ -512,12 +958,18 @@ function formatEmbeddingError(error: unknown) {
   return "Embedding failed. Please try again.";
 }
 
+function formatPublishAttemptFinalizationError(error: unknown) {
+  if (error instanceof Error) return error.message.slice(0, 500);
+  return String(error).slice(0, 500);
+}
+
 async function schedulePublishWebhook(
   ctx: ActionCtx,
-  params: { slug: string; version: string; displayName: string },
+  params: { slug: string; version: string; displayName: string; ownerHandle?: string },
 ) {
   const result = (await ctx.runQuery(api.skills.getBySlug, {
     slug: params.slug,
+    ownerHandle: params.ownerHandle,
   })) as { skill: Doc<"skills">; owner: PublicUser | null } | null;
   if (!result?.skill) return;
 

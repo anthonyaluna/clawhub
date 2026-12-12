@@ -17,7 +17,46 @@ describe("PublisherListItem", () => {
 
     expect(screen.getByLabelText("Official")).toBeTruthy();
     expect(screen.queryByText("Official")).toBeNull();
+    expect(screen.queryByText("Org")).toBeNull();
     expect(container.querySelector(".official-badge")).toBeTruthy();
+  });
+
+  it("can hide the official mark when the surrounding page already communicates it", () => {
+    const { container } = render(
+      <PublisherListItem publisher={makePublisher()} showOfficialBadge={false} />,
+    );
+
+    expect(screen.queryByLabelText("Official")).toBeNull();
+    expect(container.querySelector(".official-badge")).toBeNull();
+  });
+
+  it("renders downloads as the adoption metric", () => {
+    render(<PublisherListItem publisher={makePublisher()} />);
+
+    expect(screen.getByText("12")).toBeTruthy();
+    expect(screen.getByText("downloads")).toBeTruthy();
+    expect(screen.queryByText("installs")).toBeNull();
+    expect(screen.queryByText("34")).toBeNull();
+  });
+
+  it("renders plain activity without grouped item icons", () => {
+    const publisher = makePublisher();
+    publisher.publishedItems = [
+      { kind: "skill", displayName: "Example Skill", slug: "example-skill" } as never,
+    ];
+
+    const { container } = render(
+      <PublisherListItem publisher={publisher} showPublishedRail={false} />,
+    );
+
+    expect(container.querySelector(".publisher-published-rail")).toBeNull();
+    expect(container.querySelector(".publisher-card-main > .marketplace-icon")).toBeTruthy();
+    expect(container.querySelector(".publisher-card-stat.is-primary svg")).toBeTruthy();
+    expect(screen.getByText("2")).toBeTruthy();
+    expect(screen.getByText("published")).toBeTruthy();
+    expect(screen.getByText("12")).toBeTruthy();
+    expect(screen.getByText("downloads")).toBeTruthy();
+    expect(container.querySelector(".publisher-card-stat-separator")?.textContent).toBe("·");
   });
 });
 
@@ -35,7 +74,7 @@ function makePublisher(): PublicPublisherListItem {
     stats: {
       skills: 1,
       packages: 1,
-      installs: 0,
+      installs: 34,
       downloads: 12,
       stars: 3,
     },

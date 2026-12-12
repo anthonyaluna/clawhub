@@ -1,177 +1,45 @@
-import { derivePluginCategoryTags } from "clawhub-schema";
-import type { Doc, Id } from "../_generated/dataModel";
+import { getCatalogTopicSlugs } from "clawhub-schema/catalogMetadata";
+import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { adjustGlobalPublicPluginsCount } from "./globalStats";
+import {
+  extractPackageFacetFields,
+  type PackageSearchDigestFields,
+} from "./packageSearchDigestProjection";
+import { getPublicPluginVisibilityDelta } from "./packageSecurity";
+import { hasDigestChanged, reconcileSearchDigestRows } from "./searchDigestRows";
 
-function pick<T extends Record<string, unknown>, K extends keyof T>(obj: T, keys: K[]): Pick<T, K> {
-  return Object.fromEntries(keys.map((key) => [key, obj[key]])) as Pick<T, K>;
-}
-
-type SharedPackageKey = Extract<keyof Doc<"packages">, keyof Doc<"packageSearchDigest">>;
-
-const SHARED_KEYS = [
-  "name",
-  "normalizedName",
-  "displayName",
-  "family",
-  "channel",
-  "isOfficial",
-  "ownerUserId",
-  "ownerPublisherId",
-  "summary",
-  "capabilityTags",
-  "executesCode",
-  "stats",
-  "runtimeId",
-  "scanStatus",
-  "softDeletedAt",
-  "createdAt",
-  "updatedAt",
-] as const satisfies readonly SharedPackageKey[];
-
-const CAPABILITY_SHARED_KEYS = [
-  "packageId",
-  "name",
-  "normalizedName",
-  "displayName",
-  "family",
-  "channel",
-  "isOfficial",
-  "ownerUserId",
-  "ownerPublisherId",
-  "ownerHandle",
-  "ownerKind",
-  "summary",
-  "latestVersion",
-  "runtimeId",
-  "capabilityTags",
-  "executesCode",
-  "verificationTier",
-  "stats",
-  "scanStatus",
-  "softDeletedAt",
-  "createdAt",
-  "updatedAt",
-] as const satisfies readonly (keyof Doc<"packageCapabilitySearchDigest">)[];
-
-const PLUGIN_CATEGORY_SHARED_KEYS = [
-  "packageId",
-  "name",
-  "normalizedName",
-  "displayName",
-  "family",
-  "channel",
-  "isOfficial",
-  "ownerUserId",
-  "ownerPublisherId",
-  "ownerHandle",
-  "ownerKind",
-  "summary",
-  "latestVersion",
-  "runtimeId",
-  "capabilityTags",
-  "pluginCategoryTags",
-  "executesCode",
-  "verificationTier",
-  "stats",
-  "scanStatus",
-  "softDeletedAt",
-  "createdAt",
-  "updatedAt",
-] as const satisfies readonly (keyof Doc<"packagePluginCategorySearchDigest">)[];
-
-export type PackageSearchDigestFields = Pick<Doc<"packages">, (typeof SHARED_KEYS)[number]> & {
-  packageId: Id<"packages">;
-  latestVersion?: string;
-  ownerHandle?: string;
-  ownerKind?: "user" | "org";
-  verificationTier?: Doc<"packageSearchDigest">["verificationTier"];
-  pluginCategoryTags?: string[];
-};
-
-type PackageCapabilitySearchDigestFields = Pick<
-  PackageSearchDigestFields,
-  (typeof CAPABILITY_SHARED_KEYS)[number]
-> & {
-  capabilityTag: string;
-};
-
-type PackagePluginCategorySearchDigestFields = Pick<
-  PackageSearchDigestFields,
-  (typeof PLUGIN_CATEGORY_SHARED_KEYS)[number]
-> & {
+type PackagePluginCategorySearchDigestFields = ReturnType<typeof extractPackageFacetFields> & {
   pluginCategory: string;
 };
 
-export function extractPackageDigestFields(pkg: Doc<"packages">): PackageSearchDigestFields {
-  return {
-    ...pick(pkg, [...SHARED_KEYS]),
-    packageId: pkg._id,
-    latestVersion: pkg.latestVersionSummary?.version,
-    verificationTier: pkg.verification?.tier,
-    pluginCategoryTags: derivePluginCategoryTags({
-      family: pkg.family,
-      name: pkg.name,
-      displayName: pkg.displayName,
-      runtimeId: pkg.runtimeId,
-      summary: pkg.summary,
-      capabilityTags: pkg.capabilityTags,
-    }),
-  };
-}
+type PackageTopicSearchDigestFields = ReturnType<typeof extractPackageFacetFields> & {
+  topic: string;
+};
 
 export async function upsertPackageSearchDigest(
   ctx: Pick<MutationCtx, "db">,
   fields: PackageSearchDigestFields,
 ) {
+  const nextFields = fields;
   const existing = await ctx.db
     .query("packageSearchDigest")
-    .withIndex("by_package", (q) => q.eq("packageId", fields.packageId))
+    .withIndex("by_package", (q) => q.eq("packageId", nextFields.packageId))
     .unique();
   if (existing) {
-    if (hasDigestChanged(existing, fields)) {
-      await ctx.db.patch(existing._id, fields);
+    const visibilityDelta = getPublicPluginVisibilityDelta(existing, nextFields);
+    if (hasDigestChanged(existing, nextFields)) {
+      await ctx.db.patch(existing._id, nextFields);
     }
-    await syncPackageCapabilitySearchDigests(ctx, fields);
-    await syncPackagePluginCategorySearchDigests(ctx, fields);
+    await syncPackagePluginCategorySearchDigests(ctx, nextFields);
+    await syncPackageTopicSearchDigests(ctx, nextFields);
+    await adjustGlobalPublicPluginsCount(ctx, visibilityDelta);
     return;
   }
-  await ctx.db.insert("packageSearchDigest", fields);
-  await syncPackageCapabilitySearchDigests(ctx, fields);
-  await syncPackagePluginCategorySearchDigests(ctx, fields);
-}
-
-async function syncPackageCapabilitySearchDigests(
-  ctx: Pick<MutationCtx, "db">,
-  fields: PackageSearchDigestFields,
-) {
-  const existing = await ctx.db
-    .query("packageCapabilitySearchDigest")
-    .withIndex("by_package", (q) => q.eq("packageId", fields.packageId))
-    .collect();
-  const tags = [...new Set((fields.capabilityTags ?? []).filter(Boolean))];
-  const nextByTag = new Map<string, PackageCapabilitySearchDigestFields>();
-  for (const capabilityTag of tags) {
-    nextByTag.set(capabilityTag, {
-      ...pick(fields, [...CAPABILITY_SHARED_KEYS]),
-      capabilityTag,
-    });
-  }
-  for (const row of existing) {
-    const next = nextByTag.get(row.capabilityTag);
-    if (!next) {
-      await ctx.db.delete(row._id);
-      continue;
-    }
-    if (!hasDigestChanged(row, next)) {
-      nextByTag.delete(row.capabilityTag);
-      continue;
-    }
-    await ctx.db.patch(row._id, next);
-    nextByTag.delete(row.capabilityTag);
-  }
-  for (const next of nextByTag.values()) {
-    await ctx.db.insert("packageCapabilitySearchDigest", next);
-  }
+  await ctx.db.insert("packageSearchDigest", nextFields);
+  await syncPackagePluginCategorySearchDigests(ctx, nextFields);
+  await syncPackageTopicSearchDigests(ctx, nextFields);
+  await adjustGlobalPublicPluginsCount(ctx, getPublicPluginVisibilityDelta(null, nextFields));
 }
 
 async function syncPackagePluginCategorySearchDigests(
@@ -186,26 +54,42 @@ async function syncPackagePluginCategorySearchDigests(
   const nextByCategory = new Map<string, PackagePluginCategorySearchDigestFields>();
   for (const pluginCategory of categories) {
     nextByCategory.set(pluginCategory, {
-      ...pick(fields, [...PLUGIN_CATEGORY_SHARED_KEYS]),
+      ...extractPackageFacetFields(fields),
       pluginCategory,
     });
   }
-  for (const row of existing) {
-    const next = nextByCategory.get(row.pluginCategory);
-    if (!next) {
-      await ctx.db.delete(row._id);
-      continue;
-    }
-    if (!hasDigestChanged(row, next)) {
-      nextByCategory.delete(row.pluginCategory);
-      continue;
-    }
-    await ctx.db.patch(row._id, next);
-    nextByCategory.delete(row.pluginCategory);
+  await reconcileSearchDigestRows(
+    ctx.db,
+    "packagePluginCategorySearchDigest",
+    existing,
+    nextByCategory,
+    (row) => row.pluginCategory,
+  );
+}
+
+async function syncPackageTopicSearchDigests(
+  ctx: Pick<MutationCtx, "db">,
+  fields: PackageSearchDigestFields,
+) {
+  const existing = await ctx.db
+    .query("packageTopicSearchDigest")
+    .withIndex("by_package", (q) => q.eq("packageId", fields.packageId))
+    .collect();
+  const topics = getCatalogTopicSlugs(fields.topics);
+  const nextByTopic = new Map<string, PackageTopicSearchDigestFields>();
+  for (const topic of topics) {
+    nextByTopic.set(topic, {
+      ...extractPackageFacetFields(fields),
+      topic,
+    });
   }
-  for (const next of nextByCategory.values()) {
-    await ctx.db.insert("packagePluginCategorySearchDigest", next);
-  }
+  await reconcileSearchDigestRows(
+    ctx.db,
+    "packageTopicSearchDigest",
+    existing,
+    nextByTopic,
+    (row) => row.topic,
+  );
 }
 
 export async function deletePackageSearchDigests(
@@ -216,12 +100,9 @@ export async function deletePackageSearchDigests(
     .query("packageSearchDigest")
     .withIndex("by_package", (q) => q.eq("packageId", packageId))
     .unique();
-  if (existing) await ctx.db.delete(existing._id);
-  for (const row of await ctx.db
-    .query("packageCapabilitySearchDigest")
-    .withIndex("by_package", (q) => q.eq("packageId", packageId))
-    .collect()) {
-    await ctx.db.delete(row._id);
+  if (existing) {
+    await adjustGlobalPublicPluginsCount(ctx, getPublicPluginVisibilityDelta(existing, null));
+    await ctx.db.delete(existing._id);
   }
   for (const row of await ctx.db
     .query("packagePluginCategorySearchDigest")
@@ -229,17 +110,10 @@ export async function deletePackageSearchDigests(
     .collect()) {
     await ctx.db.delete(row._id);
   }
-}
-
-function hasDigestChanged(
-  existing: Record<string, unknown>,
-  fields: Record<string, unknown>,
-): boolean {
-  for (const key of Object.keys(fields)) {
-    const oldValue = existing[key];
-    const newValue = fields[key];
-    if (oldValue === newValue) continue;
-    if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) return true;
+  for (const row of await ctx.db
+    .query("packageTopicSearchDigest")
+    .withIndex("by_package", (q) => q.eq("packageId", packageId))
+    .collect()) {
+    await ctx.db.delete(row._id);
   }
-  return false;
 }

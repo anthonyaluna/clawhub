@@ -12,6 +12,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./arkConfig": {
+      "types": "./dist/arkConfig.d.ts",
+      "default": "./dist/arkConfig.js"
+    },
     "./licenseConstants": {
       "types": "./dist/licenseConstants.d.ts",
       "default": "./dist/licenseConstants.js"
@@ -23,6 +27,66 @@
     "./textFiles": {
       "types": "./dist/textFiles.d.ts",
       "default": "./dist/textFiles.js"
+    },
+    "./catalogMetadata": {
+      "types": "./dist/catalogMetadata.d.ts",
+      "default": "./dist/catalogMetadata.js"
+    },
+    "./pluginCategories": {
+      "types": "./dist/pluginCategories.d.ts",
+      "default": "./dist/pluginCategories.js"
+    },
+    "./openClawExtensionSlugs": {
+      "types": "./dist/openClawExtensionSlugs.d.ts",
+      "default": "./dist/openClawExtensionSlugs.js"
+    },
+    "./rolloutCapabilities": {
+      "types": "./dist/rolloutCapabilities.d.ts",
+      "default": "./dist/rolloutCapabilities.js"
+    },
+    "./securityAudit": {
+      "types": "./dist/securityAudit.d.ts",
+      "default": "./dist/securityAudit.js"
+    },
+    "./openclawContract": {
+      "types": "./dist/openclawContract.d.ts",
+      "default": "./dist/openclawContract.js"
+    },
+    "./docsLinks": {
+      "types": "./dist/docsLinks.d.ts",
+      "default": "./dist/docsLinks.js"
+    },
+    "./packageNames": {
+      "types": "./dist/packageNames.d.ts",
+      "default": "./dist/packageNames.js"
+    },
+    "./packageUploadLimits": {
+      "types": "./dist/packageUploadLimits.d.ts",
+      "default": "./dist/packageUploadLimits.js"
+    },
+    "./managedMcpUrls": {
+      "types": "./dist/managedMcpUrls.d.ts",
+      "default": "./dist/managedMcpUrls.js"
+    },
+    "./packageLimits": {
+      "types": "./dist/packageLimits.d.ts",
+      "default": "./dist/packageLimits.js"
+    },
+    "./pluginInput": {
+      "types": "./dist/pluginInput.d.ts",
+      "default": "./dist/pluginInput.js"
+    },
+    "./templateManifestSummary": {
+      "types": "./dist/templateManifestSummary.d.ts",
+      "default": "./dist/templateManifestSummary.js"
+    },
+    "./templatePackage": {
+      "types": "./dist/templatePackage.d.ts",
+      "default": "./dist/templatePackage.js"
+    },
+    "./templatePaths": {
+      "types": "./dist/templatePaths.d.ts",
+      "default": "./dist/templatePaths.js"
     }
   },
   "scripts": {
@@ -30,9 +94,14 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "arktype": "2.2.0"
+    "arktype": "3.0.6",
+    "croner": "11.1.0",
+    "json5": "2.2.3",
+    "unicode-case-folding": "2.1.0",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
+    "@typescript/native": "npm:typescript@7.0.2",
     "typescript": "6.0.3"
   }
 }

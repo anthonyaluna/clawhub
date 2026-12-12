@@ -61,9 +61,151 @@ Additional product decision:
 
 ## Constraints
 
+### Documentation for prerelease-only plugins
+
+Plugin detail pages prefer the latest release. Without one, load the newest
+published release from the public version history, following filtered pages.
+Fetch its README by exact version. This display fallback does not promote a
+prerelease or change install defaults, package tags, or publication visibility.
+
+### Late pending-release finalization
+
+Finalizing a pending release only replaces the package display name and source
+repository when that release is promoted to `latest`, just like the summary and
+other release-derived catalog metadata. An older release that finishes scanning
+after a newer latest must become published without rolling back those fields or
+clearing the current repository when its own source is absent. The release keeps
+its own source repository; the owner dashboard uses the package repository to
+prefill the next publication. A first publication requesting `latest`, and later
+latest promotions, still apply their staged metadata. This does not change channel
+or official-publisher classification, or the direct (non-pending) publication path.
+
+### Publication archive ownership
+
+Package publication allocates a generated legacy ZIP only when it reaches release
+insertion. The action deletes that ZIP if insertion rejects or an idempotent
+trusted retry reuses an existing release without adopting it. Cleanup never
+includes caller-uploaded artifacts, original file blobs, or an archive already
+attached to a successful release; a later scan/follow-up failure does not undo
+that ownership. Staged retries resolve existing attempts before insertion. A
+concurrent pending insertion that finds an existing version rejects instead of
+creating an attempt that points at a discarded candidate ZIP.
+
+Multipart package requests track only blobs created by that request. Parsing
+waits for all in-flight stores before cleaning a failure. Staged upload-ticket
+artifacts are reusable and never enter request-local cleanup. When HTTP dispatches
+publication, it hands these IDs to the internal action; an ambiguous RPC failure
+is not permission for HTTP to delete them. The action reclaims unadopted files on
+failure or successful reuse, and relinquishes cleanup immediately after a new
+published or pending release commits, before later fallible work. Pending-release
+compensation remains responsible for its own adopted artifacts.
+
+### Portable plugin icons
+
+Plugin publication resolves only the fixed `assets/icon.png` path used by OpenClaw.
+Manifest `icon` URLs and paths are ignored. Validate the PNG bytes,
+upload hash, size, and raster decoding; archive entries may be labeled
+`application/octet-stream`. Reuse the content-addressed presentation asset store
+and `/api/v1/skill-icons/<sha256>` endpoint for these catalog images. Persist the
+same URL on the release, manifest summary, current package, and catalog digests.
+
+Some official OpenClaw npm archives omit the icon even though it exists at their
+recorded source commit. Only packages owned by the active `openclaw` publisher in
+the `@openclaw/` scope may recover it from `openclaw/openclaw`, using a full commit
+SHA and an `extensions/<plugin>` path. Never fetch a moving branch, arbitrary
+manifest URL, or caller-selected host for this recovery. Transient fetch failures
+remain retryable. Plugin UI accepts only hosted presentation assets as bundled
+icons, including when old records contain manifest URLs. Missing, invalid, or
+unloadable artwork uses the standard plugin glyph, not the publisher avatar. See
+[plugin icon presentation](../plugin-icon-presentation.md).
+
+`maintenance:repairPluginIconsInternal` repairs existing latest releases in
+bounded pages (default 10, maximum 25). It defaults to `dryRun: true`; repeat with
+the returned `cursor` until `isDone` for each of `code-plugin` and `bundle-plugin`.
+Apply with `dryRun: false` from the initial cursor, then rerun the dry run to
+verify no remaining matches. A dry run validates images without storing assets
+or patching records. The repair uses an action because storage reads, source
+fetches, and raster decoding cannot run inside a migration mutation. Replays are
+idempotent; failed pages can be retried from their input cursor. Concurrent
+publishes, ownership changes, hosted icons, and deleted releases are preserved.
+Legacy URL metadata is replaced when a bundled asset is available; a concurrent
+icon change invalidates the prepared repair.
+It changes presentation metadata only, without changing release artifacts,
+versions, moderation, or download statistics. Keep it as maintenance tooling for
+imports created before portable icon support.
+
+### Recommended prompts
+
+Publication copies a manifest's `recommendedPrompts` into the release's
+`pluginManifestSummary` with OpenClaw's rules (max 3, 128 code points each); an
+invalid list is dropped whole and never blocks publication. OpenClaw's Gateway
+already reads this summary field for catalog plugins, so keep it the only copy.
+Existing releases gain prompts through the plugin manifest summary backfill.
+ClawHub example rows default to linking to the exact example. For older macOS
+desktop or Gateway versions, builds can opt out with
+`VITE_ENABLE_PLUGIN_PROMPT_DEEP_LINKS=0` and retain package-only links. Only the example rows change. The new
+link identifies the example by lowercase SHA-256 of the UTF-8 bytes of the
+normalized published prompt, never a row index or the prompt text. OpenClaw
+resolves the example and owns installation consent and the unsent draft.
+
+### Theme previews
+
+Publication reads each `themes[].source` JSON file declared in `openclaw.plugin.json`
+and stores a compact preview in `pluginManifestSummary.themes`: id, name, and per
+shipped mode only the palette keys ClawHub's chip and compact preview read (plus
+`font-sans`/`font-mono` when declared), stored in camelCase because Convex object
+validators reject hyphenated field names. The modes are the palettes present. Validation
+mirrors OpenClaw's portable theme rules (`convex/lib/pluginThemes.ts`): safe local id
+and `.json` source path, matching name and description, complete light and/or dark
+palettes with safe color and font values. It does not re-check OpenClaw's branding
+fields (mascot, brand icon, critters, hats, artwork), which the preview never reads, so a
+theme OpenClaw rejects for those can still be previewed here. Invalid themes are dropped
+one by one and never block publication. Values reach the page only as inline `--cu-*` and `--theme-chip-*` custom
+properties on the preview, so they must stay limited to those validated colors and fonts.
+
+A plugin is theme-only when it has themes and no contracts, providers, channels, MCP
+servers, or bundled skills. Every plugin whose release summary has themes shows the theme
+section on its detail page: a mini Control UI preview (ThemePreviewWindow) with a
+Light/Dark switch, then the pack's themes as Control UI Settings > Appearance cards
+(background, two foreground lines, accent pill, primary dot; openclaw/openclaw#197388).
+The preview follows the Control UI color rules: neutral selected rows and user bubble,
+accent links, primary buttons and send button, theme fonts, and the mode's background.
+Theme-only packs render as grid cards in plugin search and browse instead of list rows:
+the first theme's preview, the pack name and publisher, and one small chip per theme
+(background, accent dot, primary dot). Catalog cards never read release summaries, so
+the package's `latestVersionSummary` carries `themePreview` (the first theme, with
+backgrounds) and `themeChips` (per theme and mode: background, foreground, accent,
+primary). The plugin's list icon is unchanged.
+Declared theme `backgrounds` are hosted through the plugin icon path (content-addressed
+`skillPresentationAssets` store and `/api/v1/skill-icons/<sha256>`): 512 KiB cap like
+OpenClaw, sha256 match, PNG/JPEG/WebP structure from the extension, and a raster decode
+(at most 2048×2048 px). Only the hosted URL per mode is stored on the theme. An invalid
+image is dropped on its own; the theme stays (OpenClaw drops the whole theme instead).
+All new fields are optional, so rows written before this
+change stay valid. The plugin manifest summary backfill reads theme
+files like `SKILL.md` and refreshes both copies for existing releases.
+
+Themes is a canonical plugin category (slug `themes`, paintbrush icon), listed by
+`GET /api/v1/plugins/categories` and usable as `category=themes` on public plugin
+list/search routes. A non-empty manifest theme declaration with no other capabilities
+establishes the Themes purpose without a model, including old Other/Media declarations.
+This depends on declared themes, not successful palette extraction: an invalid preview
+must not turn a theme package into a different category. Mixed-capability plugins keep
+explicit single-category declarations or the normal main-purpose classifier. The shared
+classifier checks both the root and companion bundle manifest before calling a pack
+theme-only. No new table or endpoint is needed.
+
+Existing category state changes only via the existing reviewed plugin category refresh
+(`pluginCategoryRefresh.preview`, review/accept, apply/rollback in
+`docs/plugin-category-refresh.md`); a fresh run using classifier v9 updates the latest
+release summary, package category and trigger-maintained search/filter digests. Retained
+staff-reviewed assignments remain authoritative. The summary backfill intentionally
+preserves category ownership and does not perform this category refresh. Neither a
+production refresh nor a deployment is part of this PR.
+
 ### ClawHub today
 
-ClawHub is currently a text-bundle registry for skills and souls.
+ClawHub is currently a text-bundle registry for skills.
 
 Implications:
 
@@ -105,8 +247,6 @@ Top-level families:
 - `skills`
 - `code plugins`
 - `bundle plugins`
-- `souls` may remain as a legacy/internal family if still needed, but they
-  should not drive the long-term package model
 
 This lets ClawHub support:
 
@@ -135,7 +275,7 @@ Package rules:
 
 - one package belongs to exactly one family
 - one code-plugin package maps to exactly one plugin id
-- one plugin id maps to exactly one live code-plugin package identity
+- within one publisher namespace, one plugin id maps to exactly one live code-plugin package identity; different publishers may distribute distinct packages with the same manifest id
 - if a publisher wants multiple code plugins, they publish multiple packages
 - package display casing can be preserved for UI, but uniqueness and routing
   must use the canonical normalized package key
@@ -143,6 +283,35 @@ Package rules:
   the oldest publish wins unless a moderator explicitly intervenes
 - plugin id transfer or replacement must be an explicit moderated workflow, not
   an accidental publish collision
+
+Runtime identity belongs to the artifact and is not a global package-name claim.
+Scoped package names and canonical official aliases select the distribution;
+the manifest id remains unchanged and still identifies the plugin in one
+OpenClaw installation. This does not permit installing two packages with the
+same runtime id into the same installation. Personal publisher records and
+their linked legacy user records share a namespace; organization namespaces
+remain distinct even when one user uploads for both. Publication, pending
+publication finalization, owner transfer, undelete, and administrative runtime
+repair validate this owner-scoped claim transactionally. Existing package
+ownership checks and per-package runtime-id immutability still apply.
+
+Runtime claim lookups use exact owner/runtime/active indexes, including a
+separate legacy user-owner lookup for personal publishers. They must not scan
+other publishers' claims for the same runtime id. These indexes use existing
+ownership fields; no denormalized owner key or data backfill is needed.
+
+Personal-principal recovery validates the destination legacy namespace before
+relinking the publisher, including during dry runs. It must reject conflicting
+live runtime claims atomically without changing owners or historical releases.
+
+Administrative runtime repair does not rewrite historical release manifests.
+If a parent is repaired from `voice` to `voice-next` and another package claims
+`voice`, malicious-latest quarantine must preserve the repaired parent id.
+Only historical code-plugin releases matching that canonical id may regain
+distribution tags or latest promotion. If none match, the package has no
+latest release and remains malicious. Never throw a collision error that
+rolls back the malicious release's quarantine. Historical artifacts remain
+unchanged; bundle-plugin fallback retains its release-derived identity.
 
 Current OpenClaw evidence supports this:
 
@@ -153,8 +322,8 @@ Current OpenClaw evidence supports this:
 Current ClawHub gap:
 
 - current skill flows already normalize many slugs to lowercase
-- current uniqueness is still family-specific rather than global because skills
-  and souls live in separate tables and routes
+- current uniqueness is still family-specific rather than global because each
+  content family lives in separate tables and routes
 - moving to one case-insensitive global namespace will require a schema and
   data migration, not just UI changes
 - current version handling in some skill flows still assumes semver, so
@@ -188,6 +357,59 @@ Suggested storage model:
   package/discovery layer
 
 ## Publishing Model
+
+### Family-aware plugin input contract
+
+New publication admission discriminates the existing `code-plugin` and
+`bundle-plugin` families before interpreting identity. Native manifests retain
+their required `id`, install-path grammar, config schema, entrypoint and source
+gates. Supported bundles select the first present host manifest in OpenClaw order:
+`.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json`, `.claude-plugin/plugin.json`. Identity comes
+only from canonical name slugging. No missing-name directory fallback or
+upload-provided identity is permitted. Portable root Agent manifests are not
+part of this declared bundle support. Do not silently accept unknown formats.
+
+Family and optional format/id claims must agree with artifact metadata. Native
+entrypoints belong to the native family. Explicit family selection can choose
+native versus bundle manifests in a mixed artifact. Native selection may retain
+multiple companion host manifests without interpreting their names as native
+identity. A bundle needs at least one supported marker; companion markers remain in the artifact. The worker passes the exact
+selected manifest to ClawScan, which resolves it back to the full artifact root.
+Legacy extracted artifacts are never relocated by a nested `package.json`.
+Bounded UTF-8 metadata reads must not escape the artifact. Never generate an id,
+inject a plugin manifest, rewrite archive bytes, or discard companion files to
+achieve admission. All scanner, judge, moderation and pending-publication gates
+remain mandatory. Historical release bytes and stored identities are unchanged.
+New pending attempts carry the admitted package family into worker metadata.
+Claims for older attempts recover that metadata from their existing registry
+record, never by guessing from filenames; contradictory stored claims fail.
+
+Plugin releases persist an optional admitted `pluginFamily` snapshot. A legacy
+release without one retains its parent-family fallback. Version-specific public,
+security, detail and scanner metadata use the snapshot for plugin parents;
+package-wide listing and admission keep the current registry family. Plugin
+snapshots cannot change Template or skill projection boundaries. A future guarded
+parent-family repair must snapshot historical releases before changing the
+parent, preserving genuine bundle history and all original artifacts.
+
+Already-admitted scan jobs are distinct from new publication admission. Retained
+legacy bundles may contain several supported harness manifests or only a native
+envelope. New bundle releases record the admitted host format; workers verify it
+against the artifact. Jobs predating this field keep their original Codex/Claude/Cursor
+precedence and native-envelope fallback.
+Native-family scans continue selecting the native envelope. ClawScan validates
+the selected manifest's identity and inspects every file in the original root;
+the worker never synthesizes an identity or edits the artifact to fit new rules.
+Directory ambiguity remains an error unless an exact manifest is selected.
+
+For new admission, this is the discriminated-family parsing pattern:
+select one known parser by deterministic precedence, validate its identity, and reject
+contradictory claims before staging. OpenClaw source revision
+`36bd762422b348173b951819eef29e7fb2d307c3`, `src/plugins/bundle-manifest.ts`
+(`slugifyPluginId`, `loadBundleManifest`, `detectBundleManifestFormat`) and
+`src/plugins/manifest.ts` (`loadPluginManifest`) anchor the separate contracts.
+ClawHub requires a named bundle rather than relying on a machine-dependent
+directory name. Companion manifests alone do not make the inventory ambiguous.
 
 ClawHub should stay open to community publishing.
 
@@ -441,6 +663,12 @@ A publishable native plugin package must pass OpenClaw-specific validation.
   - declared host targets
   - source repository URL when available
   - artifact/content integrity hash
+
+Native code-plugin IDs must match the scan worker's install-path grammar before
+staging a release: a bare name or `@scope/name`, without backslashes, empty or
+reserved path segments, or control characters. Preserve trimming and reject an
+invalid ID before creating a pending release or publication attempt. This
+validation does not reinterpret bundle identities or change their fallback rules.
 
 ### Recommended package policy
 
@@ -743,6 +971,24 @@ code-plugin packages only.
 API shape rule:
 
 - shared `/packages` endpoints are for discovery and shared metadata
+- Normal plugin/package search and browse return only public, non-deleted,
+  non-blocked packages with a published latest version. The package's
+  `latestVersionSummary.version` and its search digest's `latestVersion` are
+  the publication markers used on these read paths; reservations and pending
+  first publications have neither. These filters apply before result limits
+  and pagination, including featured, category, topic, and sorted discovery.
+- Authentication, package ownership, and publisher membership must not widen
+  normal catalog visibility. A private reservation such as `whatsapp` must
+  never accompany the published `@openclaw/whatsapp` in normal discovery.
+  Owner management/detail access and explicitly staff-only moderation APIs
+  retain their separate authorization rules and may inspect withheld records.
+- Explicit `channel=private` list/search requests may return published private
+  packages the authenticated caller is authorized to read; reservations,
+  unpublished, deleted, and blocked packages remain excluded.
+- Public plugin counts and topic suggestions use the same public publication
+  criteria. After deploying this eligibility change, the existing
+  `statsMaintenance:updateGlobalStatsAction` recount repairs historical totals;
+  the daily global-stats cron also performs this reconciliation.
 - family-specific endpoints are allowed for install and publish semantics
 - code-plugin download/install endpoints must not be overloaded for bundle
   plugins
@@ -779,6 +1025,13 @@ Practical design:
 
 - canonical API remains ClawHub-native
 - npm facade is an adapter, not the source of truth
+- npm metadata and tarballs must use bounded release-query pages: full stored
+  plugin releases include files, manifests, and scanner reports, so row count
+  alone does not bound query CPU or bytes. Follow short-page cursors without
+  reducing the supported history to an arbitrary number of small pages.
+- npm delivery serves the exact uploaded tarball and preserves native package
+  visibility, private-owner access, release-publication, and download-moderation
+  checks; scanner verdicts are not changed to repair a delivery failure.
 - official-only npm views or endpoints can exist later if OpenClaw needs a
   trusted-only install surface
 - remote/virtual-repository-style composition is a good mental model for
@@ -800,6 +1053,18 @@ or:
 ```bash
 openclaw plugins install clawhub:@scope/pkg
 ```
+
+The plugin detail Install card uses the same shared install card as skills: an
+`Install` heading, `CLI` and `Prompt` tabs, and one copyable block. The CLI tab
+shows `openclaw plugins install clawhub:<package-name>` so the displayed and
+copied command selects ClawHub on released clients as well as main/dev builds.
+OpenClaw 2026.11.2 still routes unprefixed package specs to npm; the default-source
+change on main is not a released-client compatibility guarantee (see #4491).
+Unscoped names retain `@latest` (`clawhub:discord@latest`) to distinguish registry
+packages from bundled plugin IDs; scoped names stay as-is after the prefix.
+The Prompt tab shows only `Install the <package-name> package from ClawHub`. Do not add
+version labels or explanatory subtext to this card. Skill commands and prompts
+remain unchanged. Keep additional CLI compatibility guidance in the public docs.
 
 Skills should also install directly from ClawHub:
 
@@ -848,7 +1113,7 @@ Policy integration:
 - decide shared package identity model across skills/code plugins/bundle plugins
 - decide canonical internal package key vs public route/CLI locator rules
 - decide canonical package-name normalization rules and reserved-name policy
-- add global code-plugin `pluginId` uniqueness rules and transfer policy
+- add publisher-scoped code-plugin `pluginId` uniqueness rules and transfer policy
 - separate `pluginApiVersion` semver validation from publisher-defined package
   version validation
 - require semver package versions for code-plugin publishing
@@ -923,3 +1188,11 @@ product UX without forcing full npm-general behavior into the first iteration.
   approval temporarily override missing provenance?
 - For npm compatibility, how far do we want to mimic npm metadata and dist-tag
   behavior for code plugins in v1?
+
+Latest-release replacement after deletion, quarantine, or restore must select only
+releases belonging to the package that are published (or legacy rows without a
+publication status), neither soft-deleted nor owner-withdrawn. Rebuilt tags follow
+the same eligibility rule. Catalog projection independently checks this invariant
+before publishing a new feed snapshot; existing stored feed snapshots are not
+rewritten by changing the projection code. Release ordering and separate malware
+checks remain specific to each lifecycle operation.

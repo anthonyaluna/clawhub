@@ -36,9 +36,10 @@ vi.mock("../lib/slugRoute", () => ({
 }));
 
 async function loadRoute() {
-  return (await import("../routes/$owner/$slug")).Route as unknown as {
+  return (await import("../routes/$owner/skills/$slug")).Route as unknown as {
     __config: {
-      beforeLoad?: (args: { params: { owner: string; slug: string } }) => unknown;
+      beforeLoad: (args: { params: { owner: string; slug: string } }) => unknown;
+      validateSearch: (search: Record<string, unknown>) => { published?: true };
       loader?: (args: { params: { owner: string; slug: string } }) => Promise<unknown>;
       head?: (args: {
         params: { owner: string; slug: string };
@@ -53,16 +54,36 @@ async function loadRoute() {
   };
 }
 
+async function loadLegacyRoute() {
+  return (await import("../routes/$owner/$slug")).Route as unknown as {
+    __config: {
+      beforeLoad?: (args: { params: { owner: string; slug: string } }) => unknown;
+      validateSearch: (search: Record<string, unknown>) => { published?: true };
+      loader?: (args: { params: { owner: string; slug: string } }) => Promise<unknown>;
+    };
+  };
+}
+
 async function runBeforeLoad(params: { owner: string; slug: string }) {
   const route = await loadRoute();
-  const beforeLoad = route.__config.beforeLoad as
-    | ((args: { params: { owner: string; slug: string } }) => unknown)
-    | undefined;
-  return beforeLoad?.({ params });
+  return route.__config.beforeLoad({ params });
 }
 
 async function runLoader(params: { owner: string; slug: string }) {
   const route = await loadRoute();
+  const loader = route.__config.loader as (args: {
+    params: { owner: string; slug: string };
+  }) => Promise<unknown>;
+
+  try {
+    return await loader({ params });
+  } catch (error) {
+    return error;
+  }
+}
+
+async function runLegacyLoader(params: { owner: string; slug: string }) {
+  const route = await loadLegacyRoute();
   const loader = route.__config.loader as (args: {
     params: { owner: string; slug: string };
   }) => Promise<unknown>;
@@ -87,20 +108,32 @@ function runHead(
 }
 
 describe("skill route loader", () => {
-  it("allows numeric owner handles in beforeLoad", () => {
-    expect(() => runBeforeLoad({ owner: "123abc", slug: "weather" })).not.toThrow();
+  it("keeps legacy and canonical post-publish search validation compatible", async () => {
+    for (const route of [await loadLegacyRoute(), await loadRoute()]) {
+      expect(route.__config.validateSearch({ published: ' "true" ', tab: "files" })).toEqual({
+        published: true,
+      });
+      expect(route.__config.validateSearch({ published: "false", tab: "files" })).toEqual({});
+    }
   });
 
-  it("allows raw owner ids in beforeLoad", () => {
-    expect(() => runBeforeLoad({ owner: "users:abc123", slug: "weather" })).not.toThrow();
+  it.each(["123abc", "example.tools", "studio_tools", "users:abc123", "publishers:abc123"])(
+    "allows owner %s in beforeLoad",
+    async (owner) => {
+      await expect(runBeforeLoad({ owner, slug: "weather" })).resolves.toBeUndefined();
+    },
+  );
+
+  it("rejects npm-style scopes on canonical skill routes", async () => {
+    await expect(runBeforeLoad({ owner: "@openclaw", slug: "codex" })).rejects.toEqual({
+      notFound: true,
+    });
   });
 
-  it("allows raw publisher ids in beforeLoad", () => {
-    expect(() => runBeforeLoad({ owner: "publishers:abc123", slug: "weather" })).not.toThrow();
-  });
-
-  it("allows npm-style scopes in beforeLoad", () => {
-    expect(() => runBeforeLoad({ owner: "@openclaw", slug: "codex" })).not.toThrow();
+  it("rejects npm-style dotted scopes on canonical skill routes", async () => {
+    await expect(runBeforeLoad({ owner: "@example.tools", slug: "demo-plugin" })).rejects.toEqual({
+      notFound: true,
+    });
   });
 
   beforeEach(() => {
@@ -112,12 +145,12 @@ describe("skill route loader", () => {
     resolveOpenClawPluginSlugMock.mockResolvedValue({
       kind: "plugin",
       name: "@openclaw/codex",
-      href: "/plugins/@openclaw/codex",
+      href: "/openclaw/plugins/codex",
     });
 
-    expect(await runLoader({ owner: "openclaw", slug: "codex" })).toEqual({
+    expect(await runLegacyLoader({ owner: "openclaw", slug: "codex" })).toEqual({
       redirect: {
-        href: "/plugins/@openclaw/codex",
+        href: "/openclaw/plugins/codex",
         replace: true,
       },
     });
@@ -129,12 +162,12 @@ describe("skill route loader", () => {
     resolveOpenClawPluginSlugMock.mockResolvedValue({
       kind: "plugin",
       name: "@openclaw/codex",
-      href: "/plugins/@openclaw/codex",
+      href: "/openclaw/plugins/codex",
     });
 
-    expect(await runLoader({ owner: "@openclaw", slug: "codex" })).toEqual({
+    expect(await runLegacyLoader({ owner: "@openclaw", slug: "codex" })).toEqual({
       redirect: {
-        href: "/plugins/@openclaw/codex",
+        href: "/openclaw/plugins/codex",
         replace: true,
       },
     });
@@ -145,55 +178,22 @@ describe("skill route loader", () => {
   it("does not resolve unsupported npm-style scopes as skill slugs", async () => {
     resolveOpenClawPluginSlugMock.mockResolvedValue(null);
 
-    expect(await runLoader({ owner: "@someone", slug: "weather" })).toEqual({ notFound: true });
+    expect(await runLegacyLoader({ owner: "@someone", slug: "weather" })).toEqual({
+      notFound: true,
+    });
     expect(fetchSkillPageDataMock).not.toHaveBeenCalled();
   });
 
-  it("redirects to the canonical owner and slug from loader data", async () => {
+  it("redirects legacy owner/slug paths to publisher-centric skill paths", async () => {
     resolveOpenClawPluginSlugMock.mockResolvedValue(null);
-    fetchSkillPageDataMock.mockResolvedValue({
-      owner: "steipete",
-      displayName: "Weather",
-      summary: "Get current weather.",
-      version: "1.0.0",
-      initialData: {
-        result: {
-          resolvedSlug: "weather-pro",
-          skill: {
-            _id: "skills:1",
-            slug: "weather-pro",
-            displayName: "Weather",
-            summary: "Get current weather.",
-            ownerUserId: "users:1",
-            tags: {},
-            badges: {},
-            stats: {},
-            createdAt: 0,
-            updatedAt: 0,
-            _creationTime: 0,
-          },
-          latestVersion: null,
-          owner: {
-            _id: "users:1",
-            _creationTime: 0,
-            handle: "steipete",
-            name: "Peter",
-          },
-          forkOf: null,
-          canonical: null,
-        },
-        readme: "# Weather",
-        readmeError: null,
-      },
-    });
 
-    expect(await runLoader({ owner: "legacy-owner", slug: "weather" })).toEqual({
+    expect(await runLegacyLoader({ owner: "legacy-owner", slug: "weather" })).toEqual({
       redirect: {
-        to: "/$owner/$slug",
-        params: { owner: "steipete", slug: "weather-pro" },
+        href: "/legacy-owner/skills/weather",
         replace: true,
       },
     });
+    expect(fetchSkillPageDataMock).not.toHaveBeenCalled();
   });
 
   it("returns initial page data when the route is already canonical", async () => {
@@ -323,7 +323,7 @@ describe("skill route loader", () => {
         links: [
           {
             rel: "canonical",
-            href: "https://clawhub.ai/steipete/weather",
+            href: "https://clawhub.ai/steipete/skills/weather",
           },
         ],
       }),
@@ -332,14 +332,14 @@ describe("skill route loader", () => {
       expect.arrayContaining([
         { title: "Weather — ClawHub" },
         { name: "description", content: "Get current weather." },
-        { property: "og:url", content: "https://clawhub.ai/steipete/weather" },
+        { property: "og:url", content: "https://clawhub.ai/steipete/skills/weather" },
         {
           property: "og:image",
-          content: "https://clawhub.ai/og/skill?v=7&slug=weather&owner=steipete&version=1.0.0",
+          content: "https://clawhub.ai/og/skill?v=10&slug=weather&owner=steipete&version=1.0.0",
         },
         {
           name: "twitter:image",
-          content: "https://clawhub.ai/og/skill?v=7&slug=weather&owner=steipete&version=1.0.0",
+          content: "https://clawhub.ai/og/skill?v=10&slug=weather&owner=steipete&version=1.0.0",
         },
       ]),
     );
@@ -350,12 +350,12 @@ describe("skill route loader", () => {
       links: [
         {
           rel: "canonical",
-          href: "https://clawhub.ai/steipete/weather",
+          href: "https://clawhub.ai/steipete/skills/weather",
         },
       ],
       meta: expect.arrayContaining([
         { title: "weather — ClawHub" },
-        { property: "og:url", content: "https://clawhub.ai/steipete/weather" },
+        { property: "og:url", content: "https://clawhub.ai/steipete/skills/weather" },
       ]),
     });
   });

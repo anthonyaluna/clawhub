@@ -11,23 +11,19 @@ export type SyncOptions = {
   changelog?: string;
   tags?: string;
   concurrency?: number;
-  clawdbotRoots?: boolean;
   sourceRepo?: string;
   sourceCommit?: string;
   sourceRef?: string;
-};
-
-export type Candidate = SkillFolder & {
-  fingerprint: string;
-  fileCount: number;
-  origin: SkillOrigin | null;
-  status: "synced" | "new" | "update";
-  matchVersion: string | null;
-  latestVersion: string | null;
 };
 
 export type LocalSkill = SkillFolder & {
   fingerprint: string;
   fileCount: number;
   origin: SkillOrigin | null;
+};
+
+export type Candidate = LocalSkill & {
+  status: "synced" | "new" | "update";
+  matchVersion: string | null;
+  latestVersion: string | null;
 };
