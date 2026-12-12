@@ -26,9 +26,10 @@ concurrency:
 jobs:
   cleanup:
     if: >-
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.repository == 'openclaw/clawhub' &&
+      ((github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'delete' && github.event.ref_type == 'branch') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:

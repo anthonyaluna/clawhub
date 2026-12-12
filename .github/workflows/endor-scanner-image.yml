@@ -32,6 +32,7 @@ jobs:
           sh scripts/security/check-endor-image.sh "$IMAGE"
 
       - name: Publish image and report digest
+        if: github.repository == 'openclaw/clawhub'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -25,6 +25,7 @@ jobs:
   deploy-test:
     # Test deploys only from next. Merges to main and pull requests do not deploy it.
     if: >-
+      github.repository == 'openclaw/clawhub' &&
       github.ref == 'refs/heads/next' &&
       (github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''))

@@ -19,6 +19,7 @@ permissions: {}
 jobs:
   deploy-staging:
     if: >-
+      github.repository == 'openclaw/clawhub' &&
       github.ref == 'refs/heads/staging' &&
       (github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''))

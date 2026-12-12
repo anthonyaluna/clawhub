@@ -188,7 +188,7 @@ jobs:
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Commit audit branch
-        if: steps.finalize.outputs.open_pr == 'true'
+        if: steps.finalize.outputs.open_pr == 'true' && github.repository == 'openclaw/clawhub'
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -201,7 +201,7 @@ jobs:
       - uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
         id: app-token
         continue-on-error: true
-        if: steps.finalize.outputs.open_pr == 'true'
+        if: steps.finalize.outputs.open_pr == 'true' && github.repository == 'openclaw/clawhub'
         with:
           app-id: "2729701"
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -212,7 +212,7 @@ jobs:
       - uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
         id: app-token-fallback
         continue-on-error: true
-        if: steps.finalize.outputs.open_pr == 'true' && steps.app-token.outcome == 'failure'
+        if: steps.finalize.outputs.open_pr == 'true' && github.repository == 'openclaw/clawhub' && steps.app-token.outcome == 'failure'
         with:
           app-id: "2971289"
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY_FALLBACK }}
@@ -221,7 +221,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Open or update draft pull request
-        if: steps.finalize.outputs.open_pr == 'true'
+        if: steps.finalize.outputs.open_pr == 'true' && github.repository == 'openclaw/clawhub'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-fallback.outputs.token }}
         run: |
@@ -257,7 +257,7 @@ jobs:
           fi
 
       - name: Close obsolete clean audit pull request
-        if: steps.validation.outcome == 'success' && steps.finalize.outputs.open_pr != 'true'
+        if: steps.validation.outcome == 'success' && steps.finalize.outputs.open_pr != 'true' && github.repository == 'openclaw/clawhub'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
